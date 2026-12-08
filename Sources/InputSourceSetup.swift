@@ -1,0 +1,285 @@
+import AppKit
+import Carbon
+import os
+
+enum InputSourceSetup {
+    fileprivate static var modeID: String? {
+        let modes = Bundle.main.object(forInfoDictionaryKey: "ComponentInputModeDict") as? [String: Any]
+        return (modes?["tsVisibleInputModeOrderedArrayKey"] as? [String])?.first
+    }
+
+    fileprivate static var selectedID: String? {
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+              let property = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return nil }
+        return Unmanaged<CFString>.fromOpaque(property).takeUnretainedValue() as String
+    }
+
+    static func desktopReady(session: [String: Any]?, frontmost: String?, secureInput: Bool) -> Bool {
+        guard let session, let frontmost, frontmost != "com.apple.loginwindow", !secureInput else { return false }
+        return session[kCGSessionLoginDoneKey as String] as? Bool == true &&
+               session[kCGSessionOnConsoleKey as String] as? Bool == true &&
+               session["CGSSessionScreenIsLocked"] as? Bool != true
+    }
+
+    fileprivate static var desktopReady: Bool {
+        desktopReady(session: CGSessionCopyCurrentDictionary() as? [String: Any],
+                     frontmost: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+                     secureInput: IsSecureEventInputEnabled())
+    }
+
+    fileprivate static func enabledSource(_ modeID: String) -> TISInputSource? {
+        guard let bundleID = Bundle.main.bundleIdentifier else { return nil }
+        let filter: [String: Any] = [
+            kTISPropertyBundleID as String: bundleID,
+            kTISPropertyInputSourceID as String: modeID,
+            kTISPropertyInputSourceIsEnabled as String: true,
+            kTISPropertyInputSourceIsSelectCapable as String: true
+        ]
+        let sources = TISCreateInputSourceList(filter as CFDictionary, false)?.takeRetainedValue() as? [TISInputSource]
+        return sources?.first
+    }
+
+    static func selectAtLogin() -> Bool {
+        guard let modeID else { return false }
+        return selectAtLogin(sessionReady: { desktopReady }, isSelected: { selectedID == modeID },
+                             selectIfEnabled: {
+            guard let source = enabledSource(modeID), desktopReady else { return false }
+            return TISSelectInputSource(source) == noErr
+        }, wait: {
+            let next = Date(timeIntervalSinceNow: 1)
+            RunLoop.current.run(until: next)
+            if next.timeIntervalSinceNow > 0 { Thread.sleep(until: next) }
+        })
+    }
+
+    static func selectAtLogin(sessionReady: () -> Bool, isSelected: () -> Bool, selectIfEnabled: () -> Bool, wait: () -> Void) -> Bool {
+        var requested = false
+        for attempt in 0...30 {
+            if sessionReady() {
+                if isSelected() { return true }
+                // TIS can accept a request before the new selection is visible.
+                if !requested, selectIfEnabled() {
+                    requested = true
+                    if isSelected() { return true }
+                }
+            }
+            if attempt < 30 { wait() }
+        }
+        return false
+    }
+
+    static func openSettings() {
+        let app = Bundle.main
+        var status = TISRegisterInputSource(app.bundleURL as CFURL)
+        if status == noErr, let identifier = app.bundleIdentifier {
+            let filter = [kTISPropertyInputSourceID as String: identifier] as CFDictionary
+            if let sources = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource],
+               let parent = sources.first {
+                status = TISEnableInputSource(parent)
+            }
+        }
+        if status != noErr {
+            let alert = NSAlert()
+            alert.messageText = "系统暂时无法启用 AIME"
+            alert.informativeText = "请在键盘设置中添加输入法。系统状态码 \(status)。"
+            alert.runModal()
+        }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension?InputSources") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}
+
+struct UnlockSelection {
+    static let abc = "com.apple.keylayout.ABC"
+    let modeID: String
+    private var lastDesktopSource: String?
+    private enum Phase { case desktop, locked, returning }
+    private var phase = Phase.desktop
+    var awaitingDesktop: Bool { phase == .returning }
+
+    init(modeID: String) { self.modeID = modeID }
+
+    mutating func lock() {
+        if awaitingDesktop { lastDesktopSource = nil }
+        phase = .locked
+    }
+
+    mutating func unlock() {
+        // Starting during a lock gives us no prior user choice.
+        if phase == .desktop { lastDesktopSource = nil }
+        phase = .returning
+    }
+
+    mutating func expire() {
+        if awaitingDesktop { phase = .desktop; lastDesktopSource = nil }
+    }
+
+    mutating func observe(source: String?, desktopReady: Bool, sourceChanged: Bool) -> Bool {
+        guard desktopReady, let source else { return false }
+        if phase == .locked {
+            // The desktop can become active just before the unlock notification arrives.
+            if sourceChanged && source != modeID { lastDesktopSource = nil }
+            return false
+        }
+        // An input-source change on the returned desktop can be a manual selection.
+        if awaitingDesktop && sourceChanged && source == modeID { return false }
+        let restore = awaitingDesktop && !sourceChanged && lastDesktopSource == modeID && (source == Self.abc || source == modeID)
+        phase = .desktop
+        lastDesktopSource = source
+        return restore
+    }
+}
+
+final class UnlockInputSourceMonitor: NSObject {
+    private var state: UnlockSelection
+    private var retry: Timer?
+    private var unlockedAt: TimeInterval = 0
+    private var sourceRevision = 0
+    private let lastInputAt: () -> TimeInterval
+    private let notifications = DistributedNotificationCenter.default()
+
+    init?(modeID: String? = InputSourceSetup.modeID, lastInputAt: @escaping () -> TimeInterval) {
+        guard let mode = modeID else { return nil }
+        state = UnlockSelection(modeID: mode)
+        self.lastInputAt = lastInputAt
+        super.init()
+        for (name, action) in [("com.apple.screenIsLocked", #selector(locked)),
+                               ("com.apple.screenIsUnlocked", #selector(unlocked)),
+                               (kTISNotifySelectedKeyboardInputSourceChanged as String, #selector(sourceChanged))] {
+            notifications.addObserver(self, selector: action, name: Notification.Name(name),
+                                      object: nil, suspensionBehavior: .deliverImmediately)
+        }
+        observe()
+    }
+
+    deinit {
+        retry?.invalidate()
+        notifications.removeObserver(self)
+    }
+
+    @objc private func locked(_ notification: Notification) {
+        retry?.invalidate()
+        unlockedAt = 0
+        state.lock()
+    }
+
+    @objc private func unlocked(_ notification: Notification) {
+        state.unlock()
+        unlockedAt = ProcessInfo.processInfo.systemUptime
+        guard state.awaitingDesktop, retry?.isValid != true else { return }
+        // loginwindow can still own focus when it posts the unlock notification.
+        let deadline = unlockedAt + 3
+        retry = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            if ProcessInfo.processInfo.systemUptime >= deadline { self.state.expire() }
+            self.observe()
+            if !self.state.awaitingDesktop { timer.invalidate() }
+        }
+    }
+
+    @objc private func sourceChanged(_ notification: Notification) {
+        sourceRevision &+= 1
+        observe(sourceChanged: true)
+    }
+
+    private func observe(sourceChanged: Bool = false) {
+        let ready = InputSourceSetup.desktopReady
+        let source = ready ? InputSourceSetup.selectedID : nil
+        let host = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if state.awaitingDesktop && !sourceChanged && ready {
+            // The workspace can report a frontmost app while loginwindow still has keyboard focus.
+            guard let host, FocusedInputSourceSelection.keyboardFocusMatches(host) != false else { return }
+        }
+        guard state.observe(source: source, desktopReady: ready, sourceChanged: sourceChanged),
+              let source, let host, let target = InputSourceSetup.enabledSource(state.modeID) else { return }
+        let unlock = unlockedAt
+        let revision = sourceRevision
+        let stillValid = { [weak self] in
+            guard let self else { return false }
+            return self.unlockedAt == unlock && self.sourceRevision == revision &&
+                (source != self.state.modeID || self.lastInputAt() < unlock)
+        }
+        FocusedInputSourceSelection.select(target, replacing: source, for: host, whileValid: stillValid) { selected in
+            Logger(subsystem: "io.github.tiancheng92.inputmethod.aime", category: "Unlock").info("Focused input source selection accepted: \(selected)")
+            // Older systems may only support the global selection API.
+            guard !selected, stillValid(), source == UnlockSelection.abc, FocusedInputSourceSelection.keyboardFocusMatches(host) != false,
+                  InputSourceSetup.desktopReady, InputSourceSetup.selectedID == source,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == host else { return }
+            _ = TISSelectInputSource(target)
+        }
+    }
+}
+
+/// Ask the focused app's Text Services Manager to perform the same selection as the Input menu.
+/// Adapted from laishulu/macism (TSMUtils.swift), distributed under Engine/Licenses/macism-MIT.txt.
+enum FocusedInputSourceSelection {
+    private typealias KeyFocus = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, UnsafeMutablePointer<DarwinBoolean>) -> Int32
+    private typealias ProcessID = @convention(c) (UnsafePointer<ProcessSerialNumber>, UnsafeMutablePointer<pid_t>) -> OSStatus
+    private typealias RemotePort = @convention(c) (CFAllocator?, CFString, pid_t) -> Unmanaged<CFMessagePort>?
+    private typealias Flatten = @convention(c) (TISInputSource, UnsafeMutablePointer<Unmanaged<AnyObject>?>) -> DarwinBoolean
+
+    private static func symbol<T>(_ name: String, as type: T.Type) -> T? {
+        dlsym(UnsafeMutableRawPointer(bitPattern: -2), name).map { unsafeBitCast($0, to: type) }
+    }
+
+    private static let keyFocus = symbol("CPSGetKeyFocusProcess", as: KeyFocus.self)
+    private static let processID = symbol("GetProcessPID", as: ProcessID.self)
+    private static let remotePort = symbol("CFMessagePortCreatePerProcessRemote", as: RemotePort.self)
+    private static let flatten = symbol("_CreateFlattenedInputSource", as: Flatten.self)
+
+    static func keyboardFocusMatches(_ pid: pid_t) -> Bool? {
+        guard let keyFocus, let processID else { return nil }
+        guard pid > 0, pid != getpid() else { return false }
+        var serial = ProcessSerialNumber()
+        var ignored = DarwinBoolean(false)
+        var focusedPID: pid_t = 0
+        return keyFocus(&serial, &ignored) == noErr && processID(&serial, &focusedPID) == noErr && focusedPID == pid
+    }
+
+    private static func hasKeyboardFocus(_ pid: pid_t) -> Bool {
+        guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier == pid,
+              InputSourceSetup.desktopReady(session: CGSessionCopyCurrentDictionary() as? [String: Any],
+                                            frontmost: app.bundleIdentifier, secureInput: IsSecureEventInputEnabled()) else { return false }
+        return keyboardFocusMatches(pid) == true
+    }
+
+    static func select(_ source: TISInputSource, replacing expected: String, for pid: pid_t,
+                       whileValid: @escaping () -> Bool, completion: @escaping (Bool) -> Void) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { select(source, replacing: expected, for: pid, whileValid: whileValid, completion: completion) }
+            return
+        }
+        guard whileValid(), InputSourceSetup.selectedID == expected, let flatten, let remotePort, hasKeyboardFocus(pid),
+              let id = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else {
+            DispatchQueue.main.async { completion(false) }
+            return
+        }
+        let targetID = Unmanaged<CFString>.fromOpaque(id).takeUnretainedValue() as String
+        var flattened: Unmanaged<AnyObject>?
+        guard expected == targetID || expected == UnlockSelection.abc,
+              flatten(source, &flattened).boolValue, let value = flattened?.takeRetainedValue(),
+              let data = CFPropertyListCreateData(nil, ["tsmInputSourceSelectedInpSrcKey": value] as CFDictionary,
+                                                  .xmlFormat_v1_0, 0, nil)?.takeRetainedValue() else {
+            DispatchQueue.main.async { completion(false) }
+            return
+        }
+        // The host can synchronously call back into our IMK server while processing this request.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result: Bool
+            if let port = remotePort(nil, "com.apple.tsm.portname" as CFString, pid)?.takeRetainedValue(),
+               DispatchQueue.main.sync(execute: { whileValid() && InputSourceSetup.selectedID == expected && hasKeyboardFocus(pid) }) {
+                var reply: Unmanaged<CFData>?
+                let status = CFMessagePortSendRequest(port, 7, data, 0.3, 0.3, CFRunLoopMode.defaultMode.rawValue, &reply)
+                let response = reply?.takeRetainedValue()
+                let fields = response.flatMap {
+                    CFPropertyListCreateWithData(nil, $0, 0, nil, nil)?.takeRetainedValue() as? [String: Any]
+                }
+                result = status == kCFMessagePortSuccess && (fields?["tsmInputModeReplyToServerErrorKey"] as? Int ?? 0) == 0
+            } else {
+                result = false
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+}

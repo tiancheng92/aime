@@ -1,0 +1,44 @@
+AIME bundles the unmodified librime 1.18.0 dynamic library from
+https://github.com/rime/librime/releases/tag/1.18.0 (BSD-3-Clause).
+Its upstream build and dependencies are described in that repository.
+
+The Squirrel 1.1.2 release provides Rime prelude configuration files
+(default.yaml, key_bindings.yaml, punctuation.yaml, symbols.yaml) and the
+unmodified librime-octagram.dylib grammar plugin:
+https://github.com/rime/squirrel/releases/tag/1.1.2
+Rime prelude: https://github.com/rime/rime-prelude (LGPL-3.0).
+librime-octagram: https://github.com/lotem/librime-octagram (GPL-3.0).
+
+The offline Simplified Chinese language model wanxiang-lts-zh-hans.gram comes
+from amzxyz/RIME-LMDG (LTS release):
+https://github.com/amzxyz/RIME-LMDG/releases/tag/LTS
+
+The rime-ice Chinese dictionary, radical_pinyin lookup schema/dictionary, emoji
+lookup table, and melt_eng English dictionary come from iDvel and the rime-ice
+contributors at revision fbcc4a40e88062ec5924df7b302dc4c0e9f45359:
+https://github.com/iDvel/rime-ice/tree/fbcc4a40e88062ec5924df7b302dc4c0e9f45359
+The project declares GNU GPL version 3 only. See GPL-3.0.txt.
+The unmodified Chinese tables (8105, base, ext, tencent, others) are included in
+Contents/Resources/Rime/cn_dicts. Each source file retains its own attribution
+and notes.
+
+The unmodified emoji lookup table in Contents/Resources/Rime/opencc/emoji.txt
+comes from the same GPL-3.0-only rime-ice revision. See GPL-3.0.txt and
+Unicode-3.0.txt.
+https://www.unicode.org/emoji/charts/index.html
+
+The same rime-ice revision supplies melt_eng (en_ext, en) and radical_pinyin.
+The original Apache 2.0 license for rime-melt is included in
+rime-melt-Apache-2.0.txt (https://github.com/tumuyan/rime-melt). The main
+English word list credits first20hours/google-10000-english's 20k list; its
+notice is reproduced in Google-English-wordlist-LICENSE.md.
+
+Professional dictionaries include the THU Open Chinese Lexicon (THUNLP, 2016)
+with Mandarin readings from THUOCL-pinyin (MIT; see THUOCL-MIT.txt):
+Shiyi Han, Yuhui Zhang, Yunshan Ma, Cunchao Tu, Zhipeng Guo, Zhiyuan Liu,
+Maosong Sun. THUOCL: Tsinghua Open Chinese Lexicon. 2016.
+See Engine/DomainLexicons/*.tsv and Domain-data.txt for per-domain URLs,
+SHA-256 checksums, and attribution.
+
+The optional Chinese/English mixed terminology dictionary is adapted from
+dicts/mixed.dict.yaml in amzxyz/rime-wanxiang (CC BY 4.0; see CC-BY-4.0.txt).

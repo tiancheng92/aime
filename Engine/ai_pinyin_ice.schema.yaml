@@ -1,0 +1,116 @@
+# Rime schema
+# encoding: utf-8
+
+schema:
+  schema_id: ai_pinyin_ice
+  name: 雾凇拼音
+  version: "2"
+  dependencies:
+    - melt_eng
+
+switches:
+  - name: ascii_mode
+    reset: 0
+    states: [ 中文, 西文 ]
+
+engine:
+  processors:
+    - ascii_composer
+    - recognizer
+    - key_binder
+    - speller
+    - punctuator
+    - selector
+    - navigator
+    - express_editor
+  segmentors:
+    - ascii_segmentor
+    - matcher
+    - abc_segmentor
+    - punct_segmentor
+    - fallback_segmentor
+  translators:
+    - script_translator
+  filters:
+    - uniquifier
+
+grammar:
+  language: wanxiang-lts-zh-hans
+  collocation_max_length: 5
+  collocation_min_length: 2
+  collocation_penalty: -12
+  non_collocation_penalty: -12
+  weak_collocation_penalty: -24
+  rear_penalty: -18
+
+speller:
+  alphabet: zyxwvutsrqponmlkjihgfedcba
+  delimiter: " '"
+  algebra:
+    # 简拼（声母/首字母）
+    - abbrev/^([a-z]).+$/$1/
+    - abbrev/^([zcs]h).+$/$1/
+    # 容错拼写（v/u 及旧式拼写）
+    - derive/^([nl])ve$/$1ue/correction
+    - derive/^([jqxy])u/$1v/correction
+    - derive/^([nl])ue$/$1ve/correction
+    - derive/^([jqxy])v/$1u/correction
+    - derive/un$/uen/correction
+    - derive/ui$/uei/correction
+    - derive/iu$/iou/correction
+    # 常见手滑按键纠错（纯转置/误触，保留标准全拼优先）
+    - derive/([aeiou])ng$/$1gn/correction
+    - derive/([dtngkhrzcs])o(u|ng)$/$1o/correction
+    - derive/ong$/on/correction
+    - derive/ao$/oa/correction
+    - derive/([iu])a(o|ng?)$/a$1$2/correction
+    - derive/([zcs])h(a|e|i|u|ai|ei|an|en|ou|uo|ua|un|ui|uan|uai|uang|ang|eng|ong)$/h$1$2/correction
+    - derive/([zcs])h([aeiu])$/$1$2h/correction
+    - derive/^([wghk])ai$/$1ia/correction
+    - derive/([wfghkz])ei$/$1ie/correction
+    - derive/([jqx])ie$/$1ei/correction
+    - derive/([ypfm])ou$/$1uo/correction
+    - derive/([wrtypsdfghklzcbnm])ang$/$1nag/correction
+    - derive/([wrtpsdfghklzcbnm])eng$/$1neg/correction
+    - derive/([qtypdjlxbnm])ing$/$1nig/correction
+    - derive/([rtysdghklzcn])ong$/$1nog/correction
+    - derive/([qtpdjlxbnm])iao$/$1ioa/correction
+    - derive/([qtpdjlxbnm])iao$/$1oia/correction
+    - derive/([rtsghkzc])ui$/$1iu/correction
+    - derive/([qjlxnm])iu$/$1ui/correction
+    - derive/([qjlxn])iang$/$1aing/correction
+    - derive/([qjlxn])iang$/$1inag/correction
+    - derive/([gkh]|zh|sh)ua$/$1au/correction
+    - derive/([gkh]|zh|ch|sh)uai$/$1aui/correction
+    - derive/([qrtysdghjklzxcn])uan$/$1aun/correction
+    - derive/([nlyjqx])ue$/$1eu/correction
+    - derive/([gkh]|zh|ch|sh)uang$/$1aung/correction
+    - derive/([gkh]|zh|ch|sh)uang$/$1uagn/correction
+    - derive/([gkh]|zh|ch|sh)uang$/$1unag/correction
+    - derive/([gkh]|zh|ch|sh)uang$/$1augn/correction
+    - derive/([jqx])iong$/$1inog/correction
+    - derive/([jqx])iong$/$1oing/correction
+    - derive/([jqx])iong$/$1iogn/correction
+    - derive/([jqx])iong$/$1oign/correction
+
+translator:
+  dictionary: ai_pinyin_ice
+  user_dict: ai_pinyin_ice
+  prism: ai_pinyin_ice
+  enable_word_completion: true
+  contextual_suggestions: false
+  max_homophones: 7
+  max_homographs: 7
+  preedit_format:
+    - xform/([nl])v/$1ü/
+    - xform/([nl])ue/$1üe/
+    - xform/([jqxy])v/$1u/
+
+punctuator:
+  import_preset: symbols
+
+key_binder:
+  import_preset: default
+
+recognizer:
+  import_preset: default

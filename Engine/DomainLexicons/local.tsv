@@ -1,0 +1,335 @@
+# slug	title	term	reading
+machine_learning	人工智能与机器学习	大语言模型	da yu yan mo xing
+machine_learning	人工智能与机器学习	多模态模型	duo mo tai mo xing
+machine_learning	人工智能与机器学习	视觉语言模型	shi jue yu yan mo xing
+machine_learning	人工智能与机器学习	混合专家模型	hun he zhuan jia mo xing
+machine_learning	人工智能与机器学习	检索增强生成	jian suo zeng qiang sheng cheng
+machine_learning	人工智能与机器学习	分组查询注意力	fen zu cha xun zhu yi li
+machine_learning	人工智能与机器学习	多头注意力	duo tou zhu yi li
+machine_learning	人工智能与机器学习	自注意力机制	zi zhu yi li ji zhi
+machine_learning	人工智能与机器学习	旋转位置编码	xuan zhuan wei zhi bian ma
+machine_learning	人工智能与机器学习	键值缓存	jian zhi huan cun
+machine_learning	人工智能与机器学习	提示词缓存	ti shi ci huan cun
+machine_learning	人工智能与机器学习	上下文窗口	shang xia wen chuang kou
+machine_learning	人工智能与机器学习	推测解码	tui ce jie ma
+machine_learning	人工智能与机器学习	低秩适配	di zhi shi pei
+machine_learning	人工智能与机器学习	参数高效微调	can shu gao xiao wei tiao
+machine_learning	人工智能与机器学习	监督微调	jian du wei tiao
+machine_learning	人工智能与机器学习	指令微调	zhi ling wei tiao
+machine_learning	人工智能与机器学习	偏好对齐	pian hao dui qi
+machine_learning	人工智能与机器学习	直接偏好优化	zhi jie pian hao you hua
+machine_learning	人工智能与机器学习	对比学习	dui bi xue xi
+machine_learning	人工智能与机器学习	知识蒸馏	zhi shi zheng liu
+machine_learning	人工智能与机器学习	梯度累积	ti du lei ji
+machine_learning	人工智能与机器学习	混合精度训练	hun he jing du xun lian
+machine_learning	人工智能与机器学习	张量并行	zhang liang bing xing
+machine_learning	人工智能与机器学习	专家并行	zhuan jia bing xing
+machine_learning	人工智能与机器学习	向量嵌入	xiang liang qian ru
+machine_learning	人工智能与机器学习	扩散模型	kuo san mo xing
+machine_learning	人工智能与机器学习	去噪自编码器	qu zao zi bian ma qi
+machine_learning	人工智能与机器学习	推理吞吐量	tui li tun tu liang
+machine_learning	人工智能与机器学习	首词元延迟	shou ci yuan yan chi
+cloud_native	云原生与运维	容器编排	rong qi bian pai
+cloud_native	云原生与运维	容器运行时	rong qi yun xing shi
+cloud_native	云原生与运维	容器镜像仓库	rong qi jing xiang cang ku
+cloud_native	云原生与运维	镜像拉取策略	jing xiang la qu ce lve
+cloud_native	云原生与运维	滚动更新	gun dong geng xin
+cloud_native	云原生与运维	金丝雀发布	jin si que fa bu
+cloud_native	云原生与运维	蓝绿部署	lan lv bu shu
+cloud_native	云原生与运维	有状态工作负载	you zhuang tai gong zuo fu zai
+cloud_native	云原生与运维	无状态工作负载	wu zhuang tai gong zuo fu zai
+cloud_native	云原生与运维	就绪探针	jiu xu tan zhen
+cloud_native	云原生与运维	存活探针	cun huo tan zhen
+cloud_native	云原生与运维	启动探针	qi dong tan zhen
+cloud_native	云原生与运维	节点亲和性	jie dian qin he xing
+cloud_native	云原生与运维	污点与容忍	wu dian yu rong ren
+cloud_native	云原生与运维	拓扑分布约束	tuo pu fen bu yue shu
+cloud_native	云原生与运维	持久卷声明	chi jiu juan sheng ming
+cloud_native	云原生与运维	准入控制器	zhun ru kong zhi qi
+cloud_native	云原生与运维	服务网格	fu wu wang ge
+cloud_native	云原生与运维	水平扩缩容	shui ping kuo suo rong
+cloud_native	云原生与运维	集群自动扩缩容	ji qun zi dong kuo suo rong
+cloud_native	云原生与运维	分布式链路追踪	fen bu shi lian lu zhui zong
+cloud_native	云原生与运维	服务等级目标	fu wu deng ji mu biao
+cloud_native	云原生与运维	错误预算	cuo wu yu suan
+cloud_native	云原生与运维	告警抑制	gao jing yi zhi
+cloud_native	云原生与运维	熔断降级	rong duan jiang ji
+cloud_native	云原生与运维	指数退避	zhi shu tui bi
+cloud_native	云原生与运维	跨可用区容灾	kua ke yong qu rong zai
+cloud_native	云原生与运维	基础设施即代码	ji chu she shi ji dai ma
+cloud_native	云原生与运维	声明式配置	sheng ming shi pei zhi
+cloud_native	云原生与运维	调度器	diao du qi
+data_engineering	数据工程	变更数据捕获	bian geng shu ju bu huo
+data_engineering	数据工程	流批一体	liu pi yi ti
+data_engineering	数据工程	湖仓一体	hu cang yi ti
+data_engineering	数据工程	实时数仓	shi shi shu cang
+data_engineering	数据工程	维度建模	wei du jian mo
+data_engineering	数据工程	星型模型	xing xing mo xing
+data_engineering	数据工程	雪花模型	xue hua mo xing
+data_engineering	数据工程	缓慢变化维	huan man bian hua wei
+data_engineering	数据工程	拉链表	la lian biao
+data_engineering	数据工程	宽表	kuan biao
+data_engineering	数据工程	代理键	dai li jian
+data_engineering	数据工程	事实表	shi shi biao
+data_engineering	数据工程	维度表	wei du biao
+data_engineering	数据工程	分区裁剪	fen qu cai jian
+data_engineering	数据工程	谓词下推	wei ci xia tui
+data_engineering	数据工程	列式存储	lie shi cun chu
+data_engineering	数据工程	物化视图	wu hua shi tu
+data_engineering	数据工程	增量快照	zeng liang kuai zhao
+data_engineering	数据工程	幂等写入	mi deng xie ru
+data_engineering	数据工程	数据血缘	shu ju xue yuan
+data_engineering	数据工程	数据倾斜	shu ju qing xie
+data_engineering	数据工程	乱序事件	luan xu shi jian
+data_engineering	数据工程	事件时间	shi jian shi jian
+data_engineering	数据工程	滚动窗口	gun dong chuang kou
+data_engineering	数据工程	会话窗口	hui hua chuang kou
+data_engineering	数据工程	迟到数据	chi dao shu ju
+semiconductor	集成电路与半导体	极紫外光刻	ji zi wai guang ke
+semiconductor	集成电路与半导体	浸没式光刻	jin mo shi guang ke
+semiconductor	集成电路与半导体	光刻胶	guang ke jiao
+semiconductor	集成电路与半导体	光掩模	guang yan mo
+semiconductor	集成电路与半导体	套刻精度	tao ke jing du
+semiconductor	集成电路与半导体	离子注入	li zi zhu ru
+semiconductor	集成电路与半导体	外延生长	wai yan sheng zhang
+semiconductor	集成电路与半导体	原子层沉积	yuan zi ceng chen ji
+semiconductor	集成电路与半导体	化学气相沉积	hua xue qi xiang chen ji
+semiconductor	集成电路与半导体	化学机械抛光	hua xue ji xie pao guang
+semiconductor	集成电路与半导体	反应离子刻蚀	fan ying li zi ke shi
+semiconductor	集成电路与半导体	鳍式场效应晶体管	qi shi chang xiao ying jing ti guan
+semiconductor	集成电路与半导体	环绕栅极晶体管	huan rao shan ji jing ti guan
+semiconductor	集成电路与半导体	绝缘栅双极型晶体管	jue yuan shan shuang ji xing jing ti guan
+semiconductor	集成电路与半导体	互补金属氧化物半导体	hu bu jin shu yang hua wu ban dao ti
+semiconductor	集成电路与半导体	晶圆级封装	jing yuan ji feng zhuang
+semiconductor	集成电路与半导体	倒装芯片	dao zhuang xin pian
+semiconductor	集成电路与半导体	硅通孔	gui tong kong
+semiconductor	集成电路与半导体	混合键合	hun he jian he
+semiconductor	集成电路与半导体	静态时序分析	jing tai shi xu fen xi
+semiconductor	集成电路与半导体	时钟树综合	shi zhong shu zong he
+semiconductor	集成电路与半导体	建立时间裕量	jian li shi jian yu liang
+semiconductor	集成电路与半导体	跨时钟域	kua shi zhong yu
+semiconductor	集成电路与半导体	版图寄生参数提取	ban tu ji sheng can shu ti qu
+power_storage	电力与储能	电化学储能	dian hua xue chu neng
+power_storage	电力与储能	抽水蓄能	chou shui xu neng
+power_storage	电力与储能	构网型储能	gou wang xing chu neng
+power_storage	电力与储能	磷酸铁锂	lin suan tie li
+power_storage	电力与储能	钠离子电池	na li zi dian chi
+power_storage	电力与储能	全钒液流电池	quan fan ye liu dian chi
+power_storage	电力与储能	固态电解质	gu tai dian jie zhi
+power_storage	电力与储能	电池管理系统	dian chi guan li xi tong
+power_storage	电力与储能	荷电状态	he dian zhuang tai
+power_storage	电力与储能	热失控	re shi kong
+power_storage	电力与储能	电化学阻抗谱	dian hua xue zu kang pu
+power_storage	电力与储能	储能变流器	chu neng bian liu qi
+power_storage	电力与储能	并网逆变器	bing wang ni bian qi
+power_storage	电力与储能	最大功率点跟踪	zui da gong lv dian gen zong
+power_storage	电力与储能	虚拟电厂	xu ni dian chang
+power_storage	电力与储能	无功补偿	wu gong bu chang
+power_storage	电力与储能	有功功率	you gong gong lv
+power_storage	电力与储能	低电压穿越	di dian ya chuan yue
+power_storage	电力与储能	一次调频	yi ci tiao pin
+power_storage	电力与储能	分布式光伏	fen bu shi guang fu
+power_storage	电力与储能	削峰填谷	xue feng tian gu
+power_storage	电力与储能	需求侧响应	xu qiu ce xiang ying
+power_storage	电力与储能	电力现货市场	dian li xian huo shi chang
+power_storage	电力与储能	继电保护	ji dian bao hu
+industrial_automation	工业自动化	可编程逻辑控制器	ke bian cheng luo ji kong zhi qi
+industrial_automation	工业自动化	分布式控制系统	fen bu shi kong zhi xi tong
+industrial_automation	工业自动化	数据采集与监视控制	shu ju cai ji yu jian shi kong zhi
+industrial_automation	工业自动化	现场总线	xian chang zong xian
+industrial_automation	工业自动化	工业以太网	gong ye yi tai wang
+industrial_automation	工业自动化	运动控制器	yun dong kong zhi qi
+industrial_automation	工业自动化	伺服驱动器	si fu qu dong qi
+industrial_automation	工业自动化	变频调速	bian pin tiao su
+industrial_automation	工业自动化	绝对值编码器	jue dui zhi bian ma qi
+industrial_automation	工业自动化	增量式编码器	zeng liang shi bian ma qi
+industrial_automation	工业自动化	闭环控制	bi huan kong zhi
+industrial_automation	工业自动化	串级控制	chuan ji kong zhi
+industrial_automation	工业自动化	前馈控制	qian kui kong zhi
+industrial_automation	工业自动化	梯形图	ti xing tu
+industrial_automation	工业自动化	扫描周期	sao miao zhou qi
+industrial_automation	工业自动化	联锁保护	lian suo bao hu
+industrial_automation	工业自动化	比例积分微分控制	bi li ji fen wei fen kong zhi
+industrial_automation	工业自动化	设备综合效率	she bei zong he xiao lv
+industrial_automation	工业自动化	预测性维护	yu ce xing wei hu
+industrial_automation	工业自动化	数字孪生	shu zi luan sheng
+industrial_automation	工业自动化	机器视觉	ji qi shi jue
+industrial_automation	工业自动化	手眼标定	shou yan biao ding
+industrial_automation	工业自动化	工业机器人	gong ye ji qi ren
+industrial_automation	工业自动化	协作机器人	xie zuo ji qi ren
+material_engineering	材料工程	晶界迁移	jing jie qian yi
+material_engineering	材料工程	位错滑移	wei cuo hua yi
+material_engineering	材料工程	位错攀移	wei cuo pan yi
+material_engineering	材料工程	固溶强化	gu rong qiang hua
+material_engineering	材料工程	细晶强化	xi jing qiang hua
+material_engineering	材料工程	沉淀强化	chen dian qiang hua
+material_engineering	材料工程	加工硬化	jia gong ying hua
+material_engineering	材料工程	时效硬化	shi xiao ying hua
+material_engineering	材料工程	马氏体相变	ma shi ti xiang bian
+material_engineering	材料工程	奥氏体不锈钢	ao shi ti bu xiu gang
+material_engineering	材料工程	铁素体	tie su ti
+material_engineering	材料工程	贝氏体	bei shi ti
+material_engineering	材料工程	珠光体	zhu guang ti
+material_engineering	材料工程	晶粒细化	jing li xi hua
+material_engineering	材料工程	疲劳极限	pi lao ji xian
+material_engineering	材料工程	断裂韧性	duan lie ren xing
+material_engineering	材料工程	蠕变强度	ru bian qiang du
+material_engineering	材料工程	玻璃化转变温度	bo li hua zhuan bian wen du
+material_engineering	材料工程	差示扫描量热法	cha shi sao miao liang re fa
+material_engineering	材料工程	热重分析	re zhong fen xi
+material_engineering	材料工程	扫描电子显微镜	sao miao dian zi xian wei jing
+material_engineering	材料工程	透射电子显微镜	tou she dian zi xian wei jing
+material_engineering	材料工程	增材制造	zeng cai zhi zao
+material_engineering	材料工程	粉末冶金	fen mo ye jin
+environmental_engineering	环境工程	生化需氧量	sheng hua xu yang liang
+environmental_engineering	环境工程	化学需氧量	hua xue xu yang liang
+environmental_engineering	环境工程	总有机碳	zong you ji tan
+environmental_engineering	环境工程	悬浮固体	xuan fu gu ti
+environmental_engineering	环境工程	溶解氧	rong jie yang
+environmental_engineering	环境工程	活性污泥法	huo xing wu ni fa
+environmental_engineering	环境工程	膜生物反应器	mo sheng wu fan ying qi
+environmental_engineering	环境工程	生物接触氧化	sheng wu jie chu yang hua
+environmental_engineering	环境工程	硝化反硝化	xiao hua fan xiao hua
+environmental_engineering	环境工程	厌氧消化	yan yang xiao hua
+environmental_engineering	环境工程	污泥脱水	wu ni tuo shui
+environmental_engineering	环境工程	混凝沉淀	hun ning chen dian
+environmental_engineering	环境工程	深度处理	shen du chu li
+environmental_engineering	环境工程	垃圾渗滤液	la ji shen lv ye
+environmental_engineering	环境工程	烟气脱硫	yan qi tuo liu
+environmental_engineering	环境工程	烟气脱硝	yan qi tuo xiao
+environmental_engineering	环境工程	袋式除尘	dai shi chu chen
+environmental_engineering	环境工程	挥发性有机物	hui fa xing you ji wu
+environmental_engineering	环境工程	污染源解析	wu ran yuan jie xi
+environmental_engineering	环境工程	环境影响评价	huan jing ying xiang ping jia
+environmental_engineering	环境工程	生命周期评价	sheng ming zhou qi ping jia
+environmental_engineering	环境工程	碳排放因子	tan pai fang yin zi
+environmental_engineering	环境工程	碳足迹	tan zu ji
+environmental_engineering	环境工程	土壤修复	tu rang xiu fu
+supply_chain	物流与供应链	供应链可视化	gong ying lian ke shi hua
+supply_chain	物流与供应链	供应商管理库存	gong ying shang guan li ku cun
+supply_chain	物流与供应链	物料需求计划	wu liao xu qiu ji hua
+supply_chain	物流与供应链	经济订货批量	jing ji ding huo pi liang
+supply_chain	物流与供应链	再订货点	zai ding huo dian
+supply_chain	物流与供应链	安全库存	an quan ku cun
+supply_chain	物流与供应链	库存周转率	ku cun zhou zhuan lv
+supply_chain	物流与供应链	订货提前期	ding huo ti qian qi
+supply_chain	物流与供应链	需求预测	xu qiu yu ce
+supply_chain	物流与供应链	牛鞭效应	niu bian xiao ying
+supply_chain	物流与供应链	越库作业	yue ku zuo ye
+supply_chain	物流与供应链	波次拣选	bo ci jian xuan
+supply_chain	物流与供应链	先进先出	xian jin xian chu
+supply_chain	物流与供应链	先到期先出	xian dao qi xian chu
+supply_chain	物流与供应链	托盘单元化	tuo pan dan yuan hua
+supply_chain	物流与供应链	逆向物流	ni xiang wu liu
+supply_chain	物流与供应链	冷链运输	leng lian yun shu
+supply_chain	物流与供应链	多式联运	duo shi lian yun
+supply_chain	物流与供应链	零担运输	ling dan yun shu
+supply_chain	物流与供应链	集装箱拼箱	ji zhuang xiang pin xiang
+supply_chain	物流与供应链	堆存费	dui cun fei
+supply_chain	物流与供应链	滞箱费	zhi xiang fei
+supply_chain	物流与供应链	仓单质押	cang dan zhi ya
+supply_chain	物流与供应链	订单履约率	ding dan lv yue lv
+actuarial	保险精算	精算现值	jing suan xian zhi
+actuarial	保险精算	生命表	sheng ming biao
+actuarial	保险精算	经验生命表	jing yan sheng ming biao
+actuarial	保险精算	死亡力	si wang li
+actuarial	保险精算	生存函数	sheng cun han shu
+actuarial	保险精算	纯保费	chun bao fei
+actuarial	保险精算	净保费	jing bao fei
+actuarial	保险精算	风险保费	feng xian bao fei
+actuarial	保险精算	责任准备金	ze ren zhun bei jin
+actuarial	保险精算	未决赔款准备金	wei jue pei kuan zhun bei jin
+actuarial	保险精算	未到期责任准备金	wei dao qi ze ren zhun bei jin
+actuarial	保险精算	已发生未报告赔款	yi fa sheng wei bao gao pei kuan
+actuarial	保险精算	赔付率	pei fu lv
+actuarial	保险精算	综合成本率	zong he cheng ben lv
+actuarial	保险精算	偿付能力充足率	chang fu neng li chong zu lv
+actuarial	保险精算	风险边际	feng xian bian ji
+actuarial	保险精算	再保险	zai bao xian
+actuarial	保险精算	成数分保	cheng shu fen bao
+actuarial	保险精算	溢额分保	yi e fen bao
+actuarial	保险精算	超额赔款再保险	chao e pei kuan zai bao xian
+actuarial	保险精算	损失分布	sun shi fen bu
+actuarial	保险精算	赔款三角形	pei kuan san jiao xing
+actuarial	保险精算	链梯法	lian ti fa
+actuarial	保险精算	可信度理论	ke xin du li lun
+technology	科技	API网关	api wang guan
+technology	科技	HTTP状态码	http zhuang tai ma
+technology	科技	HTTPS证书	https zheng shu
+technology	科技	TLS握手	tls wo shou
+technology	科技	DNS解析	dns jie xi
+technology	科技	IP地址	ip di zhi
+technology	科技	IPv4地址	ipv si di zhi
+technology	科技	IPv6地址	ipv liu di zhi
+technology	科技	TCP连接	tcp lian jie
+technology	科技	C++编程	c jia jia bian cheng
+technology	科技	C#项目	c jing xiang mu
+technology	科技	Go语言	go yu yan
+technology	科技	Rust编译器	rust bian yi qi
+technology	科技	Java虚拟机	java xu ni ji
+technology	科技	Swift并发	swift bing fa
+technology	科技	iOS应用开发	ios ying yong kai fa
+technology	科技	macOS输入法	macos shu ru fa
+technology	科技	Git提交	git ti jiao
+technology	科技	JSON格式	json ge shi
+technology	科技	SQL查询	sql cha xun
+technology	科技	Redis缓存	redis huan cun
+technology	科技	数据库API	shu ju ku api
+technology	科技	异步IO	yi bu io
+machine_learning	人工智能与机器学习	AI助手	ai zhu shou
+machine_learning	人工智能与机器学习	AI联想	ai lian xiang
+machine_learning	人工智能与机器学习	GPU显存	gpu xian cun
+machine_learning	人工智能与机器学习	GPU推理	gpu tui li
+machine_learning	人工智能与机器学习	CUDA算子	cuda suan zi
+machine_learning	人工智能与机器学习	LoRA微调	lora wei tiao
+machine_learning	人工智能与机器学习	RAG检索	rag jian suo
+machine_learning	人工智能与机器学习	KV缓存	kv huan cun
+machine_learning	人工智能与机器学习	Transformer模型	transformer mo xing
+machine_learning	人工智能与机器学习	MoE模型	moe mo xing
+machine_learning	人工智能与机器学习	多模态AI	duo mo tai ai
+machine_learning	人工智能与机器学习	训练GPU集群	xun lian gpu ji qun
+cloud_native	云原生与运维	Kubernetes集群	kubernetes ji qun
+cloud_native	云原生与运维	Kubernetes调度器	kubernetes diao du qi
+cloud_native	云原生与运维	Docker镜像	docker jing xiang
+cloud_native	云原生与运维	Pod日志	pod ri zhi
+cloud_native	云原生与运维	Pod重启	pod chong qi
+cloud_native	云原生与运维	Helm部署	helm bu shu
+cloud_native	云原生与运维	Prometheus指标	prometheus zhi biao
+cloud_native	云原生与运维	Grafana面板	grafana mian ban
+cloud_native	云原生与运维	Redis缓存	redis huan cun
+cloud_native	云原生与运维	Nginx配置	nginx pei zhi
+cloud_native	云原生与运维	CDN流量	cdn liu liang
+cloud_native	云原生与运维	API网关	api wang guan
+cloud_native	云原生与运维	CPU使用率	cpu shi yong lv
+cloud_native	云原生与运维	内网DNS	nei wang dns
+cloud_native	云原生与运维	集群Pod日志	ji qun pod ri zhi
+data_engineering	数据工程	SQL查询优化	sql cha xun you hua
+data_engineering	数据工程	OLAP引擎	olap yin qing
+data_engineering	数据工程	Kafka消费组	kafka xiao fei zu
+data_engineering	数据工程	Flink作业	flink zuo ye
+data_engineering	数据工程	Spark任务	spark ren wu
+data_engineering	数据工程	Hive分区	hive fen qu
+data_engineering	数据工程	ClickHouse集群	clickhouse ji qun
+data_engineering	数据工程	Parquet文件	parquet wen jian
+data_engineering	数据工程	ETL流程	etl liu cheng
+semiconductor	集成电路与半导体	SoC设计	soc she ji
+semiconductor	集成电路与半导体	EDA工具	eda gong ju
+semiconductor	集成电路与半导体	FPGA开发板	fpga kai fa ban
+semiconductor	集成电路与半导体	CMOS工艺	cmos gong yi
+semiconductor	集成电路与半导体	ASIC芯片	asic xin pian
+medical	医疗	CT检查	ct jian cha
+medical	医疗	MRI检查	mri jian cha
+medical	医疗	B超检查	b chao jian cha
+medical	医疗	心脏CT	xin zang ct
+finance	金融	ETF基金	etf ji jin
+finance	金融	ETF联接基金	etf lian jie ji jin
+finance	金融	港股ETF	gang gu etf
+finance	金融	A股市场	a gu shi chang
+industrial_automation	工业自动化	PLC控制器	plc kong zhi qi
+industrial_automation	工业自动化	SCADA系统	scada xi tong
+industrial_automation	工业自动化	PID控制	pid kong zhi
+power_storage	电力与储能	BMS系统	bms xi tong
+power_storage	电力与储能	光伏逆变器MPPT	guang fu ni bian qi mppt
+supply_chain	物流与供应链	SKU库存	sku ku cun
+supply_chain	物流与供应链	WMS系统	wms xi tong
+supply_chain	物流与供应链	ERP系统	erp xi tong

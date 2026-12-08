@@ -1,0 +1,40 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+app="$PWD/dist/AIME.app"
+resources="$app/Contents/Resources/Rime"
+frameworks="$app/Contents/Frameworks"
+[[ -f "$resources/syllables.txt" ]] || { echo '请先运行 scripts/build.sh。' >&2; exit 1; }
+mkdir -p .build/checks
+flags=(-swift-version 5 -target arm64-apple-macos14.0 -I Engine/CRime -L "$frameworks"
+       -lrime -Xlinker -rpath -Xlinker "$frameworks")
+sources=()
+for source in Sources/*.swift; do
+    [[ "$source" == Sources/main.swift ]] || sources+=("$source")
+done
+check() {
+    local name=$1
+    shift
+    xcrun swiftc "${flags[@]}" "$@" "Tests/$name.swift" -o ".build/checks/$name"
+    ".build/checks/$name" "$resources"
+}
+check SettingsCheck Sources/Settings.swift
+check ModeSwitchHotKeyCheck Sources/Settings.swift Sources/ModeSwitchHotKey.swift
+check GestureCheck Sources/Settings.swift Sources/ShortcutGestureRecognizer.swift Sources/CapsLockMapping.swift
+check LoginSelectionCheck Sources/InputSourceSetup.swift
+conversion=(Sources/AIConversion.swift Sources/PinyinLexicon.swift)
+check AICheck Sources/AISettings.swift Sources/AIService.swift Sources/AITextProtection.swift Sources/UsageStatistics.swift "${conversion[@]}"
+speech=(Sources/AISettings.swift Sources/AIHTTP.swift Sources/CloudASR.swift)
+check CloudASRCheck "${speech[@]}"
+check DictationCheck "${speech[@]}" Sources/DictationSession.swift
+check PinyinEngineCheck Sources/PinyinEngine.swift Sources/InputExpansions.swift "${conversion[@]}"
+check AppInputModeCheck "${sources[@]}"
+check BrowserFocusCheck Sources/BrowserFocus.swift
+check UsageStatisticsCheck Sources/UsageStatistics.swift Sources/EnglishInputCounter.swift Sources/CompositionTarget.swift Sources/Settings.swift
+check SettingsWindowCheck "${sources[@]}"
+check TrialCheck "${sources[@]}"
+check AIInteractionCheck "${sources[@]}"
+check DictationInteractionCheck "${sources[@]}"
+if [[ "${1:-}" == --host ]]; then
+    check HostCheck -parse-as-library Sources/Settings.swift "${conversion[@]}"
+fi

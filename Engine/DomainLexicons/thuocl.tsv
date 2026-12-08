@@ -1,0 +1,4 @@
+# slug	title	format	source URL	SHA-256	attribution
+medical	医疗	thuocl	https://raw.githubusercontent.com/ksqsf/THUOCL-pinyin/42625cdb9c2ee028ade0da78fe3ed3f1d8898744/output/medical.csv	a7c9c5c91f7ec48dde5129beee84a1efbf6ba17f9751e0bc2f2d2c7ba2b2abaa	THUOCL-pinyin (MIT)
+finance	金融	thuocl	https://raw.githubusercontent.com/ksqsf/THUOCL-pinyin/42625cdb9c2ee028ade0da78fe3ed3f1d8898744/output/caijing.csv	547f54fb009a2d648f6e2aadf55693b74b52129a81534f13389b3545d5c53505	THUOCL-pinyin (MIT)
+technology	科技	thuocl	https://raw.githubusercontent.com/ksqsf/THUOCL-pinyin/42625cdb9c2ee028ade0da78fe3ed3f1d8898744/output/IT.csv	d897adeccd2b0c0c9bb7744dd307d639d2f05fe238ec67d55d4b903098459e62	THUOCL-pinyin (MIT)

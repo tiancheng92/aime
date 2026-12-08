@@ -1,0 +1,31 @@
+# Build & release artifacts
+.build/
+dist/
+.swiftpm/
+
+# Local documentation & notes (excluded from Git)
+docs/
+todolist.md
+
+# Python bytecode caches
+__pycache__/
+*.py[cod]
+
+# macOS & editor metadata
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+.vscode/
+.idea/
+
+# Local runtime state, logs & secrets
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.log
+.env
+.env.*

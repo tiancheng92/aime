@@ -1,0 +1,6 @@
+pharmaceuticals	药品	rime	https://raw.githubusercontent.com/amzxyz/rime-wanxiang-data/f3c179eb36b042ef78ea07386f36655fbc2a3bad/dicts/yaopin.dict.yaml	bd5ab825d39a6711d087ad16fc4cb7a58292c10916d983d22b13a0ff2b686c9e	万象词库 CC BY 4.0
+chemistry	化学	rime	https://raw.githubusercontent.com/amzxyz/rime-wanxiang-data/f3c179eb36b042ef78ea07386f36655fbc2a3bad/dicts/huaxue.dict.yaml	38fddc083b1dcd212a5b5e0dbdef05c691a70e1ae2e4f6bd244235969c26c241	万象词库 CC BY 4.0
+species	动植物物种	rime	https://raw.githubusercontent.com/amzxyz/rime-wanxiang-data/f3c179eb36b042ef78ea07386f36655fbc2a3bad/dicts/wuzhong.dict.yaml	43fba7285d34b9195c8ece5d40a6488672a0620949354c55929424cb491f4747	万象词库 CC BY 4.0
+law	法律	thuocl	https://raw.githubusercontent.com/ksqsf/THUOCL-pinyin/42625cdb9c2ee028ade0da78fe3ed3f1d8898744/output/law.csv	63ade66ac48c88e849b6d97a327d34ec8a079494680b58f3787fa4559849184d	THUOCL-pinyin MIT
+automotive	汽车	thuocl	https://raw.githubusercontent.com/ksqsf/THUOCL-pinyin/42625cdb9c2ee028ade0da78fe3ed3f1d8898744/output/car.csv	dca68e89b8ee483ced9f9653eee0f23d5a00c6c67a3e4d6a9b52e7d0ceef1745	THUOCL-pinyin MIT
+food	餐饮食品	thuocl	https://raw.githubusercontent.com/ksqsf/THUOCL-pinyin/42625cdb9c2ee028ade0da78fe3ed3f1d8898744/output/food.csv	fd6e0e3e61a0601689d07e1cb720d98679265057da0d3728c03c3f079e60da6b	THUOCL-pinyin MIT

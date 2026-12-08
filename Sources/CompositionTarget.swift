@@ -1,0 +1,699 @@
+import AppKit
+import Carbon
+import InputMethodKit
+
+/// Both host adapters replace the active marked text or the current selection.
+enum CompositionTarget {
+    case system(IMKTextInput)
+    case trial(NSTextView)
+
+    private var insertion: NSRange { NSRange(location: NSNotFound, length: NSNotFound) }
+
+    func mark(_ text: String, caret: Int, tail: String = "") {
+        let selection = NSRange(location: caret, length: 0)
+        // IMK highlights the entire plain string as selected, overriding an interior caret.
+        let markedValue = NSMutableAttributedString(string: text, attributes: [
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+            .markedClauseSegment: 0
+        ])
+        if !tail.isEmpty {
+            markedValue.append(NSAttributedString(string: tail, attributes: [
+                .underlineStyle: NSUnderlineStyle.single.rawValue,
+                .underlineColor: NSColor.clear,
+                .backgroundColor: NSColor.clear,
+                .markedClauseSegment: text.isEmpty ? 0 : 1
+            ]))
+        }
+        switch self {
+        case .system(let target):
+            target.setMarkedText(markedValue, selectionRange: selection, replacementRange: insertion)
+        case .trial(let editor):
+            editor.setMarkedText(markedValue, selectedRange: selection, replacementRange: insertion)
+        }
+    }
+
+    func insert(_ text: String, replacing range: NSRange? = nil) {
+        switch self {
+        case .system(let target): target.insertText(text, replacementRange: range ?? insertion)
+        case .trial(let editor): editor.insertText(text, replacementRange: range ?? insertion)
+        }
+    }
+
+    func placement(caret: Int) -> (NSRect, Int) {
+        switch self {
+        case .system(let target):
+            var rect = NSRect.zero
+            _ = target.attributes(forCharacterIndex: max(0, caret - 1), lineHeightRectangle: &rect)
+            return (rect, Int(target.windowLevel()))
+        case .trial(let editor):
+            let rect = editor.firstRect(forCharacterRange: editor.selectedRange(), actualRange: nil)
+            return (rect, editor.window?.level.rawValue ?? 0)
+        }
+    }
+}
+
+/// Document offsets supplied by AppKit and IMK are UTF-16, including the marked text.
+struct InputAnchor: Equatable {
+    let selection: NSRange
+    let marked: NSRange
+    let before: String
+    let after: String
+    let selectedText: String?
+}
+
+struct PolishSource: Equatable {
+    let selection: NSRange
+    let range: NSRange
+    let original: String
+    var accessibilityField: AXUIElement? = nil
+    var paragraphMarkers: AXTextMarkerRange? = nil
+    var enclosingParagraph: NSRange? = nil
+    var caretMarkers: AXTextMarkerRange? = nil
+    var usesAXRangeText = false
+    var scope: ActionTextScope = .paragraph
+}
+
+private enum ActionReadFailure: LocalizedError {
+    case unavailable
+    var errorDescription: String? { "无法确定原文范围，请先选中文字。" }
+}
+
+enum ActionTextScope {
+    case precedingSentence, sentence, paragraph
+}
+
+/// All offsets returned by a field belong to that field's AX text, which can differ from IMK's document.
+private struct AccessibleTextField {
+    let element: AXUIElement
+
+    func attribute(_ name: String) -> CFTypeRef? {
+        var result: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success ? result : nil
+    }
+
+    var selection: NSRange? {
+        var selected = CFRange()
+        guard let value = attribute(kAXSelectedTextRangeAttribute), CFGetTypeID(value) == AXValueGetTypeID(),
+              AXValueGetValue(value as! AXValue, .cfRange, &selected), selected.location >= 0,
+              selected.location < NSNotFound, selected.length >= 0, selected.length <= NSNotFound - selected.location else { return nil }
+        return NSRange(location: selected.location, length: selected.length)
+    }
+
+    var length: Int? {
+        if let count = attribute(kAXNumberOfCharactersAttribute) as? NSNumber, count.intValue > 0,
+           count.intValue < NSNotFound { return count.intValue }
+        return (attribute(kAXValueAttribute) as? NSString)?.length
+    }
+
+    func rangeValue(_ range: NSRange) -> AXValue? {
+        var value = CFRange(location: range.location, length: range.length)
+        return AXValueCreate(.cfRange, &value)
+    }
+
+    func parameter(_ name: String, _ input: CFTypeRef) -> CFTypeRef? {
+        var value: CFTypeRef?
+        return AXUIElementCopyParameterizedAttributeValue(element, name as CFString, input, &value) == .success ? value : nil
+    }
+
+    func rangeText(_ range: NSRange) -> NSString? {
+        guard let parameter = rangeValue(range),
+              let text = self.parameter(kAXStringForRangeParameterizedAttribute, parameter) as? NSString,
+              text.length == range.length else { return nil }
+        return text
+    }
+
+    func paragraph(at caret: NSRange) throws -> PolishSource? {
+        guard caret.length == 0, let selected = attribute(kAXSelectedTextMarkerRangeAttribute),
+              CFGetTypeID(selected) == AXTextMarkerRangeGetTypeID() else { return nil }
+        let insertion = AXTextMarkerRangeCopyStartMarker(selected as! AXTextMarkerRange)
+        guard let paragraph = parameter(kAXParagraphTextMarkerRangeForTextMarkerParameterizedAttribute, insertion),
+              CFGetTypeID(paragraph) == AXTextMarkerRangeGetTypeID(),
+              let text = parameter(kAXStringForTextMarkerRangeParameterizedAttribute, paragraph) as? NSString else { return nil }
+        let start = AXTextMarkerRangeCopyStartMarker(paragraph as! AXTextMarkerRange)
+        let before = AXTextMarkerRangeCreate(nil, start, insertion)
+        guard let prefix = parameter(kAXStringForTextMarkerRangeParameterizedAttribute, before) as? NSString,
+              caret.location >= prefix.length, prefix.length <= text.length,
+              text.substring(to: prefix.length).utf8.elementsEqual((prefix as String).utf8) else { throw ActionReadFailure.unavailable }
+        var contentsEnd = 0, end = 0
+        text.getParagraphStart(nil, end: &end, contentsEnd: &contentsEnd, for: NSRange(location: 0, length: 0))
+        guard end == text.length, prefix.length <= contentsEnd else { throw ActionReadFailure.unavailable }
+        guard contentsEnd > 0 else { throw ShortcutSettingsError("当前段落为空。") }
+        let range = NSRange(location: caret.location - prefix.length, length: contentsEnd)
+        let original = text.substring(to: contentsEnd)
+        guard let actual = rangeText(range), (actual as String).utf8.elementsEqual(original.utf8),
+              contentsEnd == text.length else { throw ActionReadFailure.unavailable }
+        return PolishSource(selection: caret, range: range, original: original, accessibilityField: element,
+                            paragraphMarkers: (paragraph as! AXTextMarkerRange), caretMarkers: (selected as! AXTextMarkerRange),
+                            usesAXRangeText: true)
+    }
+
+    var selectedMarkers: AXTextMarkerRange? {
+        guard let value = attribute(kAXSelectedTextMarkerRangeAttribute),
+              CFGetTypeID(value) == AXTextMarkerRangeGetTypeID() else { return nil }
+        return (value as! AXTextMarkerRange)
+    }
+
+    func losesSelectedParagraphBreaks(_ markers: AXTextMarkerRange) -> Bool {
+        let first = AXTextMarkerRangeCopyStartMarker(markers), last = AXTextMarkerRangeCopyEndMarker(markers)
+        guard !CFEqual(first, last),
+              let left = parameter(kAXParagraphTextMarkerRangeForTextMarkerParameterizedAttribute, first),
+              let right = parameter(kAXParagraphTextMarkerRangeForTextMarkerParameterizedAttribute, last),
+              !CFEqual(left, right) else { return false }
+        // A plain text control can provide the actual newlines in both its value and its range API.
+        if let full = attribute(kAXValueAttribute) as? NSString,
+           let ranged = rangeText(NSRange(location: 0, length: full.length)),
+           (ranged as String).utf8.elementsEqual((full as String).utf8) { return false }
+        return true
+    }
+
+    func read(_ range: NSRange) -> (range: NSRange, text: NSString)? {
+        guard range.location >= 0, range.location < NSNotFound, range.length >= 0,
+              range.length <= NSNotFound - range.location, let parameter = rangeValue(range) else { return nil }
+        if range.length == 0 { return (range, "") }
+        if let text = self.parameter(kAXStringForRangeParameterizedAttribute, parameter) as? NSString,
+           text.length == range.length { return (range, text) }
+        guard let full = attribute(kAXValueAttribute) as? NSString, NSMaxRange(range) <= full.length else { return nil }
+        return (range, full.substring(with: range) as NSString)
+    }
+
+    static func waitForUpdate(_ matches: () -> Bool) -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.20
+        repeat {
+            if matches() { return true }
+            Thread.sleep(forTimeInterval: 0.008)
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        return matches()
+    }
+
+    func select(_ range: NSRange) -> Bool {
+        guard let value = rangeValue(range),
+              AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value) == .success else { return false }
+        return Self.waitForUpdate { selection == range }
+    }
+
+    func select(_ markers: AXTextMarkerRange) -> Bool {
+        guard AXUIElementSetAttributeValue(element, kAXSelectedTextMarkerRangeAttribute as CFString, markers) == .success else { return false }
+        return Self.waitForUpdate {
+            guard let current = attribute(kAXSelectedTextMarkerRangeAttribute) else { return false }
+            return CFEqual(current, markers)
+        }
+    }
+
+    func select(_ source: PolishSource) -> Bool {
+        guard let paragraph = source.paragraphMarkers else { return select(source.range) }
+        guard let enclosing = source.enclosingParagraph else { return select(paragraph) }
+        guard select(source.range), let proposed = selectedMarkers else { return false }
+        // Chromium gives the end of a block and the start of its neighbour the same integer offset.
+        let start = AXTextMarkerRangeCopyStartMarker(source.range.location == enclosing.location ? paragraph : proposed)
+        let end = AXTextMarkerRangeCopyEndMarker(NSMaxRange(source.range) == NSMaxRange(enclosing) ? paragraph : proposed)
+        let exact = AXTextMarkerRangeCreate(nil, start, end)
+        guard let text = parameter(kAXStringForTextMarkerRangeParameterizedAttribute, exact) as? String,
+              text.utf8.elementsEqual(source.original.utf8) else { return false }
+        return select(exact)
+    }
+
+    func settable(_ name: String) -> Bool {
+        var result = DarwinBoolean(false)
+        return AXUIElementIsAttributeSettable(element, name as CFString, &result) == .success && result.boolValue
+    }
+}
+
+extension CompositionTarget {
+    func isSameClient(as other: CompositionTarget) -> Bool {
+        switch (self, other) {
+        case (.trial(let first), .trial(let second)): return first === second
+        case (.system(let first), .system(let second)):
+            return first as AnyObject === second as AnyObject
+        default: return false
+        }
+    }
+
+    var focusedElement: AXUIElement? { focusedElement(timeout: 0.10) }
+
+    func focusedElement(timeout: Float) -> AXUIElement? {
+        guard case .system = self, AXIsProcessTrusted(), let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, timeout)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        let field = value as! AXUIElement
+        AXUIElementSetMessagingTimeout(field, timeout)
+        return field
+    }
+
+    var allowsAssistance: Bool {
+        guard !IsSecureEventInputEnabled() else { return false }
+        switch self {
+        case .system(let host):
+            guard let id = host.bundleIdentifier(), !id.isEmpty else { return true }
+            return NSWorkspace.shared.frontmostApplication?.bundleIdentifier == id
+        case .trial(let view):
+            return !(view.delegate is NSSecureTextField) && !(view.window?.firstResponder is NSSecureTextField)
+        }
+    }
+
+    var selection: NSRange {
+        switch self {
+        case .trial(let view): return view.selectedRange()
+        case .system(let host): return host.selectedRange()
+        }
+    }
+
+    var marked: NSRange {
+        switch self {
+        case .trial(let view): return view.markedRange()
+        case .system(let host): return host.markedRange()
+        }
+    }
+
+    var length: Int? {
+        let value: Int
+        switch self {
+        case .trial(let view): value = (view.string as NSString).length
+        case .system(let host): value = host.length()
+        }
+        return (0..<NSNotFound).contains(value) ? value : nil
+    }
+
+    private func read(_ requested: NSRange) -> (range: NSRange, text: NSString)? {
+        guard requested.location >= 0, requested.location < NSNotFound, requested.length >= 0,
+              requested.length <= NSNotFound - requested.location else { return nil }
+        if requested.length == 0 { return (requested, "") }
+        switch self {
+        case .trial(let view):
+            let source = view.string as NSString
+            guard NSMaxRange(requested) <= source.length else { return nil }
+            return (requested, source.substring(with: requested) as NSString)
+        case .system(let host):
+            var actual = NSRange(location: NSNotFound, length: 0)
+            guard let text = host.string(from: requested, actualRange: &actual) as NSString?,
+                  actual.location >= 0, actual.location < NSNotFound, actual.length == text.length,
+                  actual.length <= NSNotFound - actual.location else { return nil }
+            return (actual, text)
+        }
+    }
+
+    func containsText(_ text: String, in range: NSRange) -> Bool? {
+        guard let value = read(range), NSIntersectionRange(value.range, range) == range else { return nil }
+        let local = NSRange(location: range.location - value.range.location, length: range.length)
+        return value.text.substring(with: local) == text
+    }
+
+    func hasText(at offset: Int) -> Bool {
+        for size in 1...2 where offset < NSNotFound - size {
+            if let value = read(NSRange(location: offset, length: size)),
+               value.range.location <= offset, NSMaxRange(value.range) > offset { return true }
+        }
+        return false
+    }
+
+    private func adjacentText(in requested: NSRange, preceding: Bool) -> String {
+        guard let value = read(requested) else { return "" }
+        let part = NSIntersectionRange(requested, value.range)
+        guard part.length > 0,
+              preceding ? NSMaxRange(part) == NSMaxRange(requested) : part.location == requested.location else { return "" }
+        return value.text.substring(with: NSRange(location: part.location - value.range.location, length: part.length))
+    }
+
+    func characterBefore(_ location: Int) -> (text: String, range: NSRange)? {
+        guard allowsAssistance, location > 0, location < NSNotFound else { return nil }
+        let start = max(0, location - 8)
+        let before = adjacentText(in: NSRange(location: start, length: location - start), preceding: true)
+        guard let last = before.last else { return nil }
+        let string = String(last)
+        let size = string.utf16.count
+        guard size > 0, size <= location else { return nil }
+        return (string, NSRange(location: location - size, length: size))
+    }
+
+    func anchor(includeSelected: Bool = false, composing: Bool = false,
+                markedText: String = "", caret: Int = 0, initial: InputAnchor? = nil) -> InputAnchor? {
+        guard allowsAssistance else { return nil }
+        let selected = selection
+        let mark = marked
+        var range = composing ? mark : selected
+        let selectedValid = selected.location >= 0 && selected.location < NSNotFound
+            && selected.length >= 0 && selected.length <= NSNotFound - selected.location
+        let markValid = mark.location >= 0 && mark.location < NSNotFound
+            && mark.length > 0 && mark.length <= NSNotFound - mark.location
+        var inferred = false
+        if composing && (!markValid || (selectedValid && (selected.location < mark.location
+                                        || NSMaxRange(selected) > NSMaxRange(mark)))) {
+            let unlocated = InputAnchor(selection: selected, marked: mark, before: "", after: "", selectedText: nil)
+            guard !markedText.isEmpty, selectedValid else { return unlocated }
+            if !markValid, let initial, selected == initial.selection, let live = anchor(),
+               live.selection == selected, live.marked == mark, live.after == initial.after {
+                // Some hosts keep the preedit outside the document. Re-read the insertion point.
+                return live
+            }
+            // Chrome can report a composition-relative marked range but a document-relative selection.
+            // Use the selection (or the caret inside the inline text) only if its contents match exactly.
+            let size = markedText.utf16.count
+            let origin: Int
+            if selected.length == size { origin = selected.location }
+            else if selected.length == 0 { origin = selected.location - caret }
+            else { return unlocated }
+            let origins = [origin, initial?.selection.location].compactMap { $0 }
+            guard let start = origins.first(where: { position in
+                guard position >= 0, position <= NSNotFound - size,
+                      position == selected.location || position + caret == selected.location else { return false }
+                let inline = NSRange(location: position, length: size)
+                guard let value = read(inline), NSIntersectionRange(inline, value.range) == inline else { return false }
+                let local = NSRange(location: position - value.range.location, length: size)
+                return value.text.substring(with: local) == markedText
+            }) else { return unlocated }
+            range = NSRange(location: start, length: size)
+            inferred = true
+        } else if !composing && !selectedValid {
+            return nil
+        }
+        let (before, after) = context(around: range, probeAfter: inferred)
+        var selectedText: String?
+        if includeSelected && selected.length > 0 {
+            guard let value = read(selected), value.range == selected else { return nil }
+            selectedText = value.text as String
+        }
+        return InputAnchor(selection: selected, marked: mark, before: before, after: after, selectedText: selectedText)
+    }
+
+    func matchesText(_ text: String, in range: NSRange) -> Bool {
+        self.text(in: range)?.utf8.elementsEqual(text.utf8) == true
+    }
+
+    func text(in range: NSRange) -> String? {
+        guard allowsAssistance, let value = read(range), value.range == range else { return nil }
+        return value.text as String
+    }
+
+    func context(around range: NSRange, probeAfter: Bool = false) -> (before: String, after: String) {
+        guard allowsAssistance, range.location >= 0, range.location < NSNotFound, range.length >= 0,
+              range.length <= NSNotFound - range.location else { return ("", "") }
+        let start = max(0, range.location - 256)
+        let end = NSMaxRange(range)
+        let before = adjacentText(in: NSRange(location: start, length: range.location - start), preceding: true)
+        let documentLength = length
+        let available = (documentLength ?? NSNotFound) - end
+        let probeTail = probeAfter || documentLength == nil || documentLength == 0 || available < 0
+        var count = probeTail && available <= 0 ? min(256, NSNotFound - end) : max(0, min(256, available))
+        var after = adjacentText(in: NSRange(location: end, length: count), preceding: false)
+        // A composition-relative document length cannot bound an absolute range. A host that
+        // rejects overlong requests may still expose a short suffix such as a final punctuation mark.
+        if probeTail && count > 2 && after.isEmpty {
+            var first = adjacentText(in: NSRange(location: end, length: 2), preceding: false)
+            if first.isEmpty { first = adjacentText(in: NSRange(location: end, length: 1), preceding: false) }
+            if !first.isEmpty {
+                while count > 4 && after.isEmpty {
+                    count /= 2
+                    after = adjacentText(in: NSRange(location: end, length: count), preceding: false)
+                }
+                if after.isEmpty { after = first }
+            }
+        }
+        return (before, after)
+    }
+
+    func polishSource() throws -> PolishSource {
+        try actionSource(.paragraph)
+    }
+
+    private func focusedActionField() throws -> AccessibleTextField? {
+        guard allowsAssistance, let element = focusedElement else { return nil }
+        let field = AccessibleTextField(element: element)
+        if field.attribute(kAXSubroleAttribute) as? String == kAXSecureTextFieldSubrole ||
+            (field.attribute("AXProtectedContent") as? NSNumber)?.boolValue == true {
+            throw ShortcutSettingsError("安全输入框不能润色。")
+        }
+        guard let role = field.attribute(kAXRoleAttribute) as? String,
+              [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role) else { return nil }
+        return field
+    }
+
+    func isCurrent(_ source: PolishSource) -> Bool {
+        guard allowsAssistance else { return false }
+        if let saved = source.accessibilityField {
+            guard let field = try? focusedActionField(), CFEqual(field.element, saved),
+                  field.selection == source.selection else { return false }
+            if let markers = source.caretMarkers {
+                guard let current = field.attribute(kAXSelectedTextMarkerRangeAttribute), CFEqual(current, markers) else { return false }
+            }
+            let original = source.usesAXRangeText ? field.rangeText(source.range) : field.read(source.range)?.text
+            return (original as String?)?.utf8.elementsEqual(source.original.utf8) == true
+        }
+        return selection == source.selection && matchesText(source.original, in: source.range)
+    }
+
+    func context(for source: PolishSource) -> (before: String, after: String) {
+        guard let saved = source.accessibilityField else { return context(around: source.range, probeAfter: true) }
+        guard let field = try? focusedActionField(), CFEqual(field.element, saved),
+              let length = field.length, NSMaxRange(source.range) <= length else { return ("", "") }
+        let before = min(256, source.range.location)
+        let end = NSMaxRange(source.range)
+        if source.usesAXRangeText {
+            // A contenteditable's AXValue length can include block separators omitted by AXStringForRange.
+            let left = field.rangeText(NSRange(location: source.range.location - before, length: before)) as String? ?? ""
+            let capacity = min(256, length - end)
+            if let right = field.rangeText(NSRange(location: end, length: capacity)) { return (left, right as String) }
+            var lo = 0, hi = capacity
+            while lo < hi {
+                let count = (lo + hi + 1) / 2
+                if field.rangeText(NSRange(location: end, length: count)) != nil { lo = count } else { hi = count - 1 }
+            }
+            return (left, field.rangeText(NSRange(location: end, length: lo)) as String? ?? "")
+        }
+        let left = field.read(NSRange(location: source.range.location - before, length: before))
+        let right = field.read(NSRange(location: end, length: min(256, length - end)))
+        return (left?.text as String? ?? "", right?.text as String? ?? "")
+    }
+
+    @MainActor
+    func replace(_ source: PolishSource, with value: String) async throws {
+        try Task.checkCancellation()
+        let changed = ShortcutSettingsError("编辑位置或原文已改变，请重试。")
+        let failed = ShortcutSettingsError("宿主未确认替换原文。")
+        let field = try focusedActionField()
+        guard isCurrent(source) else { throw changed }
+        if value.utf8.elementsEqual(source.original.utf8) { return }
+        let axSource = source.accessibilityField != nil
+        let oldLength = axSource ? field?.length : length
+        let oldContext = context(for: source)
+        let output = NSRange(location: source.range.location, length: value.utf16.count)
+        guard output.length < NSNotFound - output.location else { throw failed }
+        let result = PolishSource(selection: output, range: output, original: value, accessibilityField: source.accessibilityField,
+                                  usesAXRangeText: source.usesAXRangeText)
+
+        // AX and IMK need not share coordinates. An AX-read source always stays bound to its field.
+        // An IMK-read source can use AX to select only after checking the actual selected text.
+        let needsSelection = source.range != source.selection
+        let selector = source.paragraphMarkers != nil ? kAXSelectedTextMarkerRangeAttribute : kAXSelectedTextRangeAttribute
+        let useField = field.map { (axSource || $0.selection == source.selection) && (!needsSelection || $0.settable(selector)) } == true
+        var changedSelection = false
+        func restoreSelection() {
+            guard changedSelection, let field, let current = try? focusedActionField(), CFEqual(field.element, current.element),
+                  field.selection == source.range, originalIsSelected(field) else { return }
+            if let caret = source.caretMarkers { _ = field.select(caret) } else { _ = field.select(source.selection) }
+        }
+        func originalIsSelected(_ field: AccessibleTextField) -> Bool {
+            let text = field.attribute(kAXSelectedTextAttribute) as? String ?? field.read(source.range)?.text as String?
+            if let text { return text.utf8.elementsEqual(source.original.utf8) }
+            return !axSource && selection == source.range && matchesText(source.original, in: source.range)
+        }
+        if useField, let field {
+            if let saved = source.accessibilityField, !CFEqual(field.element, saved) { throw changed }
+            changedSelection = needsSelection
+            if changedSelection, !field.select(source) { restoreSelection(); throw failed }
+            guard let current = try? focusedActionField(), CFEqual(field.element, current.element),
+                  field.selection == source.range, originalIsSelected(field) else { restoreSelection(); throw changed }
+            // Chromium can report a successful AXSelectedText write without editing the DOM.
+            // Its normal text insertion replaces the verified active selection in one edit.
+            insert(value)
+        } else {
+            if axSource {
+                let native = try actionSource(source.scope, selection: selection, length: length, field: nil)
+                guard source.selection == native.selection, source.range == native.range,
+                      source.original.utf8.elementsEqual(native.original.utf8) else { throw changed }
+            }
+            if source.selection == source.range { insert(value) }
+            else {
+                if case .system(let host) = self, !host.supportsProperty(UInt32(kTSMDocumentSupportDocumentAccessPropertyTag)) {
+                    throw ShortcutSettingsError("宿主不支持指定替换范围，请先选中文字。")
+                }
+                insert(value, replacing: source.range)
+            }
+        }
+        func confirmed() -> Bool {
+            let actual: String?
+            let newLength: Int?
+            if let saved = source.accessibilityField {
+                guard let current = try? focusedActionField(), CFEqual(current.element, saved) else { return false }
+                actual = (source.usesAXRangeText ? current.rangeText(output) : current.read(output)?.text) as String?
+                newLength = current.length
+            } else {
+                actual = text(in: output)
+                newLength = length
+            }
+            if let oldLength, oldLength >= source.range.length, let newLength,
+               newLength - (oldLength - source.range.length) != output.length { return false }
+            return actual?.utf8.elementsEqual(value.utf8) == true && context(for: result) == oldContext
+        }
+        // IMK may still be finishing the insert. Let the host answer AX before checking its text.
+        if case .system = self { try await Task.sleep(for: .milliseconds(8)) }
+        let deadline = ContinuousClock.now + .milliseconds(200)
+        while !confirmed() {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { restoreSelection(); throw failed }
+            try await Task.sleep(for: .milliseconds(8))
+        }
+    }
+
+    private static let periodBeforeLowercase = try! NSRegularExpression(pattern: #"\.[\t\p{Zs}]+(?=[a-z])"#)
+    private static let trailingAbbreviation = try! NSRegularExpression(pattern:
+        #"\b(?:(?i:(?:[a-z]\.){2,}|(?:mr|mrs|ms|dr|prof|sr|jr|vs|etc)\.)|[A-Z]\.)$"#)
+
+    private static func sentenceRange(in text: NSString, paragraph: NSRange, at position: Int) throws -> NSRange {
+        var first = paragraph.location
+        var end = NSMaxRange(paragraph)
+        func considerBoundary(_ boundary: Int) {
+            guard boundary > first && boundary < end else { return }
+            let previous = text.rangeOfCharacter(from: .whitespacesAndNewlines.inverted, options: .backwards,
+                                                 range: NSRange(location: first, length: boundary - first))
+            if previous.location != NSNotFound, text.character(at: previous.location) == 46 {
+                let start = max(first, previous.location - 16)
+                let tail = NSRange(location: start, length: NSMaxRange(previous) - start)
+                if trailingAbbreviation.firstMatch(in: text as String, range: tail) != nil { return }
+            }
+            if position < boundary { end = boundary } else { first = boundary }
+        }
+        text.enumerateSubstrings(in: paragraph, options: [.bySentences, .substringNotRequired]) { _, range, _, stop in
+            considerBoundary(NSMaxRange(range))
+            if end < NSMaxRange(paragraph) { stop.pointee = true }
+        }
+        // Foundation often joins a new lowercase Pinyin sentence to the English sentence before it.
+        let nativeRange = NSRange(location: first, length: end - first)
+        periodBeforeLowercase.enumerateMatches(in: text as String, range: nativeRange) { match, _, stop in
+            if let match { considerBoundary(NSMaxRange(match.range)) }
+            if end < NSMaxRange(nativeRange) { stop.pointee = true }
+        }
+        let sentence = NSRange(location: first, length: end - first)
+        let visible = CharacterSet.whitespacesAndNewlines.inverted
+        let head = text.rangeOfCharacter(from: visible, options: [], range: sentence)
+        let tail = text.rangeOfCharacter(from: visible, options: .backwards, range: sentence)
+        guard head.location != NSNotFound, tail.location != NSNotFound else { throw ActionReadFailure.unavailable }
+        return NSRange(location: head.location, length: NSMaxRange(tail) - head.location)
+    }
+
+    func actionSource(_ scope: ActionTextScope) throws -> PolishSource {
+        guard allowsAssistance else { throw ActionReadFailure.unavailable }
+        if scope != .precedingSentence, let field = try focusedActionField(), let caret = field.selection {
+            let markers = field.selectedMarkers
+            if let markers, field.losesSelectedParagraphBreaks(markers) {
+                let flat = field.parameter(kAXStringForTextMarkerRangeParameterizedAttribute, markers) as? String
+                let native = try? actionSource(scope, selection: selection, length: length, field: nil)
+                if let native, native.selection.length > 0, native.original.contains(where: \.isNewline), let flat,
+                   native.original.filter({ !$0.isNewline }).utf8.elementsEqual(flat.filter({ !$0.isNewline }).utf8) {
+                    return native
+                }
+                throw ShortcutSettingsError("编辑器未提供跨段选区的换行，请分段处理。")
+            }
+            do {
+                if let paragraph = try field.paragraph(at: caret) {
+                    if scope == .paragraph { return paragraph }
+                    let text = paragraph.original as NSString
+                    let whole = NSRange(location: 0, length: text.length)
+                    let position = min(caret.location - paragraph.range.location, text.length - 1)
+                    let part = try Self.sentenceRange(in: text, paragraph: whole, at: position)
+                    if part == whole { return paragraph }
+                    let range = NSRange(location: paragraph.range.location + part.location, length: part.length)
+                    let original = text.substring(with: part)
+                    guard let actual = field.rangeText(range), (actual as String).utf8.elementsEqual(original.utf8)
+                    else { throw ActionReadFailure.unavailable }
+                    return PolishSource(selection: caret, range: range, original: original, accessibilityField: field.element,
+                                        paragraphMarkers: paragraph.paragraphMarkers, enclosingParagraph: paragraph.range,
+                                        caretMarkers: markers, usesAXRangeText: true, scope: scope)
+                }
+                var source = try actionSource(scope, selection: caret, length: field.length, field: field)
+                source.caretMarkers = markers
+                source.scope = scope
+                if caret.length > 0, let selected = field.attribute(kAXSelectedTextAttribute) as? String {
+                    guard selected.utf8.elementsEqual(source.original.utf8) else { throw ActionReadFailure.unavailable }
+                    source.usesAXRangeText = (field.rangeText(caret) as String?)?.utf8.elementsEqual(selected.utf8) == true
+                }
+                guard isCurrent(source) else { throw ActionReadFailure.unavailable }
+                return source
+            }
+            catch ActionReadFailure.unavailable { /* Some fields expose the caret but no accessible text. */ }
+        }
+        return try actionSource(scope, selection: selection, length: scope == .precedingSentence ? nil : length, field: nil)
+    }
+
+    private func nativeParagraphLimit(after caret: Int) throws -> Int {
+        // Some IMK clients expose exact substrings but report length 0 and reject reads past EOF.
+        var low = 0, high = min(65_536, NSNotFound - 1 - caret)
+        var count = min(256, high)
+        while low < high {
+            if let value = read(NSRange(location: caret, length: count)), value.range.location == caret {
+                let newline = value.text.rangeOfCharacter(from: .newlines)
+                if newline.location != NSNotFound { return caret + NSMaxRange(newline) }
+                low = max(low, min(count, value.range.length))
+            }
+            if low == count { count = min(high, count * 2) }
+            else {
+                high = count - 1
+                count = low + (high - low + 1) / 2
+            }
+        }
+        let end = caret + low
+        // A cap on individual reads (or a split surrogate) must not look like the end of the document.
+        if hasText(at: end) { throw ActionReadFailure.unavailable }
+        return end
+    }
+
+    private func actionSource(_ scope: ActionTextScope, selection selected: NSRange, length fieldLength: Int?,
+                              field: AccessibleTextField?) throws -> PolishSource {
+        let unavailable = ActionReadFailure.unavailable
+        guard allowsAssistance else { throw unavailable }
+        let read = field.map { $0.read } ?? self.read
+        guard selected.location >= 0, selected.location < NSNotFound, selected.length >= 0,
+              selected.length <= NSNotFound - selected.location else { throw unavailable }
+        if selected.length > 0 {
+            guard let value = read(selected), value.range == selected else { throw unavailable }
+            return PolishSource(selection: selected, range: selected, original: value.text as String, accessibilityField: field?.element)
+        }
+        // The text to the right of the caret is outside a backward conversion, even in a host without length().
+        let length: Int
+        if scope == .precedingSentence { length = selected.location }
+        else if let fieldLength, fieldLength > 0, selected.location <= fieldLength { length = fieldLength }
+        else if field == nil, case .system = self { length = try nativeParagraphLimit(after: selected.location) }
+        else if fieldLength == 0 && selected.location == 0 { length = 0 }
+        else { throw unavailable }
+        var radius = 2048
+        while true {
+            let start = max(0, selected.location - radius)
+            let end = selected.location + min(radius, length - selected.location)
+            guard let content = read(NSRange(location: start, length: end - start)),
+                  content.range.location <= selected.location, NSMaxRange(content.range) >= selected.location else { throw unavailable }
+            let local = selected.location - content.range.location
+            var first = 0, contentsEnd = 0
+            content.text.getParagraphStart(&first, end: nil, contentsEnd: &contentsEnd,
+                                           for: NSRange(location: local, length: 0))
+            if scope == .precedingSentence { contentsEnd = min(contentsEnd, local) }
+            let hasStart = first > 0 || content.range.location == 0
+            let hasEnd = scope == .precedingSentence || contentsEnd < content.text.length || NSMaxRange(content.range) == length
+            if hasStart && hasEnd {
+                guard first < contentsEnd else { throw ShortcutSettingsError("当前段落为空。") }
+                var part = NSRange(location: first, length: contentsEnd - first)
+                if scope != .paragraph {
+                    let position = min(local, contentsEnd - 1)
+                    part = try Self.sentenceRange(in: content.text, paragraph: part, at: position)
+                }
+                return PolishSource(selection: selected,
+                                    range: NSRange(location: part.location + content.range.location, length: part.length),
+                                    original: content.text.substring(with: part), accessibilityField: field?.element)
+            }
+            // A host may return a shorter region than requested. Only use a proven paragraph boundary.
+            if !hasStart && (start == 0 || content.range.location > start + 1) { throw unavailable }
+            if !hasEnd && (end == length || NSMaxRange(content.range) < end - 1) { throw unavailable }
+            radius = radius > length / 2 ? length : radius * 2
+        }
+    }
+}

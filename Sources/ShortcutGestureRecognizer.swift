@@ -1,0 +1,79 @@
+import Foundation
+
+/// One recognizer belongs to one editing session. Switching fields discards its pending actions.
+final class ShortcutGestureRecognizer {
+    private var held: String?
+    private var pending: String?
+    private var second = false
+    private var holdFired = false
+    private var holdTimer: DispatchWorkItem?
+    private var singleTimer: DispatchWorkItem?
+    private var heldActions: [ShortcutGesture: GestureAction] = [:]
+    private var cancelHeldRecording: (() -> Void)?
+    private var trigger: ((GestureAction, Bool) -> Void)?
+
+    func down(_ chord: String, actions: [ShortcutGesture: GestureAction],
+              cancelHeldRecording: @escaping () -> Void = {}, trigger: @escaping (GestureAction, Bool) -> Void) {
+        guard held != chord else { return }
+        let isSecond = pending == chord
+        cancel()
+        guard !actions.isEmpty else { return }
+        held = chord
+        second = isSecond
+        heldActions = actions
+        self.trigger = trigger
+        self.cancelHeldRecording = cancelHeldRecording
+        if let action = actions[.hold] {
+            let timer = DispatchWorkItem { [weak self] in
+                guard let self, held == chord else { return }
+                holdFired = true
+                trigger(action, false)
+            }
+            holdTimer = timer
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: timer)
+        }
+    }
+
+    @discardableResult
+    func up(_ chord: String) -> Bool {
+        guard held == chord else { return false }
+        held = nil
+        holdTimer?.cancel()
+        holdTimer = nil
+        let action = trigger
+        let single = heldActions[.single]
+        if holdFired {
+            if heldActions[.hold] == .dictate { action?(.dictate, true) }
+        } else if let double = heldActions[.double] {
+            if second { action?(double, false) }
+            else {
+                pending = chord
+                let timer = DispatchWorkItem { [weak self] in
+                    guard let self, pending == chord else { return }
+                    pending = nil
+                    if let single { action?(single, false) }
+                }
+                singleTimer = timer
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: timer)
+            }
+        } else if let single { action?(single, false) }
+        trigger = nil
+        cancelHeldRecording = nil
+        heldActions = [:]
+        return true
+    }
+
+    func releaseKey(code: UInt16) -> Bool {
+        guard let held, held.hasPrefix("\(code):") else { return false }
+        return up(held)
+    }
+
+    func cancel() {
+        let cancelRecording = held != nil && holdFired && heldActions[.hold] == .dictate ? cancelHeldRecording : nil
+        holdTimer?.cancel(); holdTimer = nil
+        singleTimer?.cancel(); singleTimer = nil
+        held = nil; pending = nil; holdFired = false; second = false
+        heldActions = [:]; trigger = nil; cancelHeldRecording = nil
+        cancelRecording?()
+    }
+}
