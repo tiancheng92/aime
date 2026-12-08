@@ -196,8 +196,9 @@ final class UsageStatistics {
             var result: [DailyUsage] = []
             var rc = sqlite3_step(query)
             while rc == SQLITE_ROW {
+                guard let rawDay = sqlite3_column_text(query, 0) else { rc = sqlite3_step(query); continue }
                 func count(_ column: Int32) -> Int { Int(sqlite3_column_int64(query, column)) }
-                result.append(DailyUsage(day: String(cString: sqlite3_column_text(query, 0)), characters: count(1),
+                result.append(DailyUsage(day: String(cString: rawDay), characters: count(1),
                                         inputTokens: count(2), outputTokens: count(3), totalTokens: count(4),
                                         incompleteRequests: count(5), requests: count(6), missingInput: count(7),
                                         missingOutput: count(8), missingTotal: count(9),

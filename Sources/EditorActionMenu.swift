@@ -264,17 +264,21 @@ final class EditorActionMenu {
         correction = nil
     }
 
-    private func stillCurrent(checkFocus: Bool = false, observedFocus: AXUIElement? = nil) -> Bool {
+    private func stillCurrent(checkFocus: Bool = false, observedFocus: AXUIElement? = nil,
+                              allowTransientTimeout: Bool = false) -> Bool {
         guard let target, target.allowsAssistance else { return false }
         if case .system = target, !hostIsCurrent { return false }
         if case .trial(let view) = target, view.textStorage !== trialStorage { return false }
         if checkFocus, let focusedElement {
-            guard let current = observedFocus ?? target.focusedElement, CFEqual(focusedElement, current) else { return false }
+            if let observedFocus {
+                guard CFEqual(focusedElement, observedFocus) else { return false }
+            } else if !target.focusedElementLookup(timeout: allowTransientTimeout ? 0.10 : 0.20).matches(focusedElement) {
+                return false
+            }
         }
         if let source {
-            guard target.isCurrent(source) else { return false }
-            if checkFocus, let sourceContext { return target.context(for: source) == sourceContext }
-            return true
+            return target.isCurrent(source, allowTransientTimeout: allowTransientTimeout,
+                                    expectedContext: checkFocus ? sourceContext : nil)
         }
         guard target.selection == selection else { return false }
         if let conversion, let last = conversion.results.last {
@@ -338,7 +342,7 @@ final class EditorActionMenu {
                 guard let self, pendingKeyPick == nil else { return }
                 // replace verifies the updated text and its field while the host publishes the edit.
                 if case .verifyingWrite = self.display { return }
-                guard self.stillCurrent(checkFocus: true) else { self.close(); return }
+                guard self.stillCurrent(checkFocus: true, allowTransientTimeout: true) else { self.close(); return }
                 if self.hostPID != nil { self.updateTransientKeys() }
             }
         }
@@ -461,7 +465,8 @@ final class EditorActionMenu {
         if panel == nil { panel = CandidateWindow() }
         panel?.show(words: buttons[...], at: rect, clientLevel: level, target: target,
                     settings: settings, detail: text, labels: labels, symbols: symbols,
-                    detailStyle: style, selectedSlot: selectedSlot) { [weak self] in self?.pick($0) }
+                    detailStyle: style, selectedSlot: selectedSlot,
+                    onHover: style == .actionMenu ? { _ in } : nil) { [weak self] in self?.pick($0) }
     }
 
     private func pickFromKey(_ slot: Int) {
@@ -470,20 +475,36 @@ final class EditorActionMenu {
         guard pendingKeyPick == nil else { return }
         // IMK can return control to our run loop before the host can answer an AX focus query.
         pendingKeyPick = Task { @MainActor [weak self] in
+            var timedOut = false
             for _ in 0..<4 {
                 try? await Task.sleep(for: .milliseconds(20))
                 guard !Task.isCancelled, let self else { return }
                 guard hostIsCurrent else { close(); return }
                 var observed: AXUIElement?
-                if focusedElement != nil {
-                    guard let current = target.focusedElement(timeout: 0.025) else { continue }
-                    observed = current
+                if let expected = focusedElement {
+                    switch target.focusedElementLookup(timeout: 0.05) {
+                    case .element(let current):
+                        guard CFEqual(expected, current) else { close(); return }
+                        observed = current
+                    case .unavailable(.cannotComplete):
+                        timedOut = true
+                        continue
+                    case .unavailable, .untrusted:
+                        close()
+                        return
+                    }
                 }
                 pendingKeyPick = nil
                 pick(slot, observedFocus: observed)
                 return
             }
-            self?.close()
+            guard let self, !Task.isCancelled else { return }
+            pendingKeyPick = nil
+            if timedOut && hostIsCurrent {
+                pick(slot, observedFocus: nil)
+            } else {
+                close()
+            }
         }
     }
 

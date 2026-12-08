@@ -187,7 +187,7 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
             controls.spacing = 6
             gestureRows.append(SettingsLayout.row(title: action.title, control: controls))
         }
-        SettingsLayout.group("快捷手势", in: list, rows: gestureRows, spacingAfter: 8)
+        SettingsLayout.group("快捷手势", symbol: "hand.tap", in: list, rows: gestureRows, spacingAfter: 8)
 
         let capsIcon = SettingsLayout.statusBadge(symbol: "info.circle", tint: .secondaryLabelColor)
         capsHint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -201,12 +201,12 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
         capsHintRow.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true
         list.setCustomSpacing(14, after: capsHintRow)
 
-        let shortcutGroups: [(String, [ShortcutAction])] = [
-            ("输入与候选", [.toggleEnglish, .commit, .insertRaw, .cancel, .previousPage, .nextPage]),
-            ("按数字选词", (1...9).map(ShortcutAction.candidate)),
-            ("AI 动作", [.acceptSuggestion, .actionMenu])
+        let shortcutGroups: [(String, String, [ShortcutAction])] = [
+            ("输入与候选", "keyboard", [.toggleEnglish, .commit, .insertRaw, .cancel, .previousPage, .nextPage]),
+            ("按数字选词", "number.square", (1...9).map(ShortcutAction.candidate)),
+            ("AI 动作", "sparkles", [.acceptSuggestion, .actionMenu])
         ]
-        for (groupTitle, actions) in shortcutGroups {
+        for (groupTitle, symbol, actions) in shortcutGroups {
             let rows: [NSView] = actions.map { action in
                 let button = NSButton(title: "", target: self, action: #selector(beginRecording(_:)))
                 button.bezelStyle = .rounded
@@ -217,7 +217,7 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
                 shortcutButtons[action] = button
                 return SettingsLayout.row(title: action.title, control: button)
             }
-            SettingsLayout.group(groupTitle, in: list, rows: rows)
+            SettingsLayout.group(groupTitle, symbol: symbol, in: list, rows: rows)
         }
         return page
     }
@@ -228,16 +228,18 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
             ai.refresh()
             ai.setActive(tabs.selectedTabViewItem?.view === ai.view)
             apps.refresh()
-            if (window.contentView as? NSTabView)?.selectedTabViewItem?.view === usage { usage.reload() }
             settings.refresh()
             resetRecording()
         }
+        if tabs.selectedTabViewItem?.view === usage { usage.reload() }
         if window.isMiniaturized { window.deminiaturize(nil) }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
     }
 
     func tabView(_ tabView: NSTabView, willSelect tabViewItem: NSTabViewItem?) {
+        if window.firstResponder is NSTextView { window.makeFirstResponder(nil) }
+        if window.isVisible { SettingsLayout.animateTransition(on: tabs) }
         if let title = tabViewItem?.identifier as? String {
             window.toolbar?.selectedItemIdentifier = NSToolbarItem.Identifier(title)
         }
@@ -251,6 +253,7 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
     }
 
     func windowWillClose(_ notification: Notification) {
+        if window.firstResponder is NSTextView { window.makeFirstResponder(nil) }
         ai.setActive(false)
     }
 

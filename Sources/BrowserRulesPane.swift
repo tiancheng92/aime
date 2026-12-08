@@ -12,6 +12,7 @@ final class BrowserRulesPane: NSView, NSTableViewDataSource, NSTableViewDelegate
     private let status = SettingsLayout.caption("")
     private let accessIcon = SettingsLayout.statusBadge(symbol: "checkmark.circle.fill", tint: .systemGreen)
     private let access = NSTextField(labelWithString: "")
+    private lazy var authButton = NSButton(title: "授权辅助功能", target: self, action: #selector(authorize))
     private let back: () -> Void
     private var sites = [BrowserSiteRule]()
 
@@ -44,7 +45,7 @@ final class BrowserRulesPane: NSView, NSTableViewDataSource, NSTableViewDelegate
         address.target = self
         address.action = #selector(saveAddress)
         let addressRow = SettingsLayout.row(title: "地址栏", subtitle: "聚焦浏览器地址栏输入网址或搜索时使用的默认模式。", control: address)
-        SettingsLayout.group("地址栏", in: column, rows: [addressRow], spacingAfter: 12)
+        SettingsLayout.group("地址栏", symbol: "safari", in: column, rows: [addressRow], spacingAfter: 12)
 
         let hint = SettingsLayout.caption("按列表从上到下依次匹配，命中第一条规则即生效。")
         let scroll = NSScrollView()
@@ -94,12 +95,12 @@ final class BrowserRulesPane: NSView, NSTableViewDataSource, NSTableViewDelegate
         actions.alignment = .centerY
         actions.spacing = 6
         status.maximumNumberOfLines = 2
-        let (_, siteBox) = SettingsLayout.group("网站规则", in: column,
+        let (_, siteBox) = SettingsLayout.group("网站规则", symbol: "globe", in: column,
                                                 rows: [hint, tableContainer, editor, actions, status],
                                                 separated: false, spacingAfter: 12)
         siteBox.setContentHuggingPriority(.defaultLow, for: .vertical)
 
-        let authButton = button("授权辅助功能", #selector(authorize))
+        authButton.bezelStyle = .rounded
         authButton.bezelColor = .controlAccentColor
         let accessButtons = NSStackView(views: [authButton, button("打开系统设置", #selector(openSettings))])
         accessButtons.alignment = .centerY
@@ -111,7 +112,7 @@ final class BrowserRulesPane: NSView, NSTableViewDataSource, NSTableViewDelegate
         accessSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let permissions = NSStackView(views: [accessLeading, accessSpacer, accessButtons])
         permissions.alignment = .centerY
-        SettingsLayout.group("辅助功能权限", in: column, rows: [permissions], spacingAfter: 0)
+        SettingsLayout.group("辅助功能权限", symbol: "lock.shield", in: column, rows: [permissions], spacingAfter: 0)
 
         column.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14).isActive = true
 
@@ -135,6 +136,7 @@ final class BrowserRulesPane: NSView, NSTableViewDataSource, NSTableViewDelegate
         accessIcon.contentTintColor = trusted ? .systemGreen : .systemOrange
         access.stringValue = trusted ? "辅助功能已授权" : "辅助功能未授权"
         access.toolTip = "浏览器规则需要辅助功能权限。"
+        authButton.isHidden = trusted
     }
     @objc private func authorize() {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary

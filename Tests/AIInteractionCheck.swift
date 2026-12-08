@@ -497,12 +497,27 @@ private enum AIInteractionCheck {
         try policy.save(automatic, replacing: previous, keys: [:])
         setText("")
         let beforeAuto = InteractionModel.calls.count
+        let autoTypedAt = ProcessInfo.processInfo.systemUptime
         pinyin("nihao")
+        try await Task.sleep(for: .milliseconds(180))
+        try expect(InteractionModel.calls.count == beforeAuto, "首次达到自动门槛也应遵守停顿去抖，避免边打边发无效请求")
         let auto = try await waitForConversion(after: beforeAuto)
+        try expect(auto.time - autoTypedAt >= 0.45, "首次自动联想未按设定停顿时间去抖")
         try expect(engine.maxLocalCandidateLength == longCandidate.count && auto.input?.spelling == "nihao" &&
                    auto.input?.candidates.contains(longCandidate) == true && auto.input?.candidates.first == "好",
                    "非首选的长候选应满足自动门槛")
         try expect(auto.input?.fuzzyGroups == ["z/zh", "in/ing"], "自动转换未按设置顺序携带已启用音组")
+        // Backspacing below minimumLength must cancel the automatic round and not trigger AI for the remaining short input.
+        let callsBeforeShrink = InteractionModel.calls.count
+        key(kVK_Delete, "\u{7f}")
+        key(kVK_Delete, "\u{7f}")
+        key(kVK_Delete, "\u{7f}")
+        try await Task.sleep(for: .milliseconds(640))
+        try expect(editor.string == "ni" && detail.isEmpty && InteractionModel.calls.count == callsBeforeShrink,
+                   "从满门槛回删到低于门槛后，不应继续触发 AI 调用或保留旧建议")
+        // Re-type to restore the automatic round (served from local cache) for the fuzzy-change check below.
+        pinyin("hao")
+        try await wait("重新输入回满门槛后应恢复自动联想建议") { detail.contains("Tab") }
         try lexicon.setFuzzy("in/ing", enabled: false)
         if detail.contains("[Tab]") { key(kVK_Tab, "\t") }
         try await wait("切换音组后仍显示上一次自动转换的建议") { detail.isEmpty }
@@ -514,9 +529,10 @@ private enum AIInteractionCheck {
         above.manualEnabled = true
         try policy.save(above, replacing: reached, keys: [:])
         setText("")
+        let callsBeforeBelowThreshold = InteractionModel.calls.count
         pinyin("nihao")
         try await Task.sleep(for: .milliseconds(640))
-        try expect(InteractionModel.calls.count == beforeAuto + 1, "最长候选低于门槛 1 字时仍然自动触发")
+        try expect(InteractionModel.calls.count == callsBeforeBelowThreshold, "最长候选低于门槛 1 字时仍然自动触发")
 
         setText("服务切换", NSRange(location: 4, length: 0))
         pinyin("nihao")

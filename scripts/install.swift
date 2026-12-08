@@ -151,10 +151,19 @@ func processes(at app: URL, id: String) -> [NSRunningApplication] {
     }
 }
 
-func stop(_ app: URL, id: String, previouslyRunning: [NSRunningApplication] = []) throws {
-    let running = previouslyRunning + processes(at: app, id: id)
+func allProcesses(id: String) -> [NSRunningApplication] {
+    NSRunningApplication.runningApplications(withBundleIdentifier: id).filter {
+        $0.processIdentifier != getpid()
+    }
+}
+
+func stop(_ app: URL, id: String, previouslyRunning: [NSRunningApplication] = [], includeOtherLocations: Bool = false) throws {
+    let lookup: () -> [NSRunningApplication] = {
+        includeOtherLocations ? allProcesses(id: id) : processes(at: app, id: id)
+    }
+    let running = previouslyRunning + lookup()
     for process in running where !process.isTerminated { _ = process.terminate() }
-    guard waitUntil({ running.allSatisfy(\.isTerminated) && processes(at: app, id: id).isEmpty }) else {
+    guard waitUntil({ running.allSatisfy(\.isTerminated) && lookup().isEmpty }) else {
         throw failure("进程仍在使用 \(app.path)，无法迁移。")
     }
 }
@@ -309,7 +318,7 @@ func install(identity: String) throws {
             try stop(legacy, id: legacyID, previouslyRunning: legacyProcesses)
             try stop(backup, id: legacyID)
         }
-        try stop(destination, id: bundleID, previouslyRunning: newProcesses)
+        try stop(destination, id: bundleID, previouslyRunning: newProcesses, includeOtherLocations: true)
         let migrationStatus = try run(migration, ["prepare"], capture: true)
         dataMoved = migrationStatus == "moved"
         guard dataMoved || migrationStatus == "unchanged" else { throw failure("无法确认数据迁移状态。") }
@@ -338,7 +347,7 @@ func install(identity: String) throws {
             if guarded { try holdNewApp() }
             if expectedIDs(bundleID).contains(currentID()) { try switchToKeyboard() }
             if !newEnabled.contains(bundleID) { try setEnabled(bundleID, []) }
-            try stop(destination, id: bundleID)
+            try stop(destination, id: bundleID, includeOtherLocations: true)
             if registeredLogin { try run(newExecutable, ["--unregister-login-selection"]) }
             if dataMoved { try run(migration, ["rollback"]) }
             if parked { try restoreLegacyBundle(identity: identity) }

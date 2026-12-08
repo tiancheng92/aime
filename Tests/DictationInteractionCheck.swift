@@ -1,5 +1,61 @@
 import AppKit
 import Carbon
+import InputMethodKit
+
+// Keep the mock IMK client independent of the real foreground application's AX field.
+func AXIsProcessTrusted() -> Bool { false }
+
+private final class DictationMockClient: NSObject, IMKTextInput {
+    var text = ""
+    var selection = NSRange(location: 0, length: 0)
+    var marked = NSRange(location: NSNotFound, length: 0)
+    var lastReplacementRange: NSRange?
+
+    func insertText(_ string: Any!, replacementRange: NSRange) {
+        lastReplacementRange = replacementRange
+        // Simulate IMK hosts (e.g. Chromium/Electron/Terminal) that ignore explicit replacement ranges.
+        guard replacementRange.location == NSNotFound else { return }
+        let value = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
+        let ns = text as NSString
+        let clamped = NSRange(location: min(max(0, selection.location), ns.length),
+                              length: min(max(0, selection.length), max(0, ns.length - min(max(0, selection.location), ns.length))))
+        text = ns.replacingCharacters(in: clamped, with: value)
+        marked = NSRange(location: NSNotFound, length: 0)
+        selection = NSRange(location: clamped.location + value.utf16.count, length: 0)
+    }
+
+    func setMarkedText(_ string: Any!, selectionRange: NSRange, replacementRange: NSRange) {}
+    func selectedRange() -> NSRange { selection }
+    func markedRange() -> NSRange { marked }
+    func attributedSubstring(from range: NSRange) -> NSAttributedString! {
+        let ns = text as NSString
+        guard range.location >= 0, range.location <= ns.length else { return nil }
+        let len = min(max(0, range.length), ns.length - range.location)
+        return NSAttributedString(string: ns.substring(with: NSRange(location: range.location, length: len)))
+    }
+    func length() -> Int { (text as NSString).length }
+    func characterIndex(for point: NSPoint, tracking mappingMode: Int, inMarkedRange: UnsafeMutablePointer<ObjCBool>!) -> Int { 0 }
+    func attributes(forCharacterIndex index: Int, lineHeightRectangle: UnsafeMutablePointer<NSRect>!) -> [AnyHashable: Any]! {
+        lineHeightRectangle?.pointee = NSRect(x: 100, y: 100, width: 1, height: 18)
+        return [:]
+    }
+    func validAttributesForMarkedText() -> [Any]! { [] }
+    func overrideKeyboard(withKeyboardNamed keyboardUniqueName: String!) {}
+    func selectMode(_ modeIdentifier: String!) {}
+    func supportsUnicode() -> Bool { true }
+    func bundleIdentifier() -> String! { NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "" }
+    func windowLevel() -> CGWindowLevel { 0 }
+    func supportsProperty(_ property: TSMDocumentPropertyTag) -> Bool { false }
+    func uniqueClientIdentifierString() -> String! { "mock.dictation" }
+    func string(from range: NSRange, actualRange: NSRangePointer!) -> String! {
+        let ns = text as NSString
+        guard range.location >= 0, range.location <= ns.length else { return nil }
+        let clamped = NSRange(location: range.location, length: min(max(0, range.length), ns.length - range.location))
+        actualRange?.pointee = clamped
+        return ns.substring(with: clamped)
+    }
+    func firstRect(forCharacterRange aRange: NSRange, actualRange: NSRangePointer!) -> NSRect { .zero }
+}
 
 private final class TestMicrophone: Dictating {
     var send: ((DictationEvent) -> Void)?
@@ -66,6 +122,9 @@ enum DictationInteractionCheck {
         finish?(.final("明天开会"))
         finish?(.final("重复"))
         precondition(editor.string == "🧪前明天开会后", "松手后最终识别应直接替换原选区且只写一次")
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+        precondition(!NSApp.windows.contains(where: { $0 is CandidateWindow && $0.isVisible }),
+                     "未配置 AI 时听写上屏不应弹出润色错误提示")
         let recorded = try UsageStatistics(databaseURL: db).days().reduce(0) { $0 + $1.characters }
         precondition(recorded == 4, "听写只计一次最终上屏的字数")
 
@@ -113,6 +172,27 @@ enum DictationInteractionCheck {
         precondition(mic.stops == stops + 1)
         mic.send?(.final("自定义"))
         precondition(editor.string == "自定义" + committed, "已有单按手势应再次触发停止并直接上屏")
-        print("听写交互通过：长按、松手直接上屏、提早或迟到的识别、统计、取消、换焦点、继续输入及原有手势。")
+
+        let firstField = AXUIElementCreateApplication(1001)
+        let otherField = AXUIElementCreateApplication(1002)
+        precondition(CompositionTarget.FocusedElementLookup.element(firstField).matches(firstField))
+        precondition(!CompositionTarget.FocusedElementLookup.element(otherField).matches(firstField), "切换到同应用其它输入框时应判定失焦")
+        precondition(CompositionTarget.FocusedElementLookup.unavailable(.cannotComplete).matches(firstField), "AX 瞬时超时不应误判失焦并取消听写")
+        precondition(!CompositionTarget.FocusedElementLookup.unavailable(.noValue).matches(firstField), "AX 明确无焦点元素时应判定失焦")
+        precondition(!CompositionTarget.FocusedElementLookup.untrusted.matches(firstField))
+
+        let hostClient = DictationMockClient()
+        hostClient.text = "前旧后"
+        hostClient.selection = NSRange(location: 1, length: 1)
+        let hostTarget = CompositionTarget.system(hostClient)
+        precondition(editor.composition.gestureKey(custom.key.chord, pressed: true, target: hostTarget))
+        precondition(editor.composition.gestureKey(custom.key.chord, pressed: false, target: hostTarget))
+        precondition(editor.composition.gestureKey(custom.key.chord, pressed: true, target: hostTarget))
+        precondition(editor.composition.gestureKey(custom.key.chord, pressed: false, target: hostTarget))
+        mic.send?(.final("语音上屏"))
+        precondition(hostClient.lastReplacementRange == NSRange(location: NSNotFound, length: NSNotFound),
+                     "听写上屏应使用 NSNotFound 替换当前选区，兼容不支持显式 replacementRange 的宿主")
+        precondition(hostClient.text == "前语音上屏后", "系统宿主应正常替换选区并上屏")
+        print("听写交互通过：长按、松手直接上屏、提早或迟到的识别、统计、取消、换焦点、AX超时容错、IMK替换范围兼容、继续输入及原有手势。")
     }
 }

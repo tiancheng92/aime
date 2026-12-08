@@ -77,6 +77,26 @@ enum DictationCheck {
         precondition(DictationSession.recognitionError(NSError(domain: "kLSRErrorDomain", code: 201)).contains("听写识别中选择「大模型」"))
         precondition(!DictationSession.recognitionError(NSError(domain: "test", code: 201)).contains("键盘中开启听写"))
 
+        var partial = ""
+        precondition(DictationSession.deviceRecognitionEvent(text: "明天开会", isFinal: false, error: nil, stopped: false, lastPartial: &partial) == .partial("明天开会"))
+        precondition(partial == "明天开会")
+        precondition(DictationSession.deviceRecognitionEvent(text: "", isFinal: true, error: nil, stopped: true, lastPartial: &partial) == .final("明天开会"),
+                     "松手后空 final 应回退到最近一次有效 partial")
+        precondition(DictationSession.deviceRecognitionEvent(text: "", isFinal: false, error: NSError(domain: "kAFAssistantErrorDomain", code: 1110), stopped: true, lastPartial: &partial) == .final("明天开会"),
+                     "松手后识别收尾报错但已有 partial 时应上屏")
+        precondition(DictationSession.deviceTimeoutEvent(lastPartial: partial) == .final("明天开会"),
+                     "松手后等待 final 超时但已有 partial 时应上屏")
+        if case .failure = DictationSession.deviceRecognitionEvent(text: "", isFinal: false, error: NSError(domain: "test", code: 1), stopped: false, lastPartial: &partial) {} else {
+            fatalError("未松手时的识别报错仍应失败")
+        }
+        var emptyPartial = ""
+        if case .failure = DictationSession.deviceRecognitionEvent(text: "", isFinal: true, error: nil, stopped: true, lastPartial: &emptyPartial) {} else {
+            fatalError("无任何识别文字时的空 final 应失败")
+        }
+        if case .failure = DictationSession.deviceTimeoutEvent(lastPartial: "") {} else {
+            fatalError("无任何识别文字时的超时应失败")
+        }
+
         let wavURL = temp.appendingPathComponent("test.wav")
         do {
             let file = try AVAudioFile(forWriting: wavURL, settings: MicrophoneWAV.format)

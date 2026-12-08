@@ -581,6 +581,33 @@ struct PinyinEngineCheck {
         let tsv = try store.exportPersonalWordsTSV()
         precondition(tsv.contains("乔丹之石\tqiaodanzhishi") && tsv.contains("暗黑核网\tanheihewang"))
 
+        // Exported TSV (unspaced codes) and mixed English+Chinese unspaced codes must re-import cleanly.
+        let syllables = Set(try String(contentsOf: resources.appendingPathComponent("syllables.txt"), encoding: .utf8)
+            .split(separator: "\n").map(String.init))
+        let reimportDB = directory.appendingPathComponent("reimport.sqlite3")
+        let reimportStore = try PinyinLexicon(url: reimportDB)
+        let roundTrip = try reimportStore.preview(tsv + "OpenAI接口\topenaijiekou\n", syllables: syllables)
+        precondition(roundTrip.invalidLines.isEmpty && roundTrip.words.count >= 3,
+                     "导出的连写拼音 TSV 应能无错重新导入，无效行：\(roundTrip.invalidLines)")
+        let roundTripSaved = try reimportStore.save(roundTrip)
+        precondition(roundTripSaved == roundTrip.words.count)
+        let invalidUnspaced = try reimportStore.preview("坏词\tbogus\n", syllables: syllables)
+        precondition(invalidUnspaced.invalidLines == [1], "非法连写编码仍应判为无效行")
+
+        // Verify f/hu canonicalization and simultaneous f/h + f/hu matching.
+        let fhuMask = 1 << PinyinLexicon.groups.firstIndex(of: "f/hu")!
+        let fhMask = 1 << PinyinLexicon.groups.firstIndex(of: "f/h")!
+        for (a, b) in [("hu", "fu"), ("hong", "feng"), ("hui", "fei"), ("hunli", "fenli"),
+                       ("huan", "fan"), ("huo", "fo"), ("huni", "funi")] {
+            precondition(PinyinLexicon.fuzzyCanonical(a, mask: fhuMask) == PinyinLexicon.fuzzyCanonical(b, mask: fhuMask),
+                         "f/hu 规范化未对齐：\(a) vs \(b)")
+        }
+        precondition(PinyinLexicon.fuzzyCanonical("han", mask: fhuMask) != PinyinLexicon.fuzzyCanonical("fan", mask: fhuMask))
+        let bothFH = fhMask | fhuMask
+        precondition(PinyinLexicon.fuzzyCanonical("huan", mask: bothFH) == PinyinLexicon.fuzzyCanonical("fan", mask: bothFH)
+                     && PinyinLexicon.fuzzyCanonical("han", mask: bothFH) == PinyinLexicon.fuzzyCanonical("fan", mask: bothFH),
+                     "同时开启 f/h 与 f/hu 时 huan/han/fan 应均可互相匹配")
+
         // Auto-learning must reject single chars, incomplete spellings, fuzzy duplicates of system/personal words.
         try store.setFuzzy("en/eng", enabled: true)
         try store.setFuzzy("in/ing", enabled: true)
@@ -594,6 +621,17 @@ struct PinyinEngineCheck {
             let saved = try store.words(for: badCode, limit: 5)
             precondition(!saved.contains(badTerm), "不应自动收录 \(badCode) → \(badTerm)，实际：\(saved)")
         }
+
+        // Cross-connection cache coherence: writes from a separate SQLite connection must invalidate caches immediately.
+        let externalStore = try PinyinLexicon(url: store.databaseURL)
+        _ = try store.candidateSettings()
+        _ = try store.words(for: "kuajincheng", limit: 5)
+        try externalStore.setCandidatePageSize(7)
+        try externalStore.upsertPersonalWord(code: "kuajincheng", term: "跨进程词", uses: 2)
+        let refreshedPageSize = try store.candidateSettings().pageSize
+        let refreshedWords = try store.words(for: "kuajincheng", limit: 5)
+        precondition(refreshedPageSize == 7, "跨连接修改每页候选数后缓存应立即失效")
+        precondition(refreshedWords == ["跨进程词"], "跨连接新增个人词后缓存应立即失效")
         print("个人词库管理、模糊音个人词匹配、长句前缀组合、学习中收录与防污染过滤通过")
     }
 }

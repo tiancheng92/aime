@@ -99,6 +99,7 @@ final class DictationSession: Dictating {
     private var engine: AVAudioEngine?
     private var deviceChange: NSObjectProtocol?
     private var timeout: DispatchWorkItem?
+    private var lastPartial = ""
 
     init(settings: AISettings = .shared, requestMicrophone: @escaping PermissionRequest = { AVCaptureDevice.requestAccess(for: .audio, completionHandler: $0) },
          requestRecognition: @escaping PermissionRequest = { reply in
@@ -279,15 +280,11 @@ final class DictationSession: Dictating {
             DispatchQueue.main.async {
                 guard let self, self.id == id else { return }
                 let text = result?.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if result?.isFinal == true, !text.isEmpty {
-                    self.finish(.final(text))
-                } else if let error {
-                    self.finish(.failure(Self.recognitionError(error)))
-                } else if result?.isFinal == true {
-                    self.finish(.failure("没有识别到语音。请重新开始听写。"))
-                } else if !text.isEmpty {
-                    self.receive?(.partial(text))
-                }
+                guard let event = Self.deviceRecognitionEvent(text: text, isFinal: result?.isFinal == true,
+                                                              error: error, stopped: self.engine == nil,
+                                                              lastPartial: &self.lastPartial) else { return }
+                if case .partial = event { self.receive?(event) }
+                else { self.finish(event) }
             }
         }
         do {
@@ -304,6 +301,28 @@ final class DictationSession: Dictating {
         // End the buffer before the recognizer's roughly one-minute task limit.
         schedule(after: 55, id: id) { $0.stop() }
         receive?(.recording)
+    }
+
+    static func deviceRecognitionEvent(text: String, isFinal: Bool, error: Error?,
+                                       stopped: Bool, lastPartial: inout String) -> DictationEvent? {
+        if isFinal, !text.isEmpty { return .final(text) }
+        if let error {
+            if stopped, !lastPartial.isEmpty { return .final(lastPartial) }
+            return .failure(recognitionError(error))
+        }
+        if isFinal {
+            if !lastPartial.isEmpty { return .final(lastPartial) }
+            return .failure("没有识别到语音。请重新开始听写。")
+        }
+        if !text.isEmpty {
+            lastPartial = text
+            return .partial(text)
+        }
+        return nil
+    }
+
+    static func deviceTimeoutEvent(lastPartial: String) -> DictationEvent {
+        lastPartial.isEmpty ? .failure("等待听写结果超时，请重新开始。") : .final(lastPartial)
     }
 
     static func recognitionError(_ error: Error) -> String {
@@ -326,12 +345,13 @@ final class DictationSession: Dictating {
         }
         guard engine != nil else { return }
         releaseMicrophone()
-        schedule(after: 10, id: id) { $0.finish(.failure("等待听写结果超时，请重新开始。")) }
+        schedule(after: 10, id: id) { $0.finish(Self.deviceTimeoutEvent(lastPartial: $0.lastPartial)) }
     }
 
     func cancel() {
         id = nil
         receive = nil
+        lastPartial = ""
         if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
         configObserver = nil
         capturedConfig = nil

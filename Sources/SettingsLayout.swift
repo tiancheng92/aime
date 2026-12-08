@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 
 final class FlippedDocumentView: NSView {
     override var isFlipped: Bool { true }
@@ -11,6 +12,8 @@ final class SettingsCardBox: NSBox {
         titlePosition = .noTitle
         cornerRadius = SettingsLayout.cardRadius
         borderWidth = 0.5
+        wantsLayer = true
+        layer?.cornerCurve = .continuous
         updateColors()
     }
 
@@ -21,15 +24,14 @@ final class SettingsCardBox: NSBox {
         updateColors()
     }
 
-    override func updateLayer() {
-        super.updateLayer()
-        updateColors()
-    }
-
     private func updateColors() {
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        fillColor = dark ? NSColor.white.withAlphaComponent(0.045) : NSColor.controlBackgroundColor.withAlphaComponent(0.88)
-        borderColor = dark ? NSColor.white.withAlphaComponent(0.11) : NSColor.black.withAlphaComponent(0.08)
+        fillColor = dark ? NSColor.white.withAlphaComponent(0.052) : NSColor.white.withAlphaComponent(0.76)
+        borderColor = dark ? NSColor.white.withAlphaComponent(0.12) : NSColor.black.withAlphaComponent(0.08)
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = dark ? 0 : 0.045
+        layer?.shadowRadius = 4
+        layer?.shadowOffset = CGSize(width: 0, height: -1)
     }
 }
 
@@ -37,7 +39,7 @@ final class SettingsInsetContainer: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 7
+        layer?.cornerRadius = 8
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
         layer?.borderWidth = 0.5
@@ -58,8 +60,39 @@ final class SettingsInsetContainer: NSView {
 
     private func updateColors() {
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        layer?.backgroundColor = (dark ? NSColor.black.withAlphaComponent(0.18) : NSColor.textBackgroundColor.withAlphaComponent(0.75)).cgColor
-        layer?.borderColor = (dark ? NSColor.white.withAlphaComponent(0.10) : NSColor.black.withAlphaComponent(0.09)).cgColor
+        layer?.backgroundColor = (dark ? NSColor.black.withAlphaComponent(0.22) : NSColor.textBackgroundColor.withAlphaComponent(0.88)).cgColor
+        layer?.borderColor = (dark ? NSColor.white.withAlphaComponent(0.11) : NSColor.black.withAlphaComponent(0.085)).cgColor
+    }
+}
+
+final class SettingsMetricTile: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 9
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 0.5
+        updateColors()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    override func updateLayer() {
+        super.updateLayer()
+        updateColors()
+    }
+
+    private func updateColors() {
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = (dark ? NSColor.white.withAlphaComponent(0.035) : NSColor.black.withAlphaComponent(0.024)).cgColor
+            layer?.borderColor = (dark ? NSColor.white.withAlphaComponent(0.09) : NSColor.black.withAlphaComponent(0.06)).cgColor
+        }
     }
 }
 
@@ -67,7 +100,7 @@ final class SettingsHairlineView: NSView {
     override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 1) }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.separatorColor.withAlphaComponent(0.55).setFill()
+        NSColor.separatorColor.withAlphaComponent(0.48).setFill()
         NSRect(x: 0, y: floor(bounds.midY), width: bounds.width, height: 0.5).fill()
     }
 }
@@ -76,10 +109,20 @@ final class SettingsHairlineView: NSView {
 enum SettingsLayout {
     nonisolated static let horizontalInset: CGFloat = 24
     nonisolated static let verticalInset: CGFloat = 18
-    nonisolated static let groupSpacing: CGFloat = 14
-    nonisolated static let cardRadius: CGFloat = 10
-    nonisolated static let cardPaddingH: CGFloat = 15
+    nonisolated static let groupSpacing: CGFloat = 15
+    nonisolated static let cardRadius: CGFloat = 11
+    nonisolated static let cardPaddingH: CGFloat = 16
     nonisolated static let cardPaddingV: CGFloat = 10
+
+    static func animateTransition(on view: NSView, duration: CFTimeInterval = 0.16) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        view.wantsLayer = true
+        let transition = CATransition()
+        transition.type = .fade
+        transition.duration = duration
+        transition.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+        view.layer?.add(transition, forKey: "settings-transition")
+    }
 
     static func column(in page: NSView, topInset: CGFloat = verticalInset, bottomInset: CGFloat = verticalInset) -> NSStackView {
         let stack = NSStackView()
@@ -254,7 +297,7 @@ enum SettingsLayout {
     }
 
     @discardableResult
-    static func group(_ title: String, in column: NSStackView, rows: [NSView],
+    static func group(_ title: String, symbol: String? = nil, in column: NSStackView, rows: [NSView],
                       separated: Bool = true, trailing: NSView? = nil,
                       rowSpacing: CGFloat = 9, paddingV: CGFloat = cardPaddingV,
                       spacingAfter: CGFloat = groupSpacing) -> (heading: NSTextField, box: NSBox) {
@@ -262,8 +305,11 @@ enum SettingsLayout {
         let headerRow = NSStackView()
         headerRow.orientation = .horizontal
         headerRow.alignment = .centerY
-        headerRow.spacing = 8
-        headerRow.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 2)
+        headerRow.spacing = 6
+        headerRow.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 1, right: 2)
+        if let symbol {
+            headerRow.addArrangedSubview(statusBadge(symbol: symbol, tint: .secondaryLabelColor))
+        }
         headerRow.addArrangedSubview(titleLabel)
         if let trailing {
             let spacer = NSView()

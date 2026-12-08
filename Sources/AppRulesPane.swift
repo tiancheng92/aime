@@ -47,7 +47,7 @@ final class AppRulesPane: NSView {
             subtitle: "为 Chrome 与 Safari 单独指定地址栏及特定网站的输入模式。",
             control: browserButton
         )
-        SettingsLayout.group("全局与浏览器", in: column, rows: [defaultRow, browserRow])
+        SettingsLayout.group("全局与浏览器", symbol: "globe", in: column, rows: [defaultRow, browserRow])
 
         add.bezelStyle = .rounded
         add.image = NSImage(systemSymbolName: "plus", accessibilityDescription: nil)?
@@ -79,7 +79,7 @@ final class AppRulesPane: NSView {
             scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 180)
         ])
 
-        let (_, appsBox) = SettingsLayout.group("按应用例外", in: column, rows: [scroll], separated: false, trailing: add, spacingAfter: 8)
+        let (_, appsBox) = SettingsLayout.group("按应用例外", symbol: "macwindow.on.rectangle", in: column, rows: [scroll], separated: false, trailing: add, spacingAfter: 8)
         appsBox.setContentHuggingPriority(.defaultLow, for: .vertical)
         column.addArrangedSubview(status)
         column.bottomAnchor.constraint(equalTo: applicationPage.bottomAnchor, constant: -16).isActive = true
@@ -91,6 +91,7 @@ final class AppRulesPane: NSView {
         guard let store, browserPage == nil else { return }
         let page = BrowserRulesPane(store: store) { [weak self] in
             guard let self else { return }
+            SettingsLayout.animateTransition(on: self)
             browserPage?.removeFromSuperview()
             browserPage = nil
             applicationPage.isHidden = false
@@ -98,6 +99,7 @@ final class AppRulesPane: NSView {
         }
         page.frame = bounds
         page.autoresizingMask = [.width, .height]
+        SettingsLayout.animateTransition(on: self)
         applicationPage.isHidden = true
         addSubview(page)
         browserPage = page
@@ -193,6 +195,7 @@ final class AppRulesPane: NSView {
         guard let store else { return }
         do {
             try store.setDefaultInputMode(defaultMode.indexOfSelectedItem == 1 ? .english : .chinese)
+            status.stringValue = ""
         } catch {
             refresh()
             status.stringValue = error.localizedDescription
@@ -234,6 +237,7 @@ final class AppRulesPane: NSView {
         guard let store, let id = sender.identifier?.rawValue, let rule = rules.first(where: { $0.bundleID == id }) else { return }
         do {
             try store.setAppRule(AppInputRule(bundleID: id, name: rule.name, mode: sender.indexOfSelectedItem == 1 ? .english : .chinese))
+            status.stringValue = ""
         } catch {
             refresh()
             status.stringValue = error.localizedDescription

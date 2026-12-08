@@ -176,7 +176,7 @@ final class PersonalLexiconPane: NSView, NSTableViewDataSource, NSTableViewDeleg
 
         status.maximumNumberOfLines = 2
 
-        let (_, box) = SettingsLayout.group("词条列表", in: column,
+        let (_, box) = SettingsLayout.group("词条列表", symbol: "list.bullet.rectangle", in: column,
                                             rows: [toolbar, summaryLabel, tableContainer, savedControls, pendingControls, status],
                                             separated: false, rowSpacing: 8, spacingAfter: 0)
         box.setContentHuggingPriority(.defaultLow, for: .vertical)

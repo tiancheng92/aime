@@ -27,6 +27,13 @@ struct PinyinCandidateSettings: Hashable {
     var fuzzyGroups: [String] {
         PinyinLexicon.groups.enumerated().compactMap { fuzzyMask & (1 << $0.offset) != 0 ? $0.element : nil }
     }
+
+    func matchesConversionSettings(_ other: PinyinCandidateSettings) -> Bool {
+        dictionary == other.dictionary
+            && fuzzyMask == other.fuzzyMask
+            && fuzzyNaturalRank == other.fuzzyNaturalRank
+            && domains == other.domains
+    }
 }
 
 enum AppInputMode: String, Codable { case chinese, english }
@@ -204,8 +211,56 @@ final class PinyinLexicon {
     private var aiSyllables = Set<String>()
     private(set) var availableDomains = [PinyinDomain]()
     private var domainsByID = [String: PinyinDomain]()
-    private typealias MixedRow = (domain: PinyinDomain, code: [UInt8], term: String, reading: String)
+    private var dataVersionStmt: OpaquePointer?
+    private var lastDataVersion: Int64 = -1
+    private var cachedCandidateSettings: PinyinCandidateSettings?
+    private var cachedPairedPunctuation: Bool?
+    private var cachedPersonalIndex: PersonalWordIndex?
+    private typealias MixedRow = (domain: PinyinDomain, code: [UInt8], word: MixedDomainWord)
     private var mixedByPrefix = [String: [MixedRow]]()
+
+    private final class PersonalWordIndex {
+        struct Entry {
+            let word: PinyinWord
+            let rank: Int
+            let codeLen: Int
+        }
+
+        let entries: [Entry]
+        let exactByCode: [String: [Entry]]
+        let hasPrefixEntries: Bool
+        private var fuzzyByMask: [Int: [String: [Entry]]] = [:]
+
+        init(words: [PinyinWord]) {
+            var list = [Entry]()
+            list.reserveCapacity(words.count)
+            var exact = [String: [Entry]]()
+            exact.reserveCapacity(words.count)
+            var anyPrefix = false
+            for (rank, word) in words.enumerated() {
+                let len = word.code.utf8.count
+                let entry = Entry(word: word, rank: rank, codeLen: len)
+                list.append(entry)
+                exact[word.code, default: []].append(entry)
+                if len >= 4 && word.text.count >= 2 { anyPrefix = true }
+            }
+            entries = list
+            exactByCode = exact
+            hasPrefixEntries = anyPrefix
+        }
+
+        func fuzzyIndex(for mask: Int) -> [String: [Entry]] {
+            if let cached = fuzzyByMask[mask] { return cached }
+            var index = [String: [Entry]]()
+            index.reserveCapacity(entries.count)
+            for entry in entries {
+                let canonical = PinyinLexicon.fuzzyCanonical(entry.word.code, mask: mask)
+                index[canonical, default: []].append(entry)
+            }
+            fuzzyByMask[mask] = index
+            return index
+        }
+    }
 
     init(url: URL, domainDatabaseURL: URL? = PinyinLexicon.bundledDomains) throws {
         databaseURL = url.standardizedFileURL
@@ -259,7 +314,50 @@ final class PinyinLexicon {
             }
         }
     }
-    deinit { sqlite3_close(systemWords); sqlite3_close(domainDB); sqlite3_close(db) }
+    deinit {
+        sqlite3_finalize(dataVersionStmt)
+        sqlite3_close(systemWords)
+        sqlite3_close(domainDB)
+        sqlite3_close(db)
+    }
+
+    private func invalidateCache() {
+        cachedCandidateSettings = nil
+        cachedPairedPunctuation = nil
+        cachedPersonalIndex = nil
+    }
+
+    private func ensureFreshCache() {
+        guard let db else { return }
+        if dataVersionStmt == nil {
+            _ = sqlite3_prepare_v2(db, "PRAGMA data_version", -1, &dataVersionStmt, nil)
+        }
+        guard let stmt = dataVersionStmt else {
+            invalidateCache()
+            return
+        }
+        let rc = sqlite3_step(stmt)
+        let version = rc == SQLITE_ROW ? sqlite3_column_int64(stmt, 0) : -1
+        sqlite3_reset(stmt)
+        if version != lastDataVersion || version < 0 {
+            lastDataVersion = version
+            invalidateCache()
+        }
+    }
+
+    private func personalWordIndex() throws -> PersonalWordIndex {
+        ensureFreshCache()
+        if let cachedPersonalIndex { return cachedPersonalIndex }
+        var words = [PinyinWord]()
+        try run("SELECT code, term FROM pinyin_words ORDER BY uses DESC, rowid") { row in
+            let code = String(cString: sqlite3_column_text(row, 0))
+            let term = String(cString: sqlite3_column_text(row, 1))
+            words.append(PinyinWord(text: term, code: code))
+        }
+        let index = PersonalWordIndex(words: words)
+        cachedPersonalIndex = index
+        return index
+    }
 
     static let initials = ["z/zh", "c/ch", "s/sh", "n/l", "f/h", "f/hu"]
     static let finals = ["an/ang", "en/eng", "in/ing", "ian/iang", "uan/uang"]
@@ -267,6 +365,8 @@ final class PinyinLexicon {
     static let groups = initials + finals
 
     func candidateSettings() throws -> PinyinCandidateSettings {
+        ensureFreshCache()
+        if let cachedCandidateSettings { return cachedCandidateSettings }
         var result = PinyinCandidateSettings()
         try run("""
             SELECT name, value FROM pinyin_preferences WHERE name IN ('system_dictionary','candidate_page_size','emoji_enabled','fuzzy_natural_rank')
@@ -288,6 +388,7 @@ final class PinyinLexicon {
                 result.fuzzyMask |= 1 << index
             }
         }
+        cachedCandidateSettings = result
         return result
     }
 
@@ -298,10 +399,13 @@ final class PinyinLexicon {
     func candidatePageSize() throws -> Int { try candidateSettings().pageSize }
 
     func pairedPunctuationEnabled() throws -> Bool {
+        ensureFreshCache()
+        if let cachedPairedPunctuation { return cachedPairedPunctuation }
         var enabled = true
         try run("SELECT value FROM pinyin_preferences WHERE name='paired_punctuation'") { row in
             enabled = String(cString: sqlite3_column_text(row, 0)) != "0"
         }
+        cachedPairedPunctuation = enabled
         return enabled
     }
 
@@ -324,6 +428,7 @@ final class PinyinLexicon {
 
     func setDictionary(_ dictionary: PinyinDictionary) throws {
         try setPreference("system_dictionary", dictionary.rawValue)
+        notify(.pinyinCandidateSettingsChanged)
     }
 
     func setCandidatePageSize(_ count: Int) throws {
@@ -347,6 +452,7 @@ final class PinyinLexicon {
             INSERT INTO pinyin_preferences(name,value) VALUES(?,?)
             ON CONFLICT(name) DO UPDATE SET value=excluded.value
             """, [name, value])
+        invalidateCache()
     }
 
     func appRules() throws -> [AppInputRule] {
@@ -447,10 +553,12 @@ final class PinyinLexicon {
     func setFuzzy(_ group: String, enabled: Bool) throws {
         guard Self.groups.contains(group) else { throw PinyinDataError("未知模糊音音组。") }
         try setOption(group, enabled: enabled)
+        notify(.pinyinCandidateSettingsChanged)
     }
 
     func setDomain(_ domain: PinyinDomain, enabled: Bool) throws {
         try setOption("domain." + domain.rawValue, enabled: enabled)
+        notify(.pinyinCandidateSettingsChanged)
     }
 
     private func mixedRows(prefix: String, in domainDB: OpaquePointer) throws -> [MixedRow] {
@@ -463,8 +571,10 @@ final class PinyinLexicon {
             ORDER BY length(code) DESC, (term GLOB '*[A-Z]*') DESC, weight DESC,term
             """, [prefix, prefix + "{"], on: domainDB) { row in
             guard let domain = domainsByID[String(cString: sqlite3_column_text(row, 0))] else { return }
-            rows.append((domain, Array(String(cString: sqlite3_column_text(row, 1)).utf8),
-                         String(cString: sqlite3_column_text(row, 2)), String(cString: sqlite3_column_text(row, 3))))
+            let term = String(cString: sqlite3_column_text(row, 2))
+            let reading = String(cString: sqlite3_column_text(row, 3))
+            guard let word = MixedDomainWord(term: term, reading: reading) else { return }
+            rows.append((domain, Array(String(cString: sqlite3_column_text(row, 1)).utf8), word))
         }
         mixedByPrefix[prefix] = rows
         return rows
@@ -495,9 +605,8 @@ final class PinyinLexicon {
                 guard end <= lower.count, lower[i..<end].elementsEqual(row.code) else { continue }
                 let score = row.code.count + coverage[end]
                 guard score > coverage[i] || (score == coverage[i] && choices[i] == nil),
-                      let word = MixedDomainWord(term: row.term, reading: row.reading),
-                      separators.allSatisfy({ $0 <= i || $0 >= end || word.boundaries.contains($0 - i) }),
-                      let text = word.rendering(original[i..<end], syllables: syllables) else { continue }
+                      separators.allSatisfy({ $0 <= i || $0 >= end || row.word.boundaries.contains($0 - i) }),
+                      let text = row.word.rendering(original[i..<end], syllables: syllables) else { continue }
                 choices[i] = (end, text)
                 coverage[i] = score
             }
@@ -542,100 +651,152 @@ final class PinyinLexicon {
     private func setOption(_ name: String, enabled: Bool) throws {
         try run("INSERT INTO pinyin_options(name,enabled) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET enabled=excluded.enabled",
                 [name, enabled ? "1" : "0"])
+        invalidateCache()
     }
 
     func words(for input: String, limit: Int) throws -> [String] {
-        var words = [String]()
-        try run("SELECT term FROM pinyin_words WHERE code=? ORDER BY uses DESC, rowid LIMIT ?",
-                [input, String(limit)]) { words.append(String(cString: sqlite3_column_text($0, 0))) }
-        return words
+        guard limit > 0, !input.isEmpty else { return [] }
+        let index = try personalWordIndex()
+        guard let bucket = index.exactByCode[input] else { return [] }
+        return bucket.prefix(limit).map(\.word.text)
     }
 
     static func fuzzyCanonical(_ code: String, mask: Int) -> String {
-        guard mask != 0 else { return code }
-        var chars = Array(code)
-        // 0: z/zh, 1: c/ch, 2: s/sh
-        if (mask & 0b111) != 0 {
-            var out = [Character]()
-            out.reserveCapacity(chars.count)
-            var i = 0
-            while i < chars.count {
-                let c = chars[i]
-                let nextIsH = i + 1 < chars.count && chars[i + 1] == "h"
-                if nextIsH && ((c == "z" && (mask & (1 << 0)) != 0)
-                               || (c == "c" && (mask & (1 << 1)) != 0)
-                               || (c == "s" && (mask & (1 << 2)) != 0)) {
-                    out.append(c)
-                    i += 2
-                } else {
-                    out.append(c)
-                    i += 1
-                }
+        guard mask != 0, !code.isEmpty else { return code }
+        let bytes = Array(code.utf8)
+        let count = bytes.count
+        let bA: UInt8 = 97, bC: UInt8 = 99, bE: UInt8 = 101, bF: UInt8 = 102, bG: UInt8 = 103
+        let bH: UInt8 = 104, bI: UInt8 = 105, bL: UInt8 = 108, bN: UInt8 = 110, bO: UInt8 = 111
+        let bS: UInt8 = 115, bU: UInt8 = 117, bV: UInt8 = 118, bZ: UInt8 = 122
+
+        var stage = [UInt8]()
+        stage.reserveCapacity(count)
+        let hasZ = (mask & (1 << 0)) != 0
+        let hasC = (mask & (1 << 1)) != 0
+        let hasS = (mask & (1 << 2)) != 0
+        let hasNL = (mask & (1 << 3)) != 0
+        let hasFH = (mask & (1 << 4)) != 0
+        let hasFHU = (mask & (1 << 5)) != 0
+
+        // Step 1: z/zh, c/ch, s/sh, n/l
+        var i = 0
+        while i < count {
+            var c = bytes[i]
+            if i + 1 < count, bytes[i + 1] == bH,
+               (c == bZ && hasZ) || (c == bC && hasC) || (c == bS && hasS) {
+                stage.append(c)
+                i += 2
+                continue
             }
-            chars = out
+            if hasNL && c == bL { c = bN }
+            stage.append(c)
+            i += 1
         }
-        // 3: n/l (l only appears as initial in pinyin)
-        if (mask & (1 << 3)) != 0 {
-            chars = chars.map { $0 == "l" ? "n" : $0 }
-        }
-        // 4: f/h (skip h after z/c/s)
-        if (mask & (1 << 4)) != 0 {
-            for i in chars.indices where chars[i] == "h" {
-                let prev: Character? = i > 0 ? chars[i - 1] : nil
-                if prev != "z" && prev != "c" && prev != "s" {
-                    chars[i] = "f"
+
+        // Step 2: f/hu (must run before f/h; skip h after z/c/s)
+        if hasFHU {
+            var out = [UInt8]()
+            out.reserveCapacity(stage.count)
+            let n = stage.count
+            i = 0
+            while i < n {
+                let prev: UInt8 = i > 0 ? stage[i - 1] : 0
+                if stage[i] == bH, prev != bZ && prev != bC && prev != bS {
+                    let rem = n - i
+                    if rem >= 4, stage[i + 1] == bO, stage[i + 2] == bN, stage[i + 3] == bG {
+                        out.append(contentsOf: [bF, bE, bN, bG])
+                        i += 4
+                        continue
+                    }
+                    if rem >= 2, stage[i + 1] == bU {
+                        if rem >= 3, stage[i + 2] == bA || stage[i + 2] == bO {
+                            out.append(bF)
+                            i += 2
+                            continue
+                        }
+                        if rem >= 3, stage[i + 2] == bI {
+                            out.append(contentsOf: [bF, bE, bI])
+                            i += 3
+                            continue
+                        }
+                        if rem >= 3, stage[i + 2] == bN {
+                            let next = rem >= 4 ? stage[i + 3] : 0
+                            let isVowel = next == bA || next == bE || next == bI || next == bO || next == bU || next == bV
+                            if !isVowel {
+                                out.append(contentsOf: [bF, bE, bN])
+                                i += 3
+                                continue
+                            }
+                        }
+                        out.append(contentsOf: [bF, bU])
+                        i += 2
+                        continue
+                    }
                 }
+                out.append(stage[i])
+                i += 1
+            }
+            stage = out
+        }
+
+        // Step 3: f/h (skip h after z/c/s)
+        if hasFH {
+            for idx in stage.indices where stage[idx] == bH {
+                let prev: UInt8 = idx > 0 ? stage[idx - 1] : 0
+                if prev != bZ && prev != bC && prev != bS { stage[idx] = bF }
             }
         }
-        // 5: f/hu (skip hu after z/c/s)
-        if (mask & (1 << 5)) != 0 {
-            var out = [Character]()
-            out.reserveCapacity(chars.count)
-            var i = 0
-            while i < chars.count {
-                let prev: Character? = i > 0 ? chars[i - 1] : nil
-                if chars[i] == "h", i + 1 < chars.count, chars[i + 1] == "u",
-                   prev != "z" && prev != "c" && prev != "s" {
-                    out.append("f")
-                    i += 2
-                } else {
-                    out.append(chars[i])
-                    i += 1
+
+        // Step 4: nasal finals (ian/iang, uan/uang, an/ang, en/eng, in/ing)
+        let hasAN = (mask & (1 << 6)) != 0
+        let hasEN = (mask & (1 << 7)) != 0
+        let hasIN = (mask & (1 << 8)) != 0
+        let hasIAN = (mask & (1 << 9)) != 0
+        let hasUAN = (mask & (1 << 10)) != 0
+        if hasAN || hasEN || hasIN || hasIAN || hasUAN {
+            var out = [UInt8]()
+            out.reserveCapacity(stage.count)
+            for b in stage {
+                if b == bG, out.count >= 2, out[out.count - 1] == bN {
+                    let prev = out[out.count - 2]
+                    if prev == bA {
+                        if hasAN { continue }
+                        if out.count >= 3 {
+                            let beforeA = out[out.count - 3]
+                            if (beforeA == bI && hasIAN) || (beforeA == bU && hasUAN) { continue }
+                        }
+                    } else if prev == bE && hasEN {
+                        continue
+                    } else if prev == bI && hasIN {
+                        continue
+                    }
                 }
+                out.append(b)
             }
-            chars = out
+            stage = out
         }
-        var s = String(chars)
-        // 9: ian/iang, 10: uan/uang, 6: an/ang, 7: en/eng, 8: in/ing
-        if (mask & (1 << 9)) != 0 { s = s.replacingOccurrences(of: "iang", with: "ian") }
-        if (mask & (1 << 10)) != 0 { s = s.replacingOccurrences(of: "uang", with: "uan") }
-        if (mask & (1 << 6)) != 0 { s = s.replacingOccurrences(of: "ang", with: "an") }
-        if (mask & (1 << 7)) != 0 { s = s.replacingOccurrences(of: "eng", with: "en") }
-        if (mask & (1 << 8)) != 0 { s = s.replacingOccurrences(of: "ing", with: "in") }
-        return s
+        return String(decoding: stage, as: UTF8.self)
     }
 
     /// Returns exact matches first, then fuzzy matches (when fuzzyMask != 0) from personal lexicon.
     func matchingPersonalWords(for input: String, fuzzyMask: Int, limit: Int) throws -> [PinyinWord] {
         guard limit > 0, !input.isEmpty else { return [] }
+        let index = try personalWordIndex()
         var result = [PinyinWord]()
         var seen = Set<String>()
-        try run("SELECT code, term FROM pinyin_words WHERE code=? ORDER BY uses DESC, rowid LIMIT ?",
-                [input, String(limit)]) { row in
-            let code = String(cString: sqlite3_column_text(row, 0))
-            let term = String(cString: sqlite3_column_text(row, 1))
-            if seen.insert(term).inserted { result.append(PinyinWord(text: term, code: code)) }
+        if let exact = index.exactByCode[input] {
+            for entry in exact {
+                guard result.count < limit else { return result }
+                if seen.insert(entry.word.text).inserted { result.append(entry.word) }
+            }
         }
         guard fuzzyMask != 0, result.count < limit else { return result }
         let targetCanonical = Self.fuzzyCanonical(input, mask: fuzzyMask)
-        try run("SELECT code, term FROM pinyin_words ORDER BY uses DESC, rowid") { row in
-            guard result.count < limit else { return }
-            let code = String(cString: sqlite3_column_text(row, 0))
-            let term = String(cString: sqlite3_column_text(row, 1))
-            guard code != input, !seen.contains(term) else { return }
-            if Self.fuzzyCanonical(code, mask: fuzzyMask) == targetCanonical {
-                seen.insert(term)
-                result.append(PinyinWord(text: term, code: code))
+        if let bucket = index.fuzzyIndex(for: fuzzyMask)[targetCanonical] {
+            for entry in bucket {
+                guard result.count < limit else { break }
+                guard entry.word.code != input, seen.insert(entry.word.text).inserted else { continue }
+                result.append(entry.word)
             }
         }
         return result
@@ -644,42 +805,51 @@ final class PinyinLexicon {
     /// Matches multi-character personal phrases that cover a prefix of a longer input (e.g. "qiaodanzhishizhenhao").
     func personalPrefixMatches(for input: String, fuzzyMask: Int, limit: Int) throws -> [(word: PinyinWord, rest: String)] {
         guard limit > 0, input.count >= 5 else { return [] }
+        let index = try personalWordIndex()
+        guard index.hasPrefixEntries else { return [] }
         var result = [(word: PinyinWord, rest: String)]()
         var seen = Set<String>()
-        try run("SELECT code, term FROM pinyin_words WHERE length(code) >= 4 AND length(code) < ? ORDER BY length(code) DESC, uses DESC, rowid",
-                [String(input.utf8.count)]) { row in
-            guard result.count < limit else { return }
-            let code = String(cString: sqlite3_column_text(row, 0))
-            let term = String(cString: sqlite3_column_text(row, 1))
-            guard term.count >= 2, !seen.contains(term) else { return }
-            if input.hasPrefix(code) {
-                let rest = String(input.dropFirst(code.count))
-                if !rest.isEmpty {
-                    seen.insert(term)
-                    result.append((PinyinWord(text: term, code: code), rest))
-                }
+        let inputLen = input.count
+        for len in stride(from: inputLen - 1, through: 4, by: -1) {
+            guard result.count < limit else { return result }
+            let prefix = String(input.prefix(len))
+            guard let bucket = index.exactByCode[prefix] else { continue }
+            for entry in bucket where entry.word.text.count >= 2 {
+                guard result.count < limit else { return result }
+                guard seen.insert(entry.word.text).inserted else { continue }
+                let rest = String(input.dropFirst(len))
+                if !rest.isEmpty { result.append((entry.word, rest)) }
             }
         }
         guard fuzzyMask != 0, result.count < limit else { return result }
         let canonicalInput = Self.fuzzyCanonical(input, mask: fuzzyMask)
-        try run("SELECT code, term FROM pinyin_words WHERE length(code) >= 4 ORDER BY length(code) DESC, uses DESC, rowid") { row in
-            guard result.count < limit else { return }
-            let code = String(cString: sqlite3_column_text(row, 0))
-            let term = String(cString: sqlite3_column_text(row, 1))
-            guard term.count >= 2, !seen.contains(term) else { return }
-            let canonicalCode = Self.fuzzyCanonical(code, mask: fuzzyMask)
-            guard canonicalCode.count >= 4, canonicalCode.count < canonicalInput.count,
-                  canonicalInput.hasPrefix(canonicalCode) else { return }
+        guard canonicalInput.count > 4 else { return result }
+        let fuzzyMap = index.fuzzyIndex(for: fuzzyMask)
+        var candidates = [(entry: PersonalWordIndex.Entry, canonicalCode: String)]()
+        for len in stride(from: canonicalInput.count - 1, through: 4, by: -1) {
+            let prefix = String(canonicalInput.prefix(len))
+            guard let bucket = fuzzyMap[prefix] else { continue }
+            for entry in bucket where entry.word.text.count >= 2 && !seen.contains(entry.word.text) {
+                candidates.append((entry, prefix))
+            }
+        }
+        candidates.sort { lhs, rhs in
+            if lhs.entry.codeLen != rhs.entry.codeLen { return lhs.entry.codeLen > rhs.entry.codeLen }
+            return lhs.entry.rank < rhs.entry.rank
+        }
+        for (entry, canonicalCode) in candidates {
+            guard result.count < limit else { break }
+            guard !seen.contains(entry.word.text) else { continue }
             let minLen = max(4, canonicalCode.count)
-            let maxLen = min(input.count - 1, code.count + 4)
-            guard minLen <= maxLen else { return }
+            let maxLen = min(inputLen - 1, entry.word.code.count + 4)
+            guard minLen <= maxLen else { continue }
             for len in stride(from: maxLen, through: minLen, by: -1) {
                 let prefix = String(input.prefix(len))
                 if Self.fuzzyCanonical(prefix, mask: fuzzyMask) == canonicalCode {
                     let rest = String(input.dropFirst(len))
                     if !rest.isEmpty {
-                        seen.insert(term)
-                        result.append((PinyinWord(text: term, code: code), rest))
+                        seen.insert(entry.word.text)
+                        result.append((entry.word, rest))
                     }
                     break
                 }
@@ -747,10 +917,14 @@ final class PinyinLexicon {
             try? run("ROLLBACK")
             throw error
         }
+        invalidateCache()
+        notify(.pinyinCandidateSettingsChanged)
     }
 
     func deletePersonalWord(code: String, term: String) throws {
         try run("DELETE FROM pinyin_words WHERE code=? AND term=?", [code, term])
+        invalidateCache()
+        notify(.pinyinCandidateSettingsChanged)
     }
 
     func promotePendingWord(code: String, term: String) throws {
@@ -763,6 +937,8 @@ final class PinyinLexicon {
             try? run("ROLLBACK")
             throw error
         }
+        invalidateCache()
+        notify(.pinyinCandidateSettingsChanged)
     }
 
     func deletePendingWord(code: String, term: String) throws {
@@ -776,6 +952,7 @@ final class PinyinLexicon {
 
     func learn(_ word: PinyinWord) throws {
         try run("UPDATE pinyin_words SET uses=uses+1 WHERE code=? AND term=?", [word.code, word.text])
+        invalidateCache()
     }
 
     func recordNewWord(_ word: PinyinWord, alternateCodes: [String] = []) throws {
@@ -816,6 +993,7 @@ final class PinyinLexicon {
             }
             if known { try run("DELETE FROM pinyin_word_confirmations WHERE code=? AND term=?", pair) }
             try run("COMMIT")
+            if known { invalidateCache() }
         } catch {
             try? run("ROLLBACK")
             throw error
@@ -902,9 +1080,9 @@ final class PinyinLexicon {
             }
             let reading = columns[1].lowercased().replacingOccurrences(of: "ü", with: "v")
             let parts = reading.split(whereSeparator: { $0 == " " || $0 == "'" }).map(String.init)
-            let latin = columns[0].lowercased().utf8.split { !(97...122).contains($0) }
-                .map { String(decoding: $0, as: UTF8.self) }
-            guard !parts.isEmpty, parts.allSatisfy({ syllables.contains($0) || latin.contains($0) }) else {
+            let latin = Set(columns[0].lowercased().utf8.split { !(97...122).contains($0) }
+                .map { String(decoding: $0, as: UTF8.self) })
+            guard !parts.isEmpty, parts.allSatisfy({ Self.canSegmentReading($0, syllables: syllables, latin: latin) }) else {
                 result.invalidLines.append(index + 1)
                 continue
             }
@@ -915,6 +1093,26 @@ final class PinyinLexicon {
             if present { result.duplicates += 1 } else { result.words.append(word) }
         }
         return result
+    }
+
+    private static func canSegmentReading(_ text: String, syllables: Set<String>, latin: Set<String>) -> Bool {
+        if syllables.contains(text) || latin.contains(text) { return true }
+        guard !text.isEmpty, text.utf8.allSatisfy({ (97...122).contains($0) }) else { return false }
+        let chars = Array(text)
+        let count = chars.count
+        let maxTokenLength = max(6, latin.map(\.count).max() ?? 0)
+        var reachable = Array(repeating: false, count: count + 1)
+        reachable[0] = true
+        for start in 0..<count where reachable[start] {
+            let limit = min(count, start + maxTokenLength)
+            for end in (start + 1)...limit where !reachable[end] {
+                let piece = String(chars[start..<end])
+                if syllables.contains(piece) || latin.contains(piece) {
+                    reachable[end] = true
+                }
+            }
+        }
+        return reachable[count]
     }
 
     @discardableResult
@@ -929,6 +1127,7 @@ final class PinyinLexicon {
                 added += Int(sqlite3_changes(db))
             }
             try run("COMMIT")
+            if added > 0 { invalidateCache() }
         } catch {
             try? run("ROLLBACK")
             throw error

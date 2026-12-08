@@ -68,13 +68,17 @@ final class PinyinEngine {
         try? lexicon?.recordNewWord(PinyinWord(text: text, code: code), alternateCodes: alternateCodes)
     }
 
+    private static var fuzzySyllableMaps = [Int: [String: [String]]]()
+
     private static func fuzzySyllableMap(mask: Int) -> [String: [String]] {
+        if let cached = fuzzySyllableMaps[mask] { return cached }
         var map = [String: [String]]()
         for syl in Self.syllables {
             let text = String(syl)
             let canonical = PinyinLexicon.fuzzyCanonical(text, mask: mask)
             map[canonical, default: []].append(text)
         }
+        if !Self.syllables.isEmpty { fuzzySyllableMaps[mask] = map }
         return map
     }
 
@@ -82,7 +86,7 @@ final class PinyinEngine {
     /// Rejects abbreviated/incomplete inputs such as `shur` ("输入") or `dangq` ("当前").
     private static func segmentCompleteSyllables(_ code: String, expectedCount: Int,
                                                  fuzzyMap: [String: [String]], mask: Int) -> [String]? {
-        guard !Self.syllables.isEmpty, expectedCount >= 2 else { return nil }
+        guard !Self.syllables.isEmpty, expectedCount >= 2, expectedCount <= 32 else { return nil }
         let chars = Array(code)
         let n = chars.count
         var failed = Set<Int>()
@@ -98,7 +102,7 @@ final class PinyinEngine {
             if remaining == 0 { return pos == n ? [] : nil }
             let left = n - pos
             if left < remaining || left > remaining * 6 { return nil }
-            let key = pos * 64 + remaining
+            let key = pos * 1024 + remaining
             if failed.contains(key) { return nil }
             let maxLen = min(6, left - (remaining - 1))
             for len in stride(from: maxLen, through: 1, by: -1) {
@@ -647,9 +651,16 @@ final class PinyinEngine {
         return capitals.count > 1 ? capitals.endIndex : word.endIndex
     }
 
+    private static var englishWordCache = [String: Bool]()
+
     private static func isEnglishWord(_ text: Substring) -> Bool {
-        NSSpellChecker.shared.checkSpelling(of: String(text), startingAt: 0, language: "en_US", wrap: false,
-                                            inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
+        let key = String(text)
+        if let cached = englishWordCache[key] { return cached }
+        let valid = NSSpellChecker.shared.checkSpelling(of: key, startingAt: 0, language: "en_US", wrap: false,
+                                                        inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
+        if englishWordCache.count >= 1024 { englishWordCache.removeAll(keepingCapacity: true) }
+        englishWordCache[key] = valid
+        return valid
     }
 
     private func plainCandidates(for input: String, limit: Int) -> [String] {

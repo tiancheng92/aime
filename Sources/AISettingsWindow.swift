@@ -94,13 +94,16 @@ private final class EndpointForm: NSObject {
         grid.rowSpacing = 9
         grid.columnSpacing = 12
         grid.translatesAutoresizingMaskIntoConstraints = false
-        let container = NSView()
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 520, height: 130))
+        container.autoresizingMask = [.width, .height]
         container.addSubview(grid)
+        let bottom = grid.bottomAnchor.constraint(lessThanOrEqualTo: container.bottomAnchor)
+        bottom.priority = .defaultHigh
         NSLayoutConstraint.activate([
             grid.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             grid.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             grid.topAnchor.constraint(equalTo: container.topAnchor, constant: 4),
-            grid.bottomAnchor.constraint(lessThanOrEqualTo: container.bottomAnchor)
+            bottom
         ])
         return container
     }
@@ -202,9 +205,9 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
             }
         }
         tabs.delegate = self
-        tabs.heightAnchor.constraint(equalToConstant: 116).isActive = true
+        tabs.heightAnchor.constraint(equalToConstant: 130).isActive = true
         let providerRow = SettingsLayout.row(title: "当前服务", control: providerSwitch)
-        SettingsLayout.group("模型服务", in: stack, rows: [providerRow, SettingsLayout.hairline(), tabs, usage],
+        SettingsLayout.group("模型服务", symbol: "cpu", in: stack, rows: [providerRow, SettingsLayout.hairline(), tabs, usage],
                              separated: false, rowSpacing: 10)
         tabs.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -(SettingsLayout.cardPaddingH * 2)).isActive = true
 
@@ -236,7 +239,7 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
         triggerToggles.orientation = .vertical
         triggerToggles.alignment = .leading
         triggerToggles.spacing = 7
-        SettingsLayout.group("拼音 AI 候选", in: stack, rows: [triggerToggles, countRow, delayRow])
+        SettingsLayout.group("拼音 AI 候选", symbol: "sparkles", in: stack, rows: [triggerToggles, countRow, delayRow])
 
         for (field, label) in [(firstLanguage, "第一种翻译语言"), (secondLanguage, "第二种翻译语言")] {
             field.addItems(withObjectValues: ["简体中文", "繁体中文", "英语", "日语", "韩语", "法语", "德语", "西班牙语", "俄语"])
@@ -256,7 +259,7 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
         langControls.alignment = .centerY
         langControls.spacing = 7
         let langRow = SettingsLayout.row(title: "双向翻译语言", subtitle: "执行「翻译」时自动识别原文并互译。", control: langControls)
-        SettingsLayout.group("双向翻译", in: stack, rows: [langRow])
+        SettingsLayout.group("双向翻译", symbol: "globe", in: stack, rows: [langRow])
 
         dictationSource.addItems(withTitles: DictationProvider.allCases.map(\.title))
         dictationSource.setAccessibilityLabel("听写识别来源")
@@ -284,7 +287,7 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
         modelControls.alignment = .centerY
         modelControls.spacing = 6
         modelRow = SettingsLayout.row(title: "OpenRouter 转写模型", control: modelControls)
-        SettingsLayout.group("语音听写", in: stack, rows: [dictationRow, modelRow, dictationHelp], separated: false, rowSpacing: 9)
+        SettingsLayout.group("语音听写", symbol: "mic", in: stack, rows: [dictationRow, modelRow, dictationHelp], separated: false, rowSpacing: 9)
     }
 
     func refresh() {
@@ -352,6 +355,7 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
     @objc private func switchProvider(_ sender: NSSegmentedControl) {
         let index = sender.selectedSegment
         guard AIProvider.allCases.indices.contains(index) else { return }
+        if view.window?.isVisible == true { SettingsLayout.animateTransition(on: tabs, duration: 0.14) }
         tabs.selectTabViewItem(withIdentifier: AIProvider.allCases[index].rawValue)
     }
 
@@ -470,7 +474,9 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
         guard !loading else { return }
         do {
             guard let original, var config = draft() else { return }
-            guard let minimumLength = Int(count.stringValue), let seconds = Double(delay.stringValue) else {
+            let trimmedCount = count.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedDelay = delay.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let minimumLength = Int(trimmedCount), let seconds = Double(trimmedDelay) else {
                 if !silentIfInvalid { status.stringValue = "请填写有效的字数和停顿秒数。" }
                 return
             }

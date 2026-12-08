@@ -937,5 +937,27 @@ enum TrialCheck {
         send(kVK_ANSI_0, ")", .shift)
         precondition(client.text == "（）" && client.selection.location == 2,
                      "直接提交的括号应可通过右括号跳过：\(client.text) sel=\(client.selection)")
+
+        // 12. Bracket single-character selection ([ / ]) applies to Chinese words only, not English or date expansions.
+        resetClient()
+        for (c, s) in [(kVK_ANSI_N, "n"), (kVK_ANSI_I, "i"), (kVK_ANSI_H, "h"), (kVK_ANSI_A, "a"), (kVK_ANSI_O, "o")] { send(c, s) }
+        send(kVK_ANSI_LeftBracket, "[")
+        precondition(client.text == "你", "中文多字词按 [ 应以词定字取首字：\(client.text)")
+        resetClient()
+        for (c, s) in [(kVK_ANSI_N, "n"), (kVK_ANSI_I, "i"), (kVK_ANSI_H, "h"), (kVK_ANSI_A, "a"), (kVK_ANSI_O, "o")] { send(c, s) }
+        send(kVK_ANSI_RightBracket, "]")
+        precondition(client.text == "好", "中文多字词按 ] 应以词定字取末字：\(client.text)")
+        resetClient()
+        for (c, s) in [(kVK_ANSI_D, "d"), (kVK_ANSI_A, "a"), (kVK_ANSI_T, "t"), (kVK_ANSI_E, "e")] { send(c, s) }
+        send(kVK_ANSI_LeftBracket, "[")
+        precondition(client.text.contains("【") && client.text.count > 4, "日期扩展词按 [ 不应截断为单字符：\(client.text)")
+
+        // 13. Long-document `before` context aligns to 128-unit blocks for stable server-side KV prompt caching.
+        precondition(CompositionTarget.beforeWindowStart(for: 0) == 0)
+        precondition(CompositionTarget.beforeWindowStart(for: 256) == 0)
+        precondition(CompositionTarget.beforeWindowStart(for: 257) == 128)
+        precondition(CompositionTarget.beforeWindowStart(for: 383) == 128)
+        precondition(CompositionTarget.beforeWindowStart(for: 384) == 256)
+        precondition(CompositionTarget.beforeWindowStart(for: 511) == 256)
     }
 }

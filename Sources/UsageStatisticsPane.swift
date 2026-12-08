@@ -1,14 +1,5 @@
 import AppKit
 
-private final class VerticalHairlineView: NSView {
-    override var intrinsicContentSize: NSSize { NSSize(width: 1, height: NSView.noIntrinsicMetric) }
-
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor.separatorColor.withAlphaComponent(0.55).setFill()
-        NSRect(x: floor(bounds.midX), y: 4, width: 0.5, height: max(0, bounds.height - 8)).fill()
-    }
-}
-
 @MainActor
 final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private let statistics = UsageStatistics(databaseURL: PinyinLexicon.settingsURL)
@@ -60,44 +51,56 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
         refresh.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold))
         refresh.imagePosition = .imageLeading
-        let (_, tableBox) = SettingsLayout.group("每日用量", in: column, rows: [status, tableContainer], separated: false, trailing: refresh)
+        let (_, tableBox) = SettingsLayout.group("每日用量", symbol: "chart.bar", in: column, rows: [status, tableContainer], separated: false, trailing: refresh)
         tableBox.setContentHuggingPriority(.defaultLow, for: .vertical)
 
-        func makeMetricColumn(title: String, field: NSTextField, accent: Bool = false) -> NSStackView {
+        func makeMetricTile(title: String, symbol: String, field: NSTextField, accent: Bool = false) -> SettingsMetricTile {
+            let icon = SettingsLayout.statusBadge(symbol: symbol, tint: accent ? .controlAccentColor : .secondaryLabelColor)
             let label = SettingsLayout.caption(title)
             label.font = .systemFont(ofSize: 11.5, weight: .medium)
-            field.font = .monospacedDigitSystemFont(ofSize: 16, weight: .semibold)
+            let header = NSStackView(views: [icon, label])
+            header.orientation = .horizontal
+            header.alignment = .centerY
+            header.spacing = 5
+
+            field.font = .monospacedDigitSystemFont(ofSize: 17, weight: .semibold)
             field.textColor = accent ? .controlAccentColor : .labelColor
             field.alignment = .left
             field.lineBreakMode = .byTruncatingTail
             field.setAccessibilityLabel(title)
             field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            let stack = NSStackView(views: [label, field])
+
+            let stack = NSStackView(views: [header, field])
             stack.orientation = .vertical
             stack.alignment = .leading
-            stack.spacing = 4
-            stack.edgeInsets = NSEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
-            return stack
+            stack.spacing = 6
+            stack.translatesAutoresizingMaskIntoConstraints = false
+
+            let tile = SettingsMetricTile()
+            tile.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.leadingAnchor.constraint(equalTo: tile.leadingAnchor, constant: 12),
+                stack.trailingAnchor.constraint(equalTo: tile.trailingAnchor, constant: -12),
+                stack.topAnchor.constraint(equalTo: tile.topAnchor, constant: 10),
+                stack.bottomAnchor.constraint(equalTo: tile.bottomAnchor, constant: -10)
+            ])
+            return tile
         }
 
-        let localCol = makeMetricColumn(title: "本地缓存命中率", field: localRate)
-        let serverCol = makeMetricColumn(title: "服务端缓存命中率", field: serverRate)
-        let costCol = makeMetricColumn(title: "费用", field: cost, accent: true)
-        let div1 = VerticalHairlineView()
-        let div2 = VerticalHairlineView()
+        let localCol = makeMetricTile(title: "本地缓存命中率", symbol: "bolt.fill", field: localRate)
+        let serverCol = makeMetricTile(title: "服务端缓存命中率", symbol: "server.rack", field: serverRate)
+        let costCol = makeMetricTile(title: "费用", symbol: "creditcard", field: cost, accent: true)
 
-        let metricsRow = NSStackView(views: [localCol, div1, serverCol, div2, costCol])
+        let metricsRow = NSStackView(views: [localCol, serverCol, costCol])
         metricsRow.orientation = .horizontal
         metricsRow.alignment = .centerY
-        metricsRow.spacing = 12
+        metricsRow.spacing = 10
         NSLayoutConstraint.activate([
             localCol.widthAnchor.constraint(equalTo: serverCol.widthAnchor),
-            serverCol.widthAnchor.constraint(equalTo: costCol.widthAnchor),
-            div1.heightAnchor.constraint(equalTo: metricsRow.heightAnchor),
-            div2.heightAnchor.constraint(equalTo: metricsRow.heightAnchor)
+            serverCol.widthAnchor.constraint(equalTo: costCol.widthAnchor)
         ])
 
-        let (heading, _) = SettingsLayout.group("缓存与费用", in: column, rows: [metricsRow], separated: false, spacingAfter: 0)
+        let (heading, _) = SettingsLayout.group("缓存与费用", symbol: "gauge.with.dots.needle.67percent", in: column, rows: [metricsRow], separated: false, spacingAfter: 0)
         detailTitle = heading
         column.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16).isActive = true
     }
@@ -108,7 +111,7 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
         let day = rows.indices.contains(table.selectedRow) ? rows[table.selectedRow].day : nil
         do {
             rows = try statistics.days()
-            status.stringValue = "仅统计已收到服务端响应的请求（中途取消或网络失败不计入）；「用量不全」表示响应未含完整 token；费用仅计文字模型，不含云端听写。"
+            status.stringValue = "仅统计已收到服务端响应的请求（含文字模型与云端听写，中途取消或网络失败不计入）；「用量不全」表示响应未含完整 token。"
         } catch {
             rows = []
             status.stringValue = error.localizedDescription
@@ -136,7 +139,7 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
         serverRate.stringValue = row.serverCacheText
         serverRate.toolTip = "已报告缓存明细的 \(row.cacheRequests) 次响应中，\(row.cachedInputTokens) 个输入 token 命中缓存，共 \(row.cacheInputTokens) 个输入 token。"
         cost.stringValue = row.costText
-        cost.toolTip = "优先采用接口返回的实际费用，否则按已知模型官方单价估算（仅统计已完成响应的文字模型，不含云端听写）；人民币与美元分别汇总。"
+        cost.toolTip = "优先采用接口返回的实际费用，否则按已知模型官方单价估算（仅统计已完成响应的请求）；人民币与美元分别汇总。"
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }

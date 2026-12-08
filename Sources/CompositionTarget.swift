@@ -228,18 +228,43 @@ extension CompositionTarget {
         }
     }
 
+    enum FocusedElementLookup {
+        case element(AXUIElement)
+        case unavailable(AXError)
+        case untrusted
+
+        func matches(_ expected: AXUIElement) -> Bool {
+            switch self {
+            case .element(let current): return CFEqual(expected, current)
+            // Transient AX IPC timeout (common in Electron/Chromium when busy);
+            // keep relying on the IMK client anchor check.
+            case .unavailable(.cannotComplete): return true
+            case .unavailable, .untrusted: return false
+            }
+        }
+    }
+
     var focusedElement: AXUIElement? { focusedElement(timeout: 0.10) }
 
     func focusedElement(timeout: Float) -> AXUIElement? {
-        guard case .system = self, AXIsProcessTrusted(), let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
+        if case .element(let field) = focusedElementLookup(timeout: timeout) { return field }
+        return nil
+    }
+
+    func focusedElementLookup(timeout: Float = 0.10) -> FocusedElementLookup {
+        guard case .system = self, AXIsProcessTrusted(), let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else {
+            return .untrusted
+        }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, timeout)
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value) == .success,
-              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        let status = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value)
+        guard status == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
+            return .unavailable(status)
+        }
         let field = value as! AXUIElement
         AXUIElementSetMessagingTimeout(field, timeout)
-        return field
+        return .element(field)
     }
 
     var allowsAssistance: Bool {
@@ -386,10 +411,17 @@ extension CompositionTarget {
         return value.text as String
     }
 
+    static func beforeWindowStart(for location: Int) -> Int {
+        guard location > 256 else { return 0 }
+        // Align the context start to 128-UTF-16-unit boundaries so consecutive commits in a
+        // long document keep an identical `before` prefix for server-side prompt KV caching.
+        return ((location - 128) / 128) * 128
+    }
+
     func context(around range: NSRange, probeAfter: Bool = false) -> (before: String, after: String) {
         guard allowsAssistance, range.location >= 0, range.location < NSNotFound, range.length >= 0,
               range.length <= NSNotFound - range.location else { return ("", "") }
-        let start = max(0, range.location - 256)
+        let start = Self.beforeWindowStart(for: range.location)
         let end = NSMaxRange(range)
         let before = adjacentText(in: NSRange(location: start, length: range.location - start), preceding: true)
         let documentLength = length
@@ -417,8 +449,7 @@ extension CompositionTarget {
         try actionSource(.paragraph)
     }
 
-    private func focusedActionField() throws -> AccessibleTextField? {
-        guard allowsAssistance, let element = focusedElement else { return nil }
+    private func accessibleActionField(from element: AXUIElement) throws -> AccessibleTextField? {
         let field = AccessibleTextField(element: element)
         if field.attribute(kAXSubroleAttribute) as? String == kAXSecureTextFieldSubrole ||
             (field.attribute("AXProtectedContent") as? NSNumber)?.boolValue == true {
@@ -429,25 +460,54 @@ extension CompositionTarget {
         return field
     }
 
-    func isCurrent(_ source: PolishSource) -> Bool {
+    private func focusedActionField(timeout: Float = 0.15) throws -> AccessibleTextField? {
+        guard allowsAssistance, let element = focusedElement(timeout: timeout) else { return nil }
+        return try accessibleActionField(from: element)
+    }
+
+    func isCurrent(_ source: PolishSource, allowTransientTimeout: Bool = false,
+                   expectedContext: (before: String, after: String)? = nil) -> Bool {
         guard allowsAssistance else { return false }
         if let saved = source.accessibilityField {
-            guard let field = try? focusedActionField(), CFEqual(field.element, saved),
+            let lookup = focusedElementLookup(timeout: allowTransientTimeout ? 0.10 : 0.20)
+            let element: AXUIElement
+            switch lookup {
+            case .element(let current):
+                element = current
+            case .unavailable(.cannotComplete):
+                return allowTransientTimeout
+            case .unavailable, .untrusted:
+                return false
+            }
+            guard CFEqual(element, saved), let field = try? accessibleActionField(from: element),
                   field.selection == source.selection else { return false }
             if let markers = source.caretMarkers {
                 guard let current = field.attribute(kAXSelectedTextMarkerRangeAttribute), CFEqual(current, markers) else { return false }
             }
             let original = source.usesAXRangeText ? field.rangeText(source.range) : field.read(source.range)?.text
-            return (original as String?)?.utf8.elementsEqual(source.original.utf8) == true
+            guard (original as String?)?.utf8.elementsEqual(source.original.utf8) == true else { return false }
+            if let expectedContext {
+                return context(for: source, in: field) == expectedContext
+            }
+            return true
         }
-        return selection == source.selection && matchesText(source.original, in: source.range)
+        guard selection == source.selection && matchesText(source.original, in: source.range) else { return false }
+        if let expectedContext {
+            return context(around: source.range, probeAfter: true) == expectedContext
+        }
+        return true
     }
 
     func context(for source: PolishSource) -> (before: String, after: String) {
         guard let saved = source.accessibilityField else { return context(around: source.range, probeAfter: true) }
-        guard let field = try? focusedActionField(), CFEqual(field.element, saved),
-              let length = field.length, NSMaxRange(source.range) <= length else { return ("", "") }
-        let before = min(256, source.range.location)
+        guard let field = try? focusedActionField(), CFEqual(field.element, saved) else { return ("", "") }
+        return context(for: source, in: field)
+    }
+
+    private func context(for source: PolishSource, in field: AccessibleTextField) -> (before: String, after: String) {
+        guard let length = field.length, NSMaxRange(source.range) <= length else { return ("", "") }
+        let start = Self.beforeWindowStart(for: source.range.location)
+        let before = source.range.location - start
         let end = NSMaxRange(source.range)
         if source.usesAXRangeText {
             // A contenteditable's AXValue length can include block separators omitted by AXStringForRange.
@@ -524,25 +584,28 @@ extension CompositionTarget {
         func confirmed() -> Bool {
             let actual: String?
             let newLength: Int?
+            let confirmedContext: (before: String, after: String)
             if let saved = source.accessibilityField {
-                guard let current = try? focusedActionField(), CFEqual(current.element, saved) else { return false }
+                guard let current = try? focusedActionField(timeout: 0.15), CFEqual(current.element, saved) else { return false }
                 actual = (source.usesAXRangeText ? current.rangeText(output) : current.read(output)?.text) as String?
                 newLength = current.length
+                confirmedContext = context(for: result, in: current)
             } else {
                 actual = text(in: output)
                 newLength = length
+                confirmedContext = context(around: result.range, probeAfter: true)
             }
             if let oldLength, oldLength >= source.range.length, let newLength,
                newLength - (oldLength - source.range.length) != output.length { return false }
-            return actual?.utf8.elementsEqual(value.utf8) == true && context(for: result) == oldContext
+            return actual?.utf8.elementsEqual(value.utf8) == true && confirmedContext == oldContext
         }
         // IMK may still be finishing the insert. Let the host answer AX before checking its text.
         if case .system = self { try await Task.sleep(for: .milliseconds(8)) }
-        let deadline = ContinuousClock.now + .milliseconds(200)
+        let deadline = ContinuousClock.now + .milliseconds(500)
         while !confirmed() {
             try Task.checkCancellation()
             guard ContinuousClock.now < deadline else { restoreSelection(); throw failed }
-            try await Task.sleep(for: .milliseconds(8))
+            try await Task.sleep(for: .milliseconds(12))
         }
     }
 

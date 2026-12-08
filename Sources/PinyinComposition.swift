@@ -17,6 +17,9 @@ final class PinyinComposition {
         return String(prefix)
     }
     private var words: [String] = []
+    private var loadedAllCandidates = false
+    private static let initialCandidateLimit = 18
+    private static let fullCandidateLimit = 90
     private var page = 0
     private var selectedSlot = 0
     private var expanded = false
@@ -38,6 +41,7 @@ final class PinyinComposition {
     private var english: Bool { inputMode == .english }
 
     private var aiRound = false
+    private var aiRoundManual = false
     private var requestingSuggestion = false
     private var version = 0
     private var work: Task<Void, Never>?
@@ -273,8 +277,11 @@ final class PinyinComposition {
         }
         if !spelling.isEmpty {
             if noModifiers, !inVMode, (text == "[" || text == "]"), !words.isEmpty {
+                if refreshCandidatesIfChanged(target) { return true }
                 let index = page + selectedSlot
-                if words.indices.contains(index), words[index].count >= 2 {
+                if words.indices.contains(index), words[index].count >= 2,
+                   !engine.isNonLearning(at: index),
+                   words[index].unicodeScalars.contains(where: \.properties.isIdeographic) {
                     let word = words[index]
                     let chosen = String(text == "[" ? word.first! : word.last!)
                     if let rest = select(index, in: target) {
@@ -285,6 +292,8 @@ final class PinyinComposition {
                             segments.append((chosen, consumed))
                             spelling = rest
                             caret = rest.count
+                            update(target)
+                        } else {
                             update(target)
                         }
                         return true
@@ -437,6 +446,7 @@ final class PinyinComposition {
         case .nextPage, .previousPage:
             if refreshCandidatesIfChanged(target) { return true }
             if !expanded, action == .nextPage, !words.isEmpty {
+                ensureAllCandidates()
                 selectedSlot += page
                 page = 0
                 expanded = true
@@ -470,14 +480,22 @@ final class PinyinComposition {
         selectingPrefix = false
         reloadWords()
         mark(target)
-        scheduleSuggestion(target, manual: false)
+        scheduleSuggestion(target, manual: false, alreadyShown: true)
     }
 
-    private func reloadWords() {
+    private func reloadWords(full: Bool = false) {
         expanded = false
         page = 0
         selectedSlot = 0
-        words = engine.candidates(for: candidateInput, limit: 90)
+        let limit = full ? Self.fullCandidateLimit : max(Self.initialCandidateLimit, engine.candidateSettings.pageSize * 2)
+        words = engine.candidates(for: candidateInput, limit: limit)
+        loadedAllCandidates = full || words.count < limit
+    }
+
+    private func ensureAllCandidates() {
+        guard !loadedAllCandidates else { return }
+        words = engine.candidates(for: candidateInput, limit: Self.fullCandidateLimit)
+        loadedAllCandidates = true
     }
 
     private func collapseCandidates(_ target: CompositionTarget) {
@@ -498,6 +516,7 @@ final class PinyinComposition {
     private func moveCandidate(by step: Int, in target: CompositionTarget) {
         if refreshCandidatesIfChanged(target) { return }
         let index = page + selectedSlot + step
+        if index >= words.count { ensureAllCandidates() }
         guard words.indices.contains(index) else { return }
         if pageWords.indices.contains(index) {
             selectedSlot = index - page
@@ -512,8 +531,12 @@ final class PinyinComposition {
 
     private func refreshCandidatesIfChanged(_ target: CompositionTarget) -> Bool {
         guard !spelling.isEmpty, let settings = engine.currentSettings,
-              settings.pageSize != engine.candidateSettings.pageSize || settings.emojiEnabled != engine.candidateSettings.emojiEnabled
+              settings != engine.candidateSettings
         else { return false }
+        if aiRound && !settings.matchesConversionSettings(engine.candidateSettings) {
+            clearAssistance(keepingCandidatesIn: target)
+            return true
+        }
         reloadWords()
         show(target)
         return true
@@ -598,6 +621,7 @@ final class PinyinComposition {
         dictationPID = nil
         dictationField = nil
         aiRound = false
+        aiRoundManual = false
         requestingSuggestion = false
         suggestion = nil
         detail = nil
@@ -629,6 +653,7 @@ final class PinyinComposition {
         compositionOrigin = nil
         selectingPrefix = false
         expanded = false
+        loadedAllCandidates = false
         spelling = ""; segments.removeAll(); caret = 0; page = 0; words = []
     }
 
@@ -720,11 +745,14 @@ final class PinyinComposition {
 
     private func matchesAnchor(_ target: CompositionTarget) -> Bool {
         guard let anchor, target.allowsAssistance else { return false }
-        if aiRound { return engine.currentSettings == engine.candidateSettings && anchor == suggestionAnchor(target) }
+        if aiRound {
+            let conversionMatches = engine.currentSettings?.matchesConversionSettings(engine.candidateSettings) == true
+            return conversionMatches && anchor == suggestionAnchor(target)
+        }
         if recording, case .system = target {
             guard let dictationPID, dictationPID == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return false }
-            if let dictationField {
-                guard let current = target.focusedElement, CFEqual(dictationField, current) else { return false }
+            if let dictationField, !target.focusedElementLookup(timeout: 0.10).matches(dictationField) {
+                return false
             }
         }
         return anchor == target.anchor(includeSelected: recording)
@@ -743,7 +771,7 @@ final class PinyinComposition {
             guard let self else { return }
             let expected = self.anchor?.selection
             if !target.allowsAssistance || (expected != nil && expected != target.selection)
-                || (self.aiRound && self.suggestion == nil && self.engine.currentSettings != self.engine.candidateSettings)
+                || (self.aiRound && self.suggestion == nil && self.engine.currentSettings?.matchesConversionSettings(self.engine.candidateSettings) != true)
                 || ((self.suggestion != nil || self.recording) && !self.matchesAnchor(target)) {
                 self.clearAssistance(keepingCandidatesIn: target)
             }
@@ -752,37 +780,41 @@ final class PinyinComposition {
 }
 
 private extension PinyinComposition {
-    func scheduleSuggestion(_ target: CompositionTarget, manual: Bool) {
+    func scheduleSuggestion(_ target: CompositionTarget, manual: Bool, alreadyShown: Bool = false) {
         guard !spelling.isEmpty, let policy = try? aiSettings.configuration(), target.allowsAssistance,
-              !manual || policy.manualEnabled,
-              manual || aiRound || (policy.automaticEnabled && engine.maxLocalCandidateLength >= policy.minimumLength) else { return }
-        if manual, engine.currentSettings != engine.candidateSettings {
+              !manual || policy.manualEnabled else { return }
+        let autoEligible = policy.automaticEnabled && engine.maxLocalCandidateLength >= policy.minimumLength
+        guard manual || aiRoundManual || autoEligible else {
+            if aiRound { clearAssistance(keepingCandidatesIn: target) }
+            return
+        }
+        if manual, engine.currentSettings?.matchesConversionSettings(engine.candidateSettings) != true {
             clearAssistance()
             reloadWords()
             show(target)
         }
-        let continuing = aiRound
+        let keepManual = manual || aiRoundManual
         // A manual trigger for the same version promotes a pending debounce, or reuses an in-flight request.
         if manual, aiRound, (requestingSuggestion || detail != nil), matchesAnchor(target) { return }
         version &+= 1
         let ticket = version
         work?.cancel()
         watch?.invalidate()
-        aiRound = true; requestingSuggestion = false; suggestion = nil; detail = nil
+        aiRound = true; aiRoundManual = keepManual; requestingSuggestion = false; suggestion = nil; detail = nil
         guard let snapshot = suggestionAnchor(target) else {
             clearAssistance(); show(target); return
         }
         anchor = snapshot
         watchPosition(target)
-        show(target)
-        let delay = continuing && !manual ? policy.delay : 0
+        if !alreadyShown { show(target) }
+        let delay = manual ? 0 : policy.delay
         work = Task { @MainActor [weak self] in
             if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
             guard let self, !Task.isCancelled, self.version == ticket else { return }
             guard self.matchesAnchor(target) else { self.clearAssistance(keepingCandidatesIn: target); return }
-            let candidates: [String] = self.selectingPrefix ? [] : self.words.indices.compactMap { index in
+            let candidates: [String] = self.selectingPrefix ? [] : Array(self.words.indices.lazy.compactMap { index -> String? in
                 !self.engine.isEmoji(at: index) && self.engine.remainder(after: index) == "" ? self.words[index] : nil
-            }
+            }.prefix(12))
             self.requestingSuggestion = true
             let progress = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(250))
@@ -876,8 +908,10 @@ private extension PinyinComposition {
         guard let range = anchor?.selection, matchesAnchor(target) else { reset(); return }
         reset()
         guard !text.isEmpty else { return }
-        target.insert(text, replacing: range)
+        target.insert(text)
         statistics?.record(text: text)
-        actionMenu.polishDictation(text, at: range.location, in: target)
+        if (try? aiSettings.configuration())?.isConfigured == true {
+            actionMenu.polishDictation(text, at: range.location, in: target)
+        }
     }
 }

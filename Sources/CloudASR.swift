@@ -34,14 +34,67 @@ enum CloudASR {
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
         try settings.verifyDictationUpload(using: config)
+        let started = Date()
         let data = try await AIHTTP.send(request, service: "\(provider) 语音识别", session: session)
         struct Transcription: Decodable { let text: String }
         guard let reply = try? JSONDecoder().decode(Transcription.self, from: data) else {
             throw AIError("\(provider) 语音识别返回的数据格式无效。")
         }
+        let usage = parseUsage(data, route: route)
+        UsageStatistics(databaseURL: settings.databaseURL).recordRequest(
+            input: usage?.input, output: usage?.output, total: usage?.total,
+            cachedInput: usage?.cachedInput, estimatedUSD: usage?.usd, at: started
+        )
         let text = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw AIError("\(provider) 未识别到文字。") }
         return text
+    }
+
+    private struct ASRUsage {
+        let input: Int?
+        let output: Int?
+        let total: Int?
+        let cachedInput: Int?
+        let usd: Double?
+    }
+
+    private static func parseUsage(_ data: Data, route: DictationRoute) -> ASRUsage? {
+        guard let reply = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let usage = reply["usage"] as? [String: Any] else { return nil }
+        func tokens(_ value: Any?) -> Int? {
+            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  let count = number as? Int, count >= 0 else { return nil }
+            return count
+        }
+        let promptDetails = usage["prompt_tokens_details"] as? [String: Any]
+        let inputDetails = usage["input_token_details"] as? [String: Any]
+        let hit = tokens(usage["prompt_cache_hit_tokens"])
+            ?? tokens(promptDetails?["cached_tokens"])
+            ?? tokens(inputDetails?["cached_tokens"])
+        let miss = tokens(usage["prompt_cache_miss_tokens"])
+        let input: Int?
+        if let reported = tokens(usage["prompt_tokens"]) ?? tokens(usage["input_tokens"]) {
+            input = reported
+        } else if let hit, let miss, hit <= Int.max - miss {
+            input = hit + miss
+        } else {
+            input = nil
+        }
+        let output = tokens(usage["completion_tokens"]) ?? tokens(usage["output_tokens"])
+        let total = tokens(usage["total_tokens"])
+        let cachedInput: Int?
+        if let input, let hit, hit <= input, miss == nil || miss == input - hit { cachedInput = hit }
+        else if let input, hit == nil, let miss, miss <= input { cachedInput = input - miss }
+        else { cachedInput = nil }
+        let usd: Double?
+        if case .openRouter = route,
+           let cost = usage["cost"] as? NSNumber, CFGetTypeID(cost) != CFBooleanGetTypeID(),
+           cost.doubleValue.isFinite, cost.doubleValue >= 0 {
+            usd = cost.doubleValue
+        } else {
+            usd = nil
+        }
+        return ASRUsage(input: input, output: output, total: total, cachedInput: cachedInput, usd: usd)
     }
 
     static func openRouterModels(session: URLSession = AIHTTP.defaultSession) async throws -> [String] {

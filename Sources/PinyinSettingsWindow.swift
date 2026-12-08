@@ -73,7 +73,7 @@ final class PinyinSettingsPane: NSObject {
         pairGroup.alignment = .leading
         pairGroup.spacing = 3
         pairHintRow.widthAnchor.constraint(equalTo: pairGroup.widthAnchor).isActive = true
-        SettingsLayout.group("标点输入", in: input, rows: [pairGroup])
+        SettingsLayout.group("标点输入", symbol: "text.quote", in: input, rows: [pairGroup])
 
         pageSizeMenu.setAccessibilityLabel("每页候选数")
         pageSizeMenu.toolTip = "默认每页显示 \(PinyinCandidateSettings().pageSize) 个候选词。"
@@ -90,7 +90,7 @@ final class PinyinSettingsPane: NSObject {
         let fontHelp = NSButton(title: "生僻字字体…", target: self, action: #selector(showFontHelp))
         fontHelp.bezelStyle = .rounded
         let fontRow = SettingsLayout.row(title: "生僻字显示", subtitle: "候选词出现缺字方块时，可安装 BabelStone Han 字体补充字形。", control: fontHelp)
-        SettingsLayout.group("候选框", in: input, rows: [pageSizeRow, fontRow])
+        SettingsLayout.group("候选框", symbol: "rectangle.and.text.magnifyingglass", in: input, rows: [pageSizeRow, fontRow])
 
         loginStatus.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         loginStatus.textColor = .secondaryLabelColor
@@ -125,7 +125,7 @@ final class PinyinSettingsPane: NSObject {
         accessRow.alignment = .centerY
         accessRow.spacing = 12
 
-        SettingsLayout.group("系统集成", in: input, rows: [loginRow, accessRow])
+        SettingsLayout.group("系统集成", symbol: "gearshape", in: input, rows: [loginRow, accessRow])
 
         inputStatus.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         inputStatus.textColor = .secondaryLabelColor
@@ -170,7 +170,7 @@ final class PinyinSettingsPane: NSObject {
         let emojiRow = NSStackView(views: [emojiToggle, emojiHint])
         emojiRow.alignment = .firstBaseline
         emojiRow.spacing = 8
-        SettingsLayout.group("词库", in: content, rows: [dictRow, emojiRow, domainsBlock],
+        SettingsLayout.group("词库", symbol: "book.closed", in: content, rows: [dictRow, emojiRow, domainsBlock],
                              rowSpacing: 7, paddingV: 8, spacingAfter: 10)
 
         let options = NSGridView()
@@ -206,7 +206,7 @@ final class PinyinSettingsPane: NSObject {
         fuzzyNaturalToggle.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         fuzzyNaturalToggle.toolTip = "开启后，常用模糊音词条可随使用频次与上下文语法自然排到首位；关闭时始终优先保留精确全拼首项。"
         let example = SettingsLayout.caption("支持双向模糊匹配（如 f/h 匹配 fan/han，f/hu 匹配 fan/huan）；未勾选「允许高频模糊词置顶」时精确全拼优先。")
-        SettingsLayout.group("模糊音", in: content, rows: [options, example], separated: false,
+        SettingsLayout.group("模糊音", symbol: "waveform", in: content, rows: [options, example], separated: false,
                              trailing: fuzzyNaturalToggle, rowSpacing: 7, paddingV: 8, spacingAfter: 10)
 
         learningCount.setAccessibilityLabel("自动收词所需上屏次数")
@@ -232,7 +232,7 @@ final class PinyinSettingsPane: NSObject {
             subtitle: "查看/编辑已收录词条与权重，或导入 UTF-8 文本（每行「词条 ⇥ 拼音」）。",
             control: lexiconActions
         )
-        SettingsLayout.group("个人词库", in: content, rows: [learningRow, importRow],
+        SettingsLayout.group("个人词库", symbol: "person.text.rectangle", in: content, rows: [learningRow, importRow],
                              rowSpacing: 7, paddingV: 8, spacingAfter: 6)
 
         message.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
@@ -385,6 +385,7 @@ final class PinyinSettingsPane: NSObject {
         guard let store, lexiconPage == nil else { return }
         let page = PersonalLexiconPane(store: store) { [weak self] in
             guard let self else { return }
+            SettingsLayout.animateTransition(on: view)
             lexiconPage?.removeFromSuperview()
             lexiconPage = nil
             pinyinPage.isHidden = false
@@ -392,6 +393,7 @@ final class PinyinSettingsPane: NSObject {
         }
         page.frame = view.bounds
         page.autoresizingMask = [.width, .height]
+        SettingsLayout.animateTransition(on: view)
         pinyinPage.isHidden = true
         view.addSubview(page)
         lexiconPage = page

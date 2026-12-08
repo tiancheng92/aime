@@ -135,8 +135,11 @@ private func checkMenuActions(_ service: AIService, settings: AISettings) async 
     let mixed = try await conversion("wo yijing reveiw le zhege PR", "我已经 review 了这个 PR")
     precondition(mixed == "我已经 review 了这个 PR")
     let another = try await conversion("gongshi", "工时", excluding: ["公式"])
+    let alternativeWire = try MockAI.fields().text
     let alternativeRequest = try wire()
     precondition(another == "工时" && alternativeRequest["excluding"] as? [String] == ["公式"])
+    precondition(alternativeWire.range(of: #""text":"#)!.lowerBound < alternativeWire.range(of: #""excluding":"#)!.lowerBound,
+                 "换词请求应将变化的 excluding 放在末尾，保证服务端前缀缓存命中")
     MockAI.reply = #"{"segments":[{"source":"gongshi","text":"公式"}],"alternatives":[[{"source":"gongshi","text":"工时"}],[{"source":"gongshi","text":"公示"}]]}"#
     let third = try await service.convertText("gongshi", before: "开会", after: "", fuzzyGroups: ["in/ing"], excluding: ["公式", "工时"])
     precondition(third == "公示", "模型重复首项时应使用尚未展示的备选")
@@ -700,6 +703,14 @@ private enum AICheck {
             _ = try await service.convert(spelling: spelling, before: "", after: "", candidates: candidates)
             try MockAI.checkThinking(deepSeekDisabled: deepSeek, openAIDisabled: openAI)
         }
+
+        MockAI.status = 200
+        MockAI.reply = "```json\n" + valid + "\n```"
+        let fencedConverted = try await service.convert(spelling: spelling, before: "测试围栏", after: "", candidates: candidates)
+        precondition(fencedConverted == "而且还需要添加智能纠错", "带 ```json 代码块包裹的转换响应应正常解析")
+        MockAI.reply = "```json\n{\"from\":\"英语\",\"to\":\"简体中文\",\"text\":\"你好世界\"}\n```"
+        let fencedTranslated = try await service.translate("Hello world")
+        precondition(fencedTranslated.text == "你好世界", "带 ```json 代码块包裹的翻译响应应正常解析")
 
         MockAI.status = 401
         do {

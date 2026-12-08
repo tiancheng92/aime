@@ -24,7 +24,7 @@ check GestureCheck Sources/Settings.swift Sources/ShortcutGestureRecognizer.swif
 check LoginSelectionCheck Sources/InputSourceSetup.swift
 conversion=(Sources/AIConversion.swift Sources/PinyinLexicon.swift)
 check AICheck Sources/AISettings.swift Sources/AIService.swift Sources/AITextProtection.swift Sources/UsageStatistics.swift "${conversion[@]}"
-speech=(Sources/AISettings.swift Sources/AIHTTP.swift Sources/CloudASR.swift)
+speech=(Sources/AISettings.swift Sources/AIHTTP.swift Sources/CloudASR.swift Sources/UsageStatistics.swift)
 check CloudASRCheck "${speech[@]}"
 check DictationCheck "${speech[@]}" Sources/DictationSession.swift
 check PinyinEngineCheck Sources/PinyinEngine.swift Sources/InputExpansions.swift "${conversion[@]}"
