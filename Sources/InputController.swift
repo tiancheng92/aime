@@ -468,6 +468,20 @@ final class InputController: IMKInputController {
         let version = NSMenuItem(title: Self.versionMenuTitle(), action: nil, keyEquivalent: "")
         version.isEnabled = false
         menu.addItem(version)
+        let recent = MainActor.assumeIsolated { DictationHistory.shared.items }
+        if !recent.isEmpty {
+            menu.addItem(.separator())
+            let header = NSMenuItem(title: "最近听写（点按复制）", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+            for text in recent {
+                let item = NSMenuItem(title: DictationHistory.title(for: text), action: #selector(copyDictation(_:)), keyEquivalent: "")
+                item.representedObject = text
+                item.toolTip = text
+                item.indentationLevel = 1
+                menu.addItem(item)
+            }
+        }
         return menu
     }
 
@@ -486,5 +500,12 @@ final class InputController: IMKInputController {
 
     @MainActor @objc private func openSettings(_ sender: Any?) {
         SettingsWindow.shared.show()
+    }
+
+    /// IMK passes the chosen menu item inside a dictionary.
+    @MainActor @objc private func copyDictation(_ sender: Any?) {
+        let item = (sender as? [String: Any])?[kIMKCommandMenuItemName] as? NSMenuItem ?? sender as? NSMenuItem
+        guard let text = item?.representedObject as? String else { return }
+        DictationHistory.shared.copy(text)
     }
 }

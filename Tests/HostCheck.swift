@@ -82,26 +82,6 @@ private enum HostCheck {
         try send(Int(key), flags: CGEventFlags(rawValue: flags), to: view, window: window)
     }
 
-    static func testFastEnglishPairs(in view: NSView, window: NSWindow, reset: () throws -> Void,
-                                     read: () throws -> String) throws {
-        let cases: [(Int, CGEventFlags, String, String)] = [
-            (kVK_ANSI_9, .maskShift, "(", ")"),
-            (kVK_ANSI_Quote, [], "'", "'"),
-            (kVK_ANSI_Quote, .maskShift, "\"", "\"")
-        ]
-        for (key, flags, open, close) in cases {
-            try reset()
-            try send(key, flags: flags, to: view, window: window, interval: 0)
-            try send(kVK_ANSI_A, to: view, window: window, interval: 0)
-            try send(kVK_ANSI_B, to: view, window: window, interval: 0)
-            pump(0.3)
-            let actual = try read()
-            guard actual == "🧪" + open + "ab" + close + "后/5" else {
-                throw HostFailure("英文直输 \(open) 后立即输入 ab 的正文或光标错误，实际为 \(actual)。")
-            }
-        }
-    }
-
     static func webValue(_ expression: String, in web: WKWebView) throws -> String {
         var answer: Result<String, Error>?
         web.evaluateJavaScript(expression) { result, error in
@@ -172,15 +152,10 @@ private enum HostCheck {
         let accepted = try webValue("editorState()", in: web)
         guard accepted == "🧪前/3" else { throw HostFailure("右方向键接受提示失败，实际为 \(accepted)。") }
         try send(kVK_ANSI_9, flags: .maskShift, to: web, window: window)
-        let pairEnabled = try PinyinLexicon(url: PinyinLexicon.settingsURL, domainDatabaseURL: nil).pairedPunctuationEnabled()
         let opened = try webValue("editorState()", in: web)
-        guard opened == (pairEnabled ? "🧪前（）/4" : "🧪前（/4") else {
-            throw HostFailure("输入左括号后的正文或光标不符，实际为 \(opened)。")
-        }
-        if !pairEnabled {
-            try send(kVK_ANSI_0, flags: .maskShift, to: web, window: window)
-            try send(kVK_LeftArrow, to: web, window: window)
-        }
+        guard opened == "🧪前（/4" else { throw HostFailure("输入左括号后的正文或光标不符，实际为 \(opened)。") }
+        try send(kVK_ANSI_0, flags: .maskShift, to: web, window: window)
+        try send(kVK_LeftArrow, to: web, window: window)
         for round in 1...2 {
             for key in layout { try send(key, to: web, window: window) }
             try send(kVK_Space, to: web, window: window)
@@ -195,24 +170,13 @@ private enum HostCheck {
                 throw HostFailure("第 \(round) 次选词的正文或光标位置错误（上屏时|下一帧）：\(actual)。")
             }
         }
-        if pairEnabled {
-            print("网页富文本通过：接受提示后输入左括号，直接连续选词两次，光标都保持在括号内。")
-        } else {
-            print("网页富文本通过：关闭配对时手动输入括号，左移后连续选词两次。")
-        }
+        print("网页富文本通过：接受提示后输入括号，左移后连续选词两次，光标都保持在括号内。")
         _ = try webValue("field.focus(); document.activeElement.id", in: web)
         try toggleMode(in: web, window: window)
         try send(kVK_ANSI_A, flags: .maskShift, to: web, window: window)
         try send(kVK_ANSI_P, to: web, window: window)
         let english = try webValue("field.value + '/' + starts + '/' + ends", in: web)
         guard english == "前你好Ap后/2/2" else { throw HostFailure("网页 切换键英文直输失败，实际为 \(english)。") }
-        if pairEnabled {
-            try testFastEnglishPairs(in: web, window: window, reset: {
-                _ = try webValue("editor.focus(); editor.textContent = '🧪后'; getSelection().collapse(editor.firstChild, 2)", in: web)
-            }, read: { try webValue("editorState()", in: web) })
-            print("网页富文本通过：英文括号、单双引号内连续输入 ab，保留后文与光标位置。")
-            _ = try webValue("field.focus(); document.activeElement.id", in: web)
-        }
         try toggleMode(in: web, window: window)
         try send(kVK_ANSI_N, to: web, window: window)
         try send(kVK_Escape, to: web, window: window)
@@ -364,44 +328,6 @@ private enum HostCheck {
             throw HostFailure("分段上屏后正文或光标位置错误，实际为 \(result)，\(second.selectedRange())。")
         }
         print("原生文本框通过：左右分词后分别确认 ni 和 hao，保留两侧原文。")
-        if try PinyinLexicon(url: PinyinLexicon.settingsURL, domainDatabaseURL: nil).pairedPunctuationEnabled() {
-            for (key, open, close) in [(kVK_ANSI_9, "（", "）"), (kVK_ANSI_Quote, "“", "”")] {
-                second.string = "🧪后"
-                second.setSelectedRange(NSRange(location: 2, length: 0))
-                try send(key, flags: .maskShift, to: second, window: window)
-                let pair = "🧪" + open + close + "后"
-                let until = Date().addingTimeInterval(0.4)
-                while second.selectedRange() != NSRange(location: 3, length: 0), Date() < until { pump(0.01) }
-                guard second.string == pair, second.selectedRange() == NSRange(location: 3, length: 0) else {
-                    throw HostFailure("原生输入左符号 \(open) 后正文或光标错误：\(second.string)，\(second.selectedRange())。")
-                }
-                for code in layout { try send(code, to: second, window: window) }
-                try send(kVK_Space, to: second, window: window)
-                guard second.string == "🧪" + open + "你好" + close + "后", second.selectedRange().location == 5 else {
-                    throw HostFailure("原生成对符号内直接上屏失败：\(second.string)，\(second.selectedRange())。")
-                }
-            }
-            second.string = "🧪后"
-            second.setSelectedRange(NSRange(location: 2, length: 0))
-            try send(kVK_ANSI_9, flags: .maskShift, to: second, window: window, interval: 0)
-            try send(layout[0], to: second, window: window)
-            for code in layout.dropFirst() { try send(code, to: second, window: window) }
-            try send(kVK_Space, to: second, window: window)
-            guard second.string == "🧪（你好）后", second.selectedRange().location == 5 else {
-                throw HostFailure("左括号和下一字母连续输入时上屏或选区错误：\(second.string)，\(second.selectedRange())。")
-            }
-            print("原生文本框通过：括号和引号自动配对，立即打字的汉字均在两个符号之间。")
-            try toggleMode(in: second, window: window)
-            defer { try? toggleMode(in: second, window: window) }
-            try testFastEnglishPairs(in: second, window: window, reset: {
-                second.string = "🧪后"
-                second.setSelectedRange(NSRange(location: 2, length: 0))
-            }, read: {
-                let range = second.selectedRange()
-                return range.length == 0 ? "\(second.string)/\(range.location)" : "选区未折叠：\(range)"
-            })
-            print("原生文本框通过：英文括号、单双引号内连续输入 ab，保留后文与光标位置。")
-        }
         print("原生文本框通过：切换键来回切换、混合大小写、分段选词与取消。")
     }
 

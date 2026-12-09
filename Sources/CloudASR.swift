@@ -3,6 +3,7 @@ import Foundation
 enum CloudASR {
     static func transcribe(wav: Data, route: DictationRoute, settings: AISettings, session: URLSession = AIHTTP.defaultSession) async throws -> String {
         try Task.checkCancellation()
+        let wav = trimSilence(wav)
         try validateWAV(wav)
         let config = try settings.configuration()
         guard config.dictationRoute == route else { throw CancellationError() }
@@ -100,6 +101,64 @@ enum CloudASR {
     static func openRouterModels(session: URLSession = AIHTTP.defaultSession) async throws -> [String] {
         let url = URL(string: "https://openrouter.ai/api/v1/models?output_modalities=transcription")!
         return try await AIHTTP.models(at: url, key: nil, outputModality: "transcription", service: "OpenRouter 转写模型目录", session: session)
+    }
+
+    /// Cuts leading and trailing silence from a 16-bit PCM WAV before upload, keeping a short margin around speech.
+    /// Returns the input unchanged when it cannot be parsed or no frame rises above the noise floor.
+    static func trimSilence(_ wav: Data, margin: Double = 0.3) -> Data {
+        let bytes = [UInt8](wav)
+        func u16(_ at: Int) -> Int { Int(bytes[at]) | Int(bytes[at + 1]) << 8 }
+        func u32(_ at: Int) -> Int { u16(at) | u16(at + 2) << 16 }
+        func tag(_ at: Int, _ name: String) -> Bool { bytes[at..<at + 4].elementsEqual(name.utf8) }
+        guard bytes.count >= 12, tag(0, "RIFF"), tag(8, "WAVE") else { return wav }
+        var cursor = 12
+        var format: Range<Int>?
+        var audio: Range<Int>?
+        while cursor + 8 <= bytes.count {
+            let size = u32(cursor + 4)
+            let start = cursor + 8
+            guard start + size <= bytes.count else { return wav }
+            if tag(cursor, "fmt ") { format = start..<start + size }
+            if tag(cursor, "data") { audio = start..<start + size }
+            cursor = start + size + size % 2
+        }
+        guard let format, format.count >= 16, let audio, u16(format.lowerBound) == 1, u16(format.lowerBound + 14) == 16 else { return wav }
+        let channels = u16(format.lowerBound + 2)
+        let rate = u32(format.lowerBound + 4)
+        let frameBytes = channels * 2
+        guard channels > 0, rate > 0, audio.count >= frameBytes else { return wav }
+        let frames = audio.count / frameBytes
+        let window = max(1, rate / 50)  // 20 ms
+        var levels: [Double] = []
+        levels.reserveCapacity(frames / window + 1)
+        var frame = 0
+        while frame < frames {
+            let end = min(frames, frame + window)
+            var sum = 0.0
+            for index in frame..<end {
+                let at = audio.lowerBound + index * frameBytes
+                let sample = Double(Int16(bitPattern: UInt16(u16(at))))
+                sum += sample * sample
+            }
+            levels.append((sum / Double(end - frame)).squareRoot())
+            frame = end
+        }
+        // Speech is well above the quietest windows; the absolute floor (about -50 dBFS) keeps hiss from counting.
+        let floor = levels.sorted()[levels.count / 10]
+        let threshold = max(100, floor * 4)
+        guard let first = levels.firstIndex(where: { $0 > threshold }),
+              let last = levels.lastIndex(where: { $0 > threshold }) else { return wav }
+        let pad = Int(margin * Double(rate))
+        let startFrame = max(0, first * window - pad)
+        let endFrame = min(frames, (last + 1) * window + pad)
+        guard startFrame > 0 || endFrame < frames else { return wav }
+        let body = bytes[(audio.lowerBound + startFrame * frameBytes)..<(audio.lowerBound + endFrame * frameBytes)]
+        var out = Data()
+        func put32(_ value: Int) { out.append(contentsOf: (0..<4).map { UInt8((value >> ($0 * 8)) & 0xFF) }) }
+        out.append(contentsOf: "RIFF".utf8); put32(36 + body.count); out.append(contentsOf: "WAVE".utf8)
+        out.append(contentsOf: "fmt ".utf8); put32(16); out.append(contentsOf: bytes[format.lowerBound..<format.lowerBound + 16])
+        out.append(contentsOf: "data".utf8); put32(body.count); out.append(contentsOf: body)
+        return out
     }
 
     static func validateWAV(_ wav: Data) throws {

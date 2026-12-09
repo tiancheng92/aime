@@ -10,7 +10,6 @@ final class PinyinSettingsPane: NSObject {
     private let pinyinPage = NSView()
     private var lexiconPage: PersonalLexiconPane?
     private let inputStatus = NSTextField(wrappingLabelWithString: "")
-    private lazy var pairToggle = NSButton(checkboxWithTitle: "自动补全括号和引号", target: self, action: #selector(changePunctuation))
     private let loginService: LoginSelectionService?
     private lazy var loginToggle = NSButton(checkboxWithTitle: "登录后自动选用 AIME", target: self, action: #selector(changeLoginSelection))
     private let loginStatus = NSTextField(labelWithString: "")
@@ -68,16 +67,6 @@ final class PinyinSettingsPane: NSObject {
 
     private func buildInputTab() {
         let input = SettingsLayout.column(in: inputView)
-
-        let pairHint = SettingsLayout.caption("输入左括号或左引号时自动补齐配对符号，并将光标置于中间。")
-        let pairHintRow = NSStackView(views: [pairHint])
-        pairHintRow.edgeInsets = NSEdgeInsets(top: 0, left: 20, bottom: 0, right: 0)
-        let pairGroup = NSStackView(views: [pairToggle, pairHintRow])
-        pairGroup.orientation = .vertical
-        pairGroup.alignment = .leading
-        pairGroup.spacing = 3
-        pairHintRow.widthAnchor.constraint(equalTo: pairGroup.widthAnchor).isActive = true
-        SettingsLayout.group("标点输入", symbol: "text.quote", in: input, rows: [pairGroup])
 
         pageSizeMenu.setAccessibilityLabel("每页候选数")
         pageSizeMenu.toolTip = "默认每页显示 \(PinyinCandidateSettings().pageSize) 个候选词。"
@@ -313,8 +302,8 @@ final class PinyinSettingsPane: NSObject {
             .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
         accessIcon.contentTintColor = trusted ? .systemGreen : .systemOrange
         accessStatus.stringValue = trusted
-            ? "已授权，支持浏览器规则及更顺滑的成对标点补全。"
-            : "未授权，开启后可启用浏览器规则，并在浏览器及 Electron 应用中更顺滑地补全成对标点。"
+            ? "已授权，支持浏览器规则，并能在浏览器及 Electron 应用中读取光标前后文。"
+            : "未授权，开启后可启用浏览器规则，并在浏览器及 Electron 应用中读取光标前后文。"
         authorizeAccess.isHidden = trusted
     }
 
@@ -374,7 +363,6 @@ final class PinyinSettingsPane: NSObject {
             emojiToggle.state = settings.emojiEnabled ? .on : .off
             correctionHintToggle.state = settings.pinyinCorrectionHintEnabled ? .on : .off
             neuralRerankToggle.state = settings.neuralRerankEnabled ? .on : .off
-            pairToggle.state = try connection.pairedPunctuationEnabled() ? .on : .off
             learningCount.stringValue = String(try connection.learningThreshold())
             store = connection
             savedDictionary = settings.dictionary
@@ -395,7 +383,6 @@ final class PinyinSettingsPane: NSObject {
         (boxes + domainBoxes).forEach { $0.isEnabled = store != nil }
         dictionaryMenu.isEnabled = store != nil
         schemeMenu.isEnabled = store != nil
-        pairToggle.isEnabled = store != nil
         inputStatus.stringValue = store == nil ? message.stringValue : ""
         pageSizeMenu.isEnabled = store != nil
         emojiToggle.isEnabled = store != nil
@@ -512,17 +499,6 @@ final class PinyinSettingsPane: NSObject {
         } catch {
             schemeMenu.selectItem(withTitle: savedScheme.title)
             message.stringValue = error.localizedDescription
-        }
-    }
-
-    @objc private func changePunctuation() {
-        guard let store else { return }
-        do {
-            try store.setPairedPunctuation(pairToggle.state == .on)
-            inputStatus.stringValue = ""
-        } catch {
-            refresh()
-            inputStatus.stringValue = error.localizedDescription
         }
     }
 

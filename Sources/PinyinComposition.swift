@@ -56,7 +56,6 @@ final class PinyinComposition {
     private let statistics: UsageStatistics?
     private let englishCounter = EnglishInputCounter()
     private var compositionOrigin: Int?
-    private var punctuationTail: PunctuationTail?
     private enum DictationState {
         case listening, waitingForResult, finalBeforeRelease(String)
     }
@@ -64,6 +63,14 @@ final class PinyinComposition {
     private var recording: Bool { dictation != nil }
     private var dictationPID: pid_t?
     private var dictationField: AXUIElement?
+    /// Latest recognized text of the active dictation.
+    private var dictationText = ""
+    private var dictationTarget: CompositionTarget?
+    /// A dictation whose input position went away: its result goes to the clipboard instead of the document.
+    private var orphanTicket: Int?
+    private var orphanText = ""
+    private var noticePanel: CandidateWindow?
+    private var noticeTicket = 0
     private var observer: NSObjectProtocol?
     private var watch: Timer?
     private var activeTarget: CompositionTarget?
@@ -75,7 +82,13 @@ final class PinyinComposition {
         self.settings = settings
         self.aiSettings = aiSettings
         self.service = service
-        self.voice = voice ?? DictationSession(settings: aiSettings)
+        if let voice {
+            self.voice = voice
+        } else {
+            let session = DictationSession(settings: aiSettings)
+            session.vocabulary = { [engine] in DictationTerms.vocabulary(engine: engine) }
+            self.voice = session
+        }
         actionMenu = EditorActionMenu(settings: settings, service: service, engine: engine, pasteboard: actionPasteboard)
         englishCounter.didInsert = { [weak actionMenu] text, range, client in
             actionMenu?.noteInsertion(text, at: range.location, in: client)
@@ -120,7 +133,7 @@ final class PinyinComposition {
     func applyInputMode(_ mode: AppInputMode, client target: CompositionTarget, whenIdle: Bool = false) {
         guard mode != inputMode else { return }
         // A browser focus update may arrive after the editor has already begun composing.
-        if whenIdle && (!spelling.isEmpty || punctuationTail != nil || recording || actionMenu.isVisible) { return }
+        if whenIdle && (!spelling.isEmpty || recording || actionMenu.isVisible) { return }
         end(client: target, commit: false)
         inputMode = mode
     }
@@ -133,20 +146,18 @@ final class PinyinComposition {
             if event.type == .keyDown, !event.isARepeat, gestureKey(chord, pressed: true, target: target) { return true }
         }
         guard event.type == .keyDown else { return false }
-        if PairedPunctuation.isSyntheticNavigation(event) { return false }
-        if punctuationTail?.matches(target) == false { punctuationTail = nil }
-        let cancelDictation = recording && event.keyCode == kVK_Escape
+        if recording, event.keyCode == kVK_Escape {
+            // Esc is the explicit way to discard a dictation.
+            reset()
+            gestureRecognizer.cancel()
+            return true
+        }
         cancelGestures()
-        if cancelDictation { return true }
         englishCounter.finish()
         if let activeTarget, !target.allowsAssistance || !activeTarget.isSameClient(as: target) {
             reset()
         }
         let keyText = event.characters ?? ""
-        let plainText = event.modifierFlags.intersection([.control, .command, .option]).isEmpty
-            && !keyText.isEmpty && keyText.unicodeScalars.allSatisfy {
-                $0.properties.generalCategory != .control && $0.properties.generalCategory != .privateUse
-            }
         let noModifiers = event.modifierFlags.intersection([.control, .command, .option, .shift]).isEmpty
         if !english, !recording, !actionMenu.isVisible, segments.isEmpty, caret > 0, !engine.scheme.isShuangpin,
            event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
@@ -156,21 +167,7 @@ final class PinyinComposition {
             update(target)
             return true
         }
-        if spelling.isEmpty, !actionMenu.isVisible, event.keyCode == kVK_Delete, noModifiers,
-           target.backspaceInPair(tail: &punctuationTail, pairedEnabled: pairedPunctuationEnabled,
-                                  allowSyntheticDelete: !event.isARepeat) {
-            actionMenu.forgetEdits(keepingCorrection: true)
-            return true
-        }
         let action = settings.action(for: event, phase: phase)
-        if punctuationTail != nil, spelling.isEmpty, !plainText, action != .toggleEnglish {
-            if event.keyCode == kVK_RightArrow, noModifiers,
-               let first = punctuationTail?.text.first {
-                finish(String(first), target, pairedSymbol: String(first))
-                return true
-            }
-            flushTail(in: target, preserveSelection: true)
-        }
         if actionMenu.handle(event, target: target) { return true }
         if expanded, action == .cancel || (aiRound && noModifiers && event.keyCode == kVK_Escape) {
             collapseCandidates(target)
@@ -183,36 +180,6 @@ final class PinyinComposition {
             return true
         }
         if english {
-            if let symbol = event.characters,
-               event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
-               pairedPunctuationEnabled, target.allowsAssistance {
-                if let tail = punctuationTail, tail.matches(target) {
-                    if let fullWidth = PairedPunctuation.fullWidthClosers[symbol],
-                       !tail.text.hasPrefix(symbol), tail.text.hasPrefix(fullWidth) {
-                        finish(fullWidth, target, pairedSymbol: fullWidth)
-                        return true
-                    }
-                }
-                if PairedPunctuation.recognizes(symbol) {
-                    let closingTail = punctuationTail?.matches(target) == true && punctuationTail?.text.hasPrefix(symbol) == true
-                    if !closingTail, symbol == "'" || symbol == "\"",
-                       let anchor = target.anchor(), anchor.selection.length == 0,
-                       !anchor.after.hasPrefix(symbol) {
-                        let contraction = symbol == "'" && anchor.before.last?.isLetter == true
-                        if contraction || PairedPunctuation.hasUnclosedQuote(symbol, in: anchor.before) {
-                            if punctuationTail != nil { finish(symbol, target); return true }
-                            if let statistics { englishCounter.expect(event, in: target, statistics: statistics) }
-                            return false
-                        }
-                    }
-                    finish(symbol, target, pairedSymbol: symbol)
-                    return true
-                }
-            }
-            if punctuationTail != nil, plainText {
-                finish(keyText, target)
-                return true
-            }
             if let statistics { englishCounter.expect(event, in: target, statistics: statistics) }
             return false
         }
@@ -326,29 +293,12 @@ final class PinyinComposition {
             }
         }
         let matchedSymbol: String? = {
-            let activeTail = punctuationTail.flatMap { $0.matches(target) ? $0 : nil }
-            if pairedPunctuationEnabled, let activeTail, PairedPunctuation.closers.contains(text),
-               activeTail.text.hasPrefix(text) {
-                return text
-            }
             if text == "\"" || text == "'" {
-                let closing = text == "\"" ? "”" : "’"
-                if pairedPunctuationEnabled, let activeTail, activeTail.text.hasPrefix(closing) {
-                    return closing
-                }
-                let selected = target.selection
-                if pairedPunctuationEnabled, spelling.isEmpty, activeTail == nil,
-                   selected.length == 0, selected.location >= 0,
-                   selected.location < NSNotFound - closing.utf16.count,
-                   target.containsText(closing, in: NSRange(location: selected.location, length: closing.utf16.count)) == true {
-                    return closing
-                }
-                let activeMark = converted + spelling + (activeTail?.text ?? "")
-                let before = target.anchor(composing: !activeMark.isEmpty, markedText: activeMark,
+                let before = target.anchor(composing: !(converted + spelling).isEmpty, markedText: converted + spelling,
                                            caret: converted.utf16.count + caret)?.before
                 return PinyinEngine.punctuation(for: text, preceding: before)
             }
-            return PinyinEngine.punctuation(for: text, preceding: nil) ?? (PairedPunctuation.recognizes(text) ? text : nil)
+            return PinyinEngine.punctuation(for: text, preceding: nil) ?? (text == "{" || text == "}" ? text : nil)
         }()
         if let symbol = matchedSymbol {
             _ = refreshCandidatesIfChanged(target)
@@ -360,13 +310,10 @@ final class PinyinComposition {
                 prefix = words[index] + remainder
                 if learn && remainder.isEmpty { confirmed = converted + words[index] }
             }
-            let paired = PairedPunctuation.recognizes(symbol) && pairedPunctuationEnabled ? symbol : nil
-            finish(converted + prefix + symbol, target, learning: confirmed, pairedSymbol: paired)
+            finish(converted + prefix + symbol, target, learning: confirmed)
             return true
         }
         if !spelling.isEmpty { finish(rawInput, target) }
-        if punctuationTail != nil, plainText { finish(keyText, target); return true }
-        if punctuationTail != nil { flushTail(in: target, preserveSelection: true) }
         return false
     }
 
@@ -391,7 +338,8 @@ final class PinyinComposition {
         let selection = target.selection, marked = target.marked
         var startedHeldRecording = false
         gestureRecognizer.down(chord, actions: byGesture, cancelHeldRecording: { [weak self] in
-            if startedHeldRecording, self?.recording == true { self?.reset() }
+            // Interrupted while held (another key, focus change): keep what was said.
+            if startedHeldRecording, self?.recording == true { self?.releaseDictation() }
         }) { [weak self] action, release in
             guard let self else { return }
             if release {
@@ -425,14 +373,13 @@ final class PinyinComposition {
 
     func cancelGestures() {
         gestureRecognizer.cancel()
-        if recording { reset() }
+        if recording { releaseDictation() }
     }
 
     func openActionMenu(_ target: CompositionTarget, triggerChord: String? = nil) -> Bool {
         if let triggerChord, actionMenu.handlePreviewShortcut(triggerChord, in: target) { return true }
         guard phase == .idle || phase == .english, target.allowsAssistance else { return false }
         englishCounter.finish()
-        flushTail(in: target, preserveSelection: true)
         clearAssistance()
         actionMenu.open(in: target)
         return true
@@ -441,10 +388,8 @@ final class PinyinComposition {
     func toggleInputMode(_ target: CompositionTarget) -> Bool {
         if let key = settings.modeToggleKey, actionMenu.handlePreviewShortcut(key.chord, in: target) { return true }
         guard ShortcutAction.toggleEnglish.phases.contains(phase) else { return false }
-        let savedTail = punctuationTail.flatMap { $0.matches(target) ? $0 : nil }
         if !spelling.isEmpty { finish(rawInput, target) }
         reset(keepingEdits: true)
-        punctuationTail = savedTail
         inputMode = english ? .chinese : .english
         flash(english ? "英" : "中", target)
         return true
@@ -561,7 +506,7 @@ final class PinyinComposition {
     }
 
     private func mark(_ target: CompositionTarget) {
-        target.mark(converted + spelling, caret: converted.utf16.count + caret, tail: punctuationTail?.text ?? "")
+        target.mark(converted + spelling, caret: converted.utf16.count + caret)
         show(target)
     }
 
@@ -662,7 +607,6 @@ final class PinyinComposition {
     }
 
     func reset(keepingEdits: Bool = false) {
-        punctuationTail = nil
         actionMenu.close()
         if !keepingEdits { actionMenu.forgetEdits() }
         englishCounter.cancel()
@@ -676,12 +620,6 @@ final class PinyinComposition {
     }
 
     func end(client: CompositionTarget, commit: Bool) {
-        if let tail = punctuationTail, tail.matches(client) {
-            let prefix = commit ? converted + spelling : ""
-            reset(keepingEdits: commit)
-            client.insert(prefix + tail.text)
-            return
-        }
         cancelGestures()
         if commit, spelling.isEmpty, !recording {
             // A host may confirm an already committed range when the user selects a word to correct.
@@ -697,52 +635,20 @@ final class PinyinComposition {
     }
 
     func mouseDown(in target: CompositionTarget) {
-        if spelling.isEmpty { flushTail(in: target, preserveSelection: false) }
         cancelGestures()
         if !spelling.isEmpty { end(client: target, commit: false) }
         else { reset(keepingEdits: true) }
         actionMenu.forgetEdits(keepingCorrection: true)
     }
 
-    private func flushTail(in target: CompositionTarget, preserveSelection: Bool) {
-        guard let tail = punctuationTail else { return }
-        punctuationTail = nil
-        guard tail.matches(target) else { return }
-        let before = target.selection
-        target.insert(tail.text)
-        guard preserveSelection, case .system(let host) = target, before.length == 0,
-              before.location >= 0, before.location < NSNotFound - tail.text.utf16.count,
-              target.selection == NSRange(location: before.location + tail.text.utf16.count, length: 0),
-              target.containsText(tail.text, in: NSRange(location: before.location, length: tail.text.utf16.count)) == true
-        else { return }
-        host.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: before)
-        target.insert("")
-    }
-
-    private var pairedPunctuationEnabled: Bool { (try? engine.lexicon?.pairedPunctuationEnabled()) ?? true }
-
-    private func finish(_ text: String, _ target: CompositionTarget, learning word: String? = nil, pairedSymbol: String? = nil) {
+    private func finish(_ text: String, _ target: CompositionTarget, learning word: String? = nil) {
         let spelling = rawInput
         let clearingMark = text.isEmpty
-        let inline = converted + self.spelling
-        let inlineCaret = converted.utf16.count + caret
         let origin = compositionOrigin ?? (target.allowsAssistance ? target.selection.location : NSNotFound)
-        var tail = punctuationTail.flatMap { $0.matches(target) ? $0 : nil }
         reset(keepingEdits: true)
-        let inserted: String
-        if let pairedSymbol {
-            inserted = target.insertPunctuation(pairedSymbol, prefix: String(text.dropLast(pairedSymbol.count)),
-                                                preedit: inline, caret: inlineCaret, tail: &tail)
-        } else if let pending = tail {
-            if !text.isEmpty { target.insert(text) }
-            target.mark("", caret: 0, tail: pending.text)
-            inserted = text
-        } else {
-            if clearingMark { target.mark("", caret: 0) }
-            target.insert(text)
-            inserted = text
-        }
-        punctuationTail = tail
+        if clearingMark { target.mark("", caret: 0) }
+        target.insert(text)
+        let inserted = text
         if !clearingMark, target.allowsAssistance {
             actionMenu.noteInsertion(inserted, at: origin, in: target)
             statistics?.record(text: inserted)
@@ -778,7 +684,7 @@ final class PinyinComposition {
 
     private func suggestionAnchor(_ target: CompositionTarget) -> InputAnchor? {
         let start = initialContext.flatMap { $0.target.isSameClient(as: target) ? $0.anchor : nil }
-        return target.anchor(composing: true, markedText: converted + spelling + (punctuationTail?.text ?? ""),
+        return target.anchor(composing: true, markedText: converted + spelling,
                              caret: converted.utf16.count + caret, initial: start)
     }
 
@@ -792,9 +698,81 @@ final class PinyinComposition {
                 if !target.allowsAssistance || (expected != nil && expected != target.selection)
                     || (self.aiRound && self.suggestion == nil && self.engine.currentSettings?.matchesConversionSettings(self.engine.candidateSettings) != true)
                     || ((self.suggestion != nil || self.recording) && !self.matchesAnchor(target)) {
-                    self.clearAssistance(keepingCandidatesIn: target)
+                    if self.recording { self.releaseDictation() } else { self.clearAssistance(keepingCandidatesIn: target) }
                 }
             }
+        }
+    }
+}
+
+extension PinyinComposition {
+    /// The input position went away mid-dictation (focus, caret or app changed): stop listening but keep the
+    /// recognition, then hand the text over through the clipboard and the recent-dictation menu.
+    private func releaseDictation() {
+        guard let state = dictation else { return }
+        let ticket = version
+        let text = dictationText
+        // Clearing the state first keeps reset() from cancelling the voice session.
+        dictation = nil
+        reset()
+        switch state {
+        case .finalBeforeRelease(let final):
+            voice.cancel()
+            deliverOrphan(final)
+        case .listening:
+            orphanTicket = ticket
+            orphanText = text
+            voice.stop()
+        case .waitingForResult:
+            orphanTicket = ticket
+            orphanText = text
+        }
+    }
+
+    private func receiveOrphaned(_ event: DictationEvent) {
+        switch event {
+        case .partial(let text): orphanText = DictationText.clean(text)
+        case .final(let text): deliverOrphan(text)
+        case .failure: deliverOrphan(orphanText)
+        case .recording, .localFallback: break
+        }
+    }
+
+    private func deliverOrphan(_ raw: String) {
+        let target = dictationTarget
+        orphanTicket = nil
+        orphanText = ""
+        dictationTarget = nil
+        let text = DictationText.clean(raw)
+        guard !text.isEmpty else { return }
+        guard (try? aiSettings.configuration())?.isConfigured == true else { handOver(text, near: target); return }
+        // Polish first, so the clipboard and the menu get the same text an insertion would have ended with.
+        if let target { notice("输入位置已改变，正在润色听写内容…", near: target) }
+        Task { @MainActor in
+            handOver(await actionMenu.polishOrphanedDictation(text), near: target)
+        }
+    }
+
+    private func handOver(_ text: String, near target: CompositionTarget?) {
+        DictationHistory.shared.add(text)
+        DictationHistory.shared.copy(text)
+        guard let target else { return }
+        notice("输入位置已改变，听写内容已复制到剪贴板，可直接粘贴。也可在输入法菜单「最近听写」中找回。", near: target)
+    }
+
+    /// A short message next to the pointer, used when the original input position is gone.
+    private func notice(_ message: String, near target: CompositionTarget) {
+        let panel = noticePanel ?? CandidateWindow()
+        noticePanel = panel
+        let mouse = NSEvent.mouseLocation
+        panel.show(words: [], at: NSRect(x: mouse.x + 12, y: mouse.y - 28, width: 0, height: 18),
+                   clientLevel: Int(CGWindowLevelForKey(.popUpMenuWindow)), target: target, settings: settings,
+                   detail: message) { _ in }
+        noticeTicket &+= 1
+        let ticket = noticeTicket
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self, self.noticeTicket == ticket else { return }
+            self.noticePanel?.dismiss()
         }
     }
 }
@@ -861,7 +839,10 @@ private extension PinyinComposition {
                 self.show(target)
             } catch {
                 guard !Task.isCancelled, self.version == ticket else { return }
-                guard self.matchesAnchor(target) else { self.clearAssistance(keepingCandidatesIn: target); return }
+                // A newer suggestion elsewhere superseded this one: nothing failed, so nothing to report.
+                guard self.matchesAnchor(target), !(error is CancellationError) else {
+                    self.clearAssistance(keepingCandidatesIn: target); return
+                }
                 self.clearAssistance()
                 self.flash(error.localizedDescription, target)
             }
@@ -871,10 +852,14 @@ private extension PinyinComposition {
     func startRecording(_ target: CompositionTarget, held: Bool) {
         guard target.allowsAssistance else { return }
         guard let snapshot = target.anchor(includeSelected: true) else { flash("未检测到光标位置，请先点击输入框后再听写。", target); return }
+        // A new dictation replaces the voice session that an orphaned one is still waiting on.
+        if orphanTicket != nil { deliverOrphan(orphanText) }
         reset()
         anchor = snapshot
         let ticket = version
         dictation = .listening
+        dictationText = ""
+        dictationTarget = target
         if case .system = target {
             dictationPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
             dictationField = target.focusedElement
@@ -883,13 +868,22 @@ private extension PinyinComposition {
         watchPosition(target)
         show(target)
         voice.start { [weak self] event in
-            guard let self, self.version == ticket else { return }
-            guard self.matchesAnchor(target) else { self.reset(); return }
+            guard let self else { return }
+            if self.orphanTicket == ticket { self.receiveOrphaned(event); return }
+            guard self.version == ticket else { return }
+            guard self.matchesAnchor(target) else {
+                self.releaseDictation()
+                if self.orphanTicket == ticket { self.receiveOrphaned(event) }
+                return
+            }
             switch event {
             case .recording, .partial:
                 guard case .listening = self.dictation else { return }
                 var text = "正在听写…"
-                if case let .partial(part) = event { text = part }
+                if case let .partial(part) = event {
+                    self.dictationText = DictationText.clean(part)
+                    text = self.dictationText
+                }
                 self.detail = text + (held ? "　松开上屏" : "　再次触发听写上屏")
             case .localFallback:
                 self.detail = "云端识别不可用，正切换 Apple 本机识别…"
@@ -900,7 +894,8 @@ private extension PinyinComposition {
                 }
                 guard case .listening = self.dictation else { return }
                 self.dictation = .finalBeforeRelease(text)
-                self.detail = text + (held ? "　松开上屏" : "　再次触发听写上屏")
+                self.dictationText = DictationText.clean(text)
+                self.detail = self.dictationText + (held ? "　松开上屏" : "　再次触发听写上屏")
             case .failure(let message):
                 self.reset(); self.flash(message, target); return
             }
@@ -916,7 +911,7 @@ private extension PinyinComposition {
             voice.stop()
             // A pending permission request may fail synchronously on release.
             guard case .waitingForResult = self.dictation else { return }
-            guard matchesAnchor(target) else { reset(); return }
+            guard matchesAnchor(target) else { releaseDictation(); return }
             detail = "正在整理听写文字…"
             show(target)
         case .finalBeforeRelease(let text):
@@ -925,10 +920,18 @@ private extension PinyinComposition {
         }
     }
 
-    func commitDictation(_ text: String, to target: CompositionTarget) {
-        guard let range = anchor?.selection, matchesAnchor(target) else { reset(); return }
+    func commitDictation(_ raw: String, to target: CompositionTarget) {
+        let text = DictationText.clean(raw)
+        guard let range = anchor?.selection, matchesAnchor(target) else {
+            dictation = nil
+            reset()
+            deliverOrphan(text)
+            return
+        }
         reset()
+        dictationTarget = nil
         guard !text.isEmpty else { return }
+        DictationHistory.shared.add(text)
         target.insert(text)
         statistics?.record(text: text)
         if (try? aiSettings.configuration())?.isConfigured == true {

@@ -110,6 +110,8 @@ let application = NSApplication.shared
 let appDelegate = AppDelegate()
 application.delegate = appDelegate
 application.setActivationPolicy(.accessory)
+// Know early whether the newer on-device recognizer is available; dictation itself starts any model download.
+if #available(macOS 26.0, *) { ModernTranscription.refresh(install: false) }
 if trialOnly {
     application.run()
 } else {

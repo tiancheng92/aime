@@ -219,7 +219,6 @@ final class PinyinLexicon {
     private var dataVersionStmt: OpaquePointer?
     private var lastDataVersion: Int64 = -1
     private var cachedCandidateSettings: PinyinCandidateSettings?
-    private var cachedPairedPunctuation: Bool?
     private var cachedPersonalIndex: PersonalWordIndex?
     private typealias MixedRow = (domain: PinyinDomain, code: [UInt8], word: MixedDomainWord)
     private var mixedByPrefix = [String: [MixedRow]]()
@@ -328,7 +327,6 @@ final class PinyinLexicon {
 
     private func invalidateCache() {
         cachedCandidateSettings = nil
-        cachedPairedPunctuation = nil
         cachedPersonalIndex = nil
     }
 
@@ -408,21 +406,6 @@ final class PinyinLexicon {
     func selectedDictionary() throws -> PinyinDictionary { try candidateSettings().dictionary }
 
     func candidatePageSize() throws -> Int { try candidateSettings().pageSize }
-
-    func pairedPunctuationEnabled() throws -> Bool {
-        ensureFreshCache()
-        if let cachedPairedPunctuation { return cachedPairedPunctuation }
-        var enabled = true
-        try run("SELECT value FROM pinyin_preferences WHERE name='paired_punctuation'") { row in
-            enabled = String(cString: sqlite3_column_text(row, 0)) != "0"
-        }
-        cachedPairedPunctuation = enabled
-        return enabled
-    }
-
-    func setPairedPunctuation(_ enabled: Bool) throws {
-        try setPreference("paired_punctuation", enabled ? "1" : "0")
-    }
 
     func learningThreshold() throws -> Int {
         var count = 3
@@ -678,6 +661,36 @@ final class PinyinLexicon {
         try run("INSERT INTO pinyin_options(name,enabled) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET enabled=excluded.enabled",
                 [name, enabled ? "1" : "0"])
         invalidateCache()
+    }
+
+    /// Personal words, most used first: the recognizer vocabulary and the pool for dictation hints.
+    func personalTerms(limit: Int) throws -> [String] {
+        guard limit > 0 else { return [] }
+        return try personalWordIndex().entries.prefix(limit).map(\.word.text)
+    }
+
+    private var latinDomainTerms: (domains: Set<PinyinDomain>, terms: [String])?
+
+    /// Latin words (GitHub, Kubernetes) of the enabled professional lexicons, including those inside mixed
+    /// terms such as Kubernetes集群, for spelling hints.
+    func domainLatinTerms(enabled: Set<PinyinDomain>) throws -> [String] {
+        guard !enabled.isEmpty, let domainDB else { return [] }
+        if let latinDomainTerms, latinDomainTerms.domains == enabled { return latinDomainTerms.terms }
+        let slots = Array(repeating: "?", count: enabled.count).joined(separator: ",")
+        var terms = [String]()
+        try run("SELECT DISTINCT term FROM terms WHERE domain IN (\(slots)) AND term GLOB '*[A-Za-z]*' LIMIT 50000",
+                enabled.map(\.rawValue), on: domainDB) { row in
+            let term = String(cString: sqlite3_column_text(row, 0))
+            if term.utf8.allSatisfy({ $0 < 128 }) {
+                if term.count >= 3 { terms.append(term) }
+            } else {
+                terms += term.split(whereSeparator: { !$0.isASCII || !($0.isLetter || $0.isNumber) })
+                    .filter { $0.count >= 3 && $0.contains(where: \.isLetter) }.map(String.init)
+            }
+        }
+        terms = Array(NSOrderedSet(array: terms)) as? [String] ?? terms
+        latinDomainTerms = (enabled, terms)
+        return terms
     }
 
     func words(for input: String, limit: Int) throws -> [String] {

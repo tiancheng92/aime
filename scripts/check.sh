@@ -6,6 +6,8 @@ resources="$app/Contents/Resources/Rime"
 frameworks="$app/Contents/Frameworks"
 [[ -f "$resources/syllables.txt" ]] || { echo '请先运行 scripts/build.sh。' >&2; exit 1; }
 mkdir -p .build/checks
+# A failed precondition should end the check at once; the runtime backtracer can take minutes to symbolicate.
+export SWIFT_BACKTRACE=enable=no
 flags=(-swift-version 6 -target arm64-apple-macos14.0 -I Engine/CRime -L "$frameworks"
        -lrime -Xlinker -rpath -Xlinker "$frameworks")
 sources=()
@@ -26,7 +28,7 @@ conversion=(Sources/AIConversion.swift Sources/PinyinLexicon.swift Sources/Shuan
 check AICheck Sources/AISettings.swift Sources/AIService.swift Sources/AITextProtection.swift Sources/UsageStatistics.swift "${conversion[@]}"
 speech=(Sources/AISettings.swift Sources/AIHTTP.swift Sources/CloudASR.swift Sources/UsageStatistics.swift)
 check CloudASRCheck "${speech[@]}"
-check DictationCheck "${speech[@]}" Sources/DictationSession.swift
+check DictationCheck "${speech[@]}" Sources/DictationSession.swift Sources/ModernTranscription.swift Sources/DictationText.swift
 check PinyinEngineCheck Sources/PinyinEngine.swift Sources/PinyinCorrectionHints.swift Sources/NeuralReranker.swift Sources/InputExpansions.swift "${conversion[@]}"
 check MCPCheck Sources/MCPServer.swift "${conversion[@]}"
 check AppInputModeCheck "${sources[@]}"

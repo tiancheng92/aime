@@ -78,6 +78,22 @@ enum CloudASRCheck {
         return data
     }
 
+    static func checkTrimSilence() throws {
+        // 1 s silence, 0.5 s tone, 1 s silence at 16 kHz mono.
+        let rate = 16000
+        var samples = [Int16](repeating: 0, count: rate)
+        samples += (0..<rate / 2).map { Int16(8000 * sin(Double($0) * 2 * .pi * 440 / Double(rate))) }
+        samples += [Int16](repeating: 0, count: rate)
+        var wav = wave(rate: rate, frames: samples.count)
+        wav.replaceSubrange(44..<wav.count, with: samples.withUnsafeBytes { Data($0) })
+        let trimmed = CloudASR.trimSilence(wav)
+        try CloudASR.validateWAV(trimmed)
+        let seconds = Double(trimmed.count - 44) / Double(rate * 2)
+        precondition(abs(seconds - 1.1) < 0.05, "裁掉首尾静音后应保留语音与前后各 0.3 秒：\(seconds)")
+        precondition(CloudASR.trimSilence(wave(frames: 1600)) == wave(frames: 1600), "无明显语音时应原样上传")
+        precondition(CloudASR.trimSilence(Data("not a wav".utf8)) == Data("not a wav".utf8))
+    }
+
     static func checkWAV() throws {
         func reject(_ data: Data, _ reason: String) {
             do { try CloudASR.validateWAV(data); preconditionFailure("应拒绝无效录音") }
@@ -159,6 +175,7 @@ enum CloudASRCheck {
 
     static func main() async throws {
         try checkWAV()
+        try checkTrimSilence()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = AISettings(databaseURL: root.appendingPathComponent("settings.sqlite3"))

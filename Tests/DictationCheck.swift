@@ -26,6 +26,28 @@ enum DictationCheck {
     }
 
     @MainActor
+    static func checkText() {
+        let cases: [(String, String)] = [
+            ("我想一下..啊..叫那个小李来修一下 啊 那个 bug", "我想一下，叫那个小李来修一下bug"),
+            ("好啊，那我们走吧。", "好啊，那我们走吧。"),
+            ("嗯，这个方案可以。", "这个方案可以。"),
+            ("那个人是谁？", "那个人是谁？"),
+            ("呃 我觉得 嗯 还行吧", "我觉得还行吧"),
+            ("版本是 v1.2 还是 3.5 呢", "版本是v1.2还是3.5呢"),
+            ("我刚 push 了 new build 啊", "我刚push了new build"),
+            ("嗯", "嗯"),
+            ("就是说，我们明天开会，就是，十点。", "我们明天开会，十点。"),
+            ("他说：“好的”", "他说：“好的”"),
+            ("是这样 啊。", "是这样。"),
+        ]
+        for (input, expected) in cases {
+            let output = DictationText.clean(input)
+            precondition(output == expected, "听写整理：\(input) → \(output)，应为 \(expected)")
+        }
+        precondition(DictationText.tidy("明天上午 10:00开项目评审会 ，记得带上 测试报告。") == "明天上午10:00开项目评审会，记得带上测试报告。")
+        precondition(DictationText.tidy("用 Kubernetes 部署 new build") == "用Kubernetes部署new build")
+    }
+
     static func main() throws {
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: false)
@@ -34,7 +56,7 @@ enum DictationCheck {
         var microphones: [(Bool) -> Void] = []
         var recognitions: [(Bool) -> Void] = []
         let session = DictationSession(settings: settings, requestMicrophone: { microphones.append($0) },
-                                       requestRecognition: { recognitions.append($0) })
+                                       requestRecognition: { recognitions.append($0) }, useModern: { false })
         var events: [DictationEvent] = []
         let receive: (DictationEvent) -> Void = {
             precondition(Thread.isMainThread)
@@ -134,6 +156,7 @@ enum DictationCheck {
                                           localResults.append(reply)
                                           return { localCancels += 1 }
                                       },
+                                      useModern: { false },
                                       transcribe: mock.transcribe)
         events = []
         online.start(receive)
@@ -240,6 +263,7 @@ enum DictationCheck {
         guard case .failure(let changed)? = events.last, changed.contains("设置已更改"), localAuth.count == permissionCount else {
             fatalError("等待回复时更换模型后，不得接受上一请求或发起本机重试")
         }
-        print("听写检查通过：本机权限、系统听写关闭提示、三种识别路由、WAV 校验、同段录音本机保底、取消和路由切换。")
+        checkText()
+        print("听写检查通过：去除多余语气词、本机权限、系统听写关闭提示、三种识别路由、WAV 校验、同段录音本机保底、取消和路由切换。")
     }
 }

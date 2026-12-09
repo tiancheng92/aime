@@ -33,21 +33,13 @@ enum CompositionTarget {
 
     private var insertion: NSRange { NSRange(location: NSNotFound, length: NSNotFound) }
 
-    func mark(_ text: String, caret: Int, tail: String = "") {
+    func mark(_ text: String, caret: Int) {
         let selection = NSRange(location: caret, length: 0)
         // IMK highlights the entire plain string as selected, overriding an interior caret.
-        let markedValue = NSMutableAttributedString(string: text, attributes: [
+        let markedValue = NSAttributedString(string: text, attributes: [
             .underlineStyle: NSUnderlineStyle.single.rawValue,
             .markedClauseSegment: 0
         ])
-        if !tail.isEmpty {
-            markedValue.append(NSAttributedString(string: tail, attributes: [
-                .underlineStyle: NSUnderlineStyle.single.rawValue,
-                .underlineColor: NSColor.clear,
-                .backgroundColor: NSColor.clear,
-                .markedClauseSegment: text.isEmpty ? 0 : 1
-            ]))
-        }
         switch self {
         case .system(let target):
             target.setMarkedText(markedValue, selectionRange: selection, replacementRange: insertion)

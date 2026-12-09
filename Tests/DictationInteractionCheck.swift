@@ -99,6 +99,8 @@ enum DictationInteractionCheck {
 
         let target = CompositionTarget.trial(editor)
         let globe = ShortcutKey.globeKey.chord
+        var copied: [String] = []
+        DictationHistory.shared.copy = { copied.append($0) }
         func hold() {
             let starts = mic.starts
             precondition(editor.composition.gestureKey(globe, pressed: true, target: target))
@@ -122,6 +124,7 @@ enum DictationInteractionCheck {
         finish?(.final("明天开会"))
         finish?(.final("重复"))
         precondition(editor.string == "🧪前明天开会后", "松手后最终识别应直接替换原选区且只写一次")
+        precondition(DictationHistory.shared.items.first == "明天开会" && copied.isEmpty, "上屏的听写记入最近听写，但不占用剪贴板")
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
         precondition(!NSApp.windows.contains(where: { $0 is CandidateWindow && $0.isVisible }),
                      "未配置 AI 时听写上屏不应弹出润色错误提示")
@@ -141,23 +144,35 @@ enum DictationInteractionCheck {
         _ = editor.composition.gestureKey(globe, pressed: false, target: target)
         cancelled?(.final("取消"))
         precondition(editor.string == committed && mic.cancels > 0)
+        precondition(copied.isEmpty && !DictationHistory.shared.items.contains("取消"), "按 Esc 是明确放弃，不应保留")
 
         hold(); release()
         editor.setSelectedRange(NSRange(location: 0, length: 0))
         mic.send?(.final("过期"))
         precondition(editor.string == committed, "选区改变后不得上屏")
+        precondition(copied.last == "过期" && DictationHistory.shared.items.first == "过期", "选区改变后听写内容应复制到剪贴板并记入最近听写")
 
         hold(); release()
         let previous = mic.send
         press(kVK_ANSI_N, "n")
         previous?(.final("迟到"))
         precondition(editor.string == "n" + committed, "用户继续输入后不得覆盖新文字")
+        precondition(copied.last == "迟到", "继续输入后迟到的听写结果应复制到剪贴板")
         press(kVK_Escape, "\u{1b}")
 
         hold(); release()
         editor.composition.end(client: target, commit: false)
         mic.send?(.final("已切走"))
+        precondition(editor.string == committed && copied.last == "已切走", "松手后失去焦点，迟到的结果应复制到剪贴板")
+        let stopsBeforeSwitch = mic.stops
+        hold()
+        mic.send?(.partial("说到一半 啊"))
+        editor.composition.end(client: target, commit: false)
+        precondition(mic.stops == stopsBeforeSwitch + 1, "录音中失去焦点应停止录音而不是丢弃")
+        mic.send?(.final("说到一半 啊 已切走"))
         precondition(editor.string == committed, "失去输入焦点后不得上屏")
+        precondition(copied.last == "说到一半已切走", "录音中失去焦点后，整理过的听写内容应复制到剪贴板")
+        precondition(DictationHistory.shared.items.count <= DictationHistory.capacity)
 
         do {
             try settings.setGesture(GestureBinding(key: ShortcutKey(kVK_F15, "F15"), gesture: .single), for: .dictate, slot: 1)

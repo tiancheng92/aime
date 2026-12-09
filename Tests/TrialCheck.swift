@@ -9,27 +9,18 @@ private final class MockSystemClient: NSObject, IMKTextInput {
     var text = ""
     var selection = NSRange(location: 0, length: 0)
     var marked = NSRange(location: NSNotFound, length: 0)
-    var hidesMarkedInReads = false
-    var ignoresEmptyMarkedCaretMove = false
-    var ignoresEmptyReplacement = false
-    var autoClosesASCII = false
     var requiresExactReadsWithoutLength = false
     var insertions = 0
-    var lastMarkedAttributed: NSAttributedString?
 
     func reset(_ value: String = "", caret: Int? = nil) {
         text = value
         selection = NSRange(location: caret ?? value.utf16.count, length: 0)
         marked = NSRange(location: NSNotFound, length: 0)
-        lastMarkedAttributed = nil
     }
 
     func insertText(_ string: Any!, replacementRange: NSRange) {
         insertions += 1
         let value = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
-        if ignoresEmptyReplacement, value.isEmpty, replacementRange.location != NSNotFound, replacementRange.length > 0 {
-            return
-        }
         let ns = text as NSString
         let target: NSRange
         if replacementRange.location != NSNotFound {
@@ -44,19 +35,10 @@ private final class MockSystemClient: NSObject, IMKTextInput {
         text = ns.replacingCharacters(in: clamped, with: value)
         marked = NSRange(location: NSNotFound, length: 0)
         selection = NSRange(location: clamped.location + value.utf16.count, length: 0)
-        if autoClosesASCII, replacementRange.location == NSNotFound, let mate = ["(": ")", "[": "]", "{": "}", "\"": "\"", "'": "'"][value] {
-            let after = text as NSString
-            text = after.replacingCharacters(in: selection, with: mate)
-        }
     }
 
     func setMarkedText(_ string: Any!, selectionRange: NSRange, replacementRange: NSRange) {
-        lastMarkedAttributed = string as? NSAttributedString
         let value = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
-        if value.isEmpty, replacementRange.location != NSNotFound, ignoresEmptyMarkedCaretMove {
-            marked = NSRange(location: NSNotFound, length: 0)
-            return
-        }
         let ns = text as NSString
         let target: NSRange
         if replacementRange.location != NSNotFound {
@@ -88,7 +70,6 @@ private final class MockSystemClient: NSObject, IMKTextInput {
     }
     func length() -> Int {
         if requiresExactReadsWithoutLength { return 0 }
-        if hidesMarkedInReads, marked.location != NSNotFound { return (text as NSString).length - marked.length }
         return (text as NSString).length
     }
     func characterIndex(for point: NSPoint, tracking mappingMode: IMKLocationToOffsetMappingMode, inMarkedRange: UnsafeMutablePointer<ObjCBool>!) -> Int { 0 }
@@ -102,12 +83,7 @@ private final class MockSystemClient: NSObject, IMKTextInput {
     func supportsProperty(_ property: TSMDocumentPropertyTag) -> Bool { true }
     func uniqueClientIdentifierString() -> String! { "mock-system-client" }
     func string(from range: NSRange, actualRange: NSRangePointer!) -> String! {
-        let visible: NSString
-        if hidesMarkedInReads, marked.location != NSNotFound {
-            visible = (text as NSString).replacingCharacters(in: marked, with: "") as NSString
-        } else {
-            visible = text as NSString
-        }
+        let visible = text as NSString
         guard range.location >= 0, range.location <= visible.length else { return nil }
         if requiresExactReadsWithoutLength && range.length > visible.length - range.location {
             actualRange?.pointee = NSRange(location: 0, length: 0)
@@ -195,10 +171,14 @@ enum TrialCheck {
         editor.setSelectedRange(.init(location: 6, length: 0))
         type(kVK_ANSI_Quote, "\"", .shift)
         precondition(editor.string == "\"hello\"" && editor.selectedRange().location == 7, "未闭合英文双引号应单次闭合：\(editor.string)")
+        editor.string = ""
+        editor.setSelectedRange(.init(location: 0, length: 0))
+        type(kVK_ANSI_9, "(", .shift)
+        precondition(editor.string == "(" && editor.selectedRange().location == 1, "英文左括号不应自动补全：\(editor.string)")
         editor.string = "()"
         editor.setSelectedRange(.init(location: 1, length: 0))
         type(kVK_Delete, "\u{7f}")
-        precondition(editor.string == "" && editor.selectedRange().location == 0, "空英文括号退格应成对删除：\(editor.string)")
+        precondition(editor.string == ")" && editor.selectedRange().location == 0, "退格只应删除左括号：\(editor.string)")
         editor.string = ""
         func visibleText(in view: NSView) -> [(text: String, view: NSView)] {
             guard !view.isHidden else { return [] }
@@ -244,31 +224,23 @@ enum TrialCheck {
             }
             hint.appearance = appearance
         }
-        for (opening, closing) in [("(", "）"), ("[", "】"), ("<", "》"), ("{", "}"), ("「", "」"), ("『", "』"), ("\"", "”"), ("'", "’")] {
+        for (key, symbol) in [("(", "（"), ("[", "【"), ("<", "《"), ("{", "{"), ("\"", "“"), ("'", "‘")] {
             editor.string = "🧪后"
             editor.setSelectedRange(NSRange(location: 2, length: 0))
-            type(kVK_ANSI_9, opening, .shift)
-            precondition(editor.string.hasSuffix(closing + "后") && editor.selectedRange().location == 3, "配对失败：\(opening)")
-            nihao()
-            type(kVK_Space, " ")
-            precondition(editor.string.hasSuffix("你好" + closing + "后") && editor.selectedRange().location == 5)
+            type(kVK_ANSI_9, key, .shift)
+            precondition(editor.string == "🧪" + symbol + "后" && editor.selectedRange().location == 3,
+                         "中文标点不应自动补全：\(key) → \(editor.string)")
         }
         editor.string = "（）"
         editor.setSelectedRange(.init(location: 1, length: 0))
         type(kVK_Delete, "\u{7f}")
-        precondition(editor.string == "" && editor.selectedRange().location == 0, "空中文括号退格应成对删除：\(editor.string)")
-        try testSystemPairedPunctuation(engine: engine, settings: settings, ai: ai)
+        precondition(editor.string == "）" && editor.selectedRange().location == 0, "退格只应删除左括号：\(editor.string)")
+        try testSystemBracketSelection(engine: engine, settings: settings, ai: ai)
         editor.string = ""
         editor.setSelectedRange(.init(location: 0, length: 0))
         nihao()
         type(kVK_ANSI_9, "(", .shift)
-        precondition(editor.string == "你好（）" && editor.selectedRange().location == 3)
-        try lexicon.setPairedPunctuation(false)
-        editor.string = ""
-        editor.setSelectedRange(.init(location: 0, length: 0))
-        type(kVK_ANSI_9, "(", .shift)
-        precondition(editor.string == "（" && editor.selectedRange().location == 1)
-        try lexicon.setPairedPunctuation(true)
+        precondition(editor.string == "你好（" && editor.selectedRange().location == 3, "选词后左括号不应补全：\(editor.string)")
         editor.string = ""
         editor.setSelectedRange(.init(location: 0, length: 0))
         nihao()
@@ -788,15 +760,7 @@ enum TrialCheck {
         print("IMK 未提供文档长度时，段中和文末取句、单次替换及旧结果作废检查通过。")
     }
 
-    static func testSystemPairedPunctuation(engine: PinyinEngine, settings: ShortcutSettings, ai: AISettings) throws {
-        let previousCanPost = PairedPunctuation.canPostKey
-        let previousPost = PairedPunctuation.postKey
-        defer {
-            PairedPunctuation.canPostKey = previousCanPost
-            PairedPunctuation.postKey = previousPost
-        }
-        PairedPunctuation.canPostKey = { false }
-        PairedPunctuation.postKey = { _, _ in false }
+    static func testSystemBracketSelection(engine: PinyinEngine, settings: ShortcutSettings, ai: AISettings) throws {
         let client = MockSystemClient()
         let target = CompositionTarget.system(client)
         let composition = PinyinComposition(engine: engine, settings: settings, aiSettings: ai, service: AIService(settings: ai))
@@ -823,152 +787,8 @@ enum TrialCheck {
             composition.reset()
             client.reset(value, caret: caret)
         }
-        // 1. Backspace inside English brackets preserves closing paren even when empty setMarkedText cannot move caret.
-        client.ignoresEmptyMarkedCaretMove = true
-        resetClient()
-        send(kVK_ANSI_9, "(", .shift)
-        let tailAttrs = client.lastMarkedAttributed?.attributes(at: 0, effectiveRange: nil)
-        precondition(tailAttrs?[.underlineColor] as? NSColor == .clear &&
-                     tailAttrs?[.backgroundColor] as? NSColor == .clear &&
-                     tailAttrs?[.underlineStyle] as? Int == NSUnderlineStyle.single.rawValue,
-                     "补全右括号不应使用选中/粗下划线样式：\(String(describing: tailAttrs))")
-        send(kVK_ANSI_A, "a"); send(kVK_ANSI_B, "b")
-        send(kVK_Delete, "\u{7f}")
-        send(kVK_ANSI_C, "c")
-        send(kVK_ANSI_0, ")", .shift)
-        precondition(client.text == "(ac)" && client.selection.location == 4 && client.marked.location == NSNotFound,
-                     "英文括号内退格改字失败：\(client.text) sel=\(client.selection)")
-
-        // 2. Empty-pair Backspace in nested brackets deletes one pair at a time.
-        resetClient()
-        send(kVK_ANSI_9, "(", .shift)
-        send(kVK_ANSI_9, "(", .shift)
-        send(kVK_Delete, "\u{7f}")
-        precondition(client.text == "()" && client.selection.location == 1 && client.marked == NSRange(location: 1, length: 1),
-                     "嵌套英文括号退格应仅删内层：\(client.text)")
-        send(kVK_Delete, "\u{7f}")
-        precondition(client.text == "" && client.selection.location == 0 && client.marked.location == NSNotFound,
-                     "空英文括号退格应成对删除：\(client.text)")
-
-        // 3. English single quote closes cleanly even when host hides markedText from string(from:).
-        client.hidesMarkedInReads = true
-        resetClient()
-        send(kVK_ANSI_Quote, "'")
-        for (c, s) in [(kVK_ANSI_H, "h"), (kVK_ANSI_I, "i")] { send(c, s) }
-        send(kVK_ANSI_Quote, "'")
-        precondition(client.text == "'hi'" && client.selection.location == 4 && client.marked.location == NSNotFound,
-                     "宿主隐藏 markedText 时英文单引号闭合失败：\(client.text)")
-
-        // 4. Contraction inside parens keeps outer closing paren.
-        resetClient()
-        send(kVK_ANSI_9, "(", .shift)
-        for (c, s) in [(kVK_ANSI_D, "d"), (kVK_ANSI_O, "o"), (kVK_ANSI_N, "n")] { send(c, s) }
-        send(kVK_ANSI_Quote, "'")
-        send(kVK_ANSI_T, "t")
-        send(kVK_ANSI_0, ")", .shift)
-        precondition(client.text == "(don't)" && client.selection.location == 7,
-                     "括号内英文缩写处理失败：\(client.text)")
-
-        // 5. Committed nested "(" right before existing ")" must not falsely look like host auto-close.
-        client.hidesMarkedInReads = false
-        resetClient("()", caret: 1)
-        send(kVK_ANSI_9, "(", .shift)
-        precondition(client.text == "(())" && client.selection.location == 2 && client.marked == NSRange(location: 2, length: 1),
-                     "已有右括号前输入左括号未补齐：\(client.text)")
-
-        // 6. Skip-over committed closer works even when host ignores empty setMarkedText caret moves.
-        resetClient("\"hi\"", caret: 3)
-        send(kVK_ANSI_Quote, "\"", .shift)
-        precondition(client.text == "\"hi\"" && client.selection.location == 4,
-                     "宿主忽略空 setMarkedText 时跳过右引号失败：\(client.text) sel=\(client.selection)")
-
-        // 7. Host auto-closing in English is still respected without duplicating ")".
-        client.autoClosesASCII = true
-        resetClient()
-        send(kVK_ANSI_9, "(", .shift)
-        precondition(client.text == "()" && client.selection.location == 1 && client.marked.location == NSNotFound,
-                     "宿主自动闭合时不应重复补全：\(client.text)")
-        client.autoClosesASCII = false
-
-        // 8. Chinese quote closes cleanly even when host hides before/marked text, and Backspace preserves closing quote.
         composition.inputMode = .chinese
-        resetClient()
-        send(kVK_ANSI_Quote, "\"", .shift)
-        for (c, s) in [(kVK_ANSI_N, "n"), (kVK_ANSI_I, "i"), (kVK_ANSI_H, "h"), (kVK_ANSI_A, "a"), (kVK_ANSI_O, "o")] { send(c, s) }
-        send(kVK_Space, " ")
-        send(kVK_Delete, "\u{7f}")
-        precondition(client.text == "“你”" && client.selection.location == 2 && client.marked == NSRange(location: 2, length: 1),
-                     "中文引号内退格失败：\(client.text)")
-        send(kVK_ANSI_Quote, "\"", .shift)
-        precondition(client.text == "“你”" && client.selection.location == 3 && client.marked.location == NSNotFound,
-                     "中文引号闭合失败：\(client.text)")
-
-        // 9. Toggling Chinese <-> English inside brackets preserves tail and closes with matching width.
-        resetClient()
-        send(kVK_ANSI_9, "(", .shift)
-        send(kVK_ANSI_E, "e", .option)
-        send(kVK_ANSI_A, "A", .shift); send(kVK_ANSI_P, "P", .shift); send(kVK_ANSI_I, "I", .shift)
-        send(kVK_ANSI_0, ")", .shift)
-        precondition(client.text == "（API）" && client.selection.location == 5 && client.marked.location == NSNotFound,
-                     "中文括号内切英文并闭合失败：\(client.text)")
-
-        resetClient()
-        send(kVK_ANSI_9, "(", .shift)
-        send(kVK_ANSI_E, "e", .option)
-        for (c, s) in [(kVK_ANSI_N, "n"), (kVK_ANSI_I, "i"), (kVK_ANSI_H, "h"), (kVK_ANSI_A, "a"), (kVK_ANSI_O, "o")] { send(c, s) }
-        send(kVK_Space, " ")
-        send(kVK_ANSI_0, ")", .shift)
-        precondition(client.text == "(你好)" && client.selection.location == 4 && client.marked.location == NSNotFound,
-                     "英文括号内切中文并闭合失败：\(client.text)")
-
-        // 10. Lexical/Electron-like host that ignores insertText("", replacementRange:) must still allow Backspace!
-        client.ignoresEmptyReplacement = true
-        composition.inputMode = .chinese
-        resetClient()
-        send(kVK_ANSI_9, "(", .shift)
-        for (c, s) in [(kVK_ANSI_N, "n"), (kVK_ANSI_I, "i"), (kVK_ANSI_H, "h"), (kVK_ANSI_A, "a"), (kVK_ANSI_O, "o")] { send(c, s) }
-        send(kVK_Space, " ")
-        send(kVK_Delete, "\u{7f}")
-        precondition(client.text == "（你）" && client.selection.location == 2,
-                     "忽略空替换的编辑器内回删失败：\(client.text) sel=\(client.selection)")
-
-        // 11. With Accessibility enabled, pairs are committed with zero markedText (no underline) and native Backspace.
-        PairedPunctuation.canPostKey = { true }
-        PairedPunctuation.postKey = { code, count in
-            for _ in 0..<count {
-                if code == kVK_LeftArrow, client.selection.location > 0 {
-                    client.selection.location -= 1
-                } else if code == kVK_RightArrow, client.selection.location < (client.text as NSString).length {
-                    client.selection.location += 1
-                } else if code == kVK_ForwardDelete, client.selection.location < (client.text as NSString).length {
-                    let ns = client.text as NSString
-                    client.text = ns.replacingCharacters(in: NSRange(location: client.selection.location, length: 1), with: "")
-                }
-            }
-            return true
-        }
-        composition.inputMode = .chinese
-        resetClient()
-        send(kVK_ANSI_9, "(", .shift)
-        send(kVK_ANSI_9, "(", .shift)
-        precondition(client.text == "（（））" && client.selection.location == 2 && client.marked.location == NSNotFound,
-                     "有辅助功能时括号应直接提交且无下划线：\(client.text) marked=\(client.marked)")
-        for (c, s) in [(kVK_ANSI_N, "n"), (kVK_ANSI_I, "i"), (kVK_ANSI_H, "h"), (kVK_ANSI_A, "a"), (kVK_ANSI_O, "o")] { send(c, s) }
-        send(kVK_Space, " ")
-        send(kVK_Delete, "\u{7f}")
-        precondition(client.text == "（（你））" && client.selection.location == 3 && client.marked.location == NSNotFound,
-                     "直接提交的括号内原生回删失败：\(client.text) sel=\(client.selection)")
-        send(kVK_Delete, "\u{7f}")
-        precondition(client.text == "（（））" && client.selection.location == 2,
-                     "直接提交的括号内继续回删失败：\(client.text)")
-        send(kVK_Delete, "\u{7f}")
-        precondition(client.text == "（）" && client.selection.location == 1,
-                     "直接提交的空括号回删应成对删除：\(client.text) sel=\(client.selection)")
-        send(kVK_ANSI_0, ")", .shift)
-        precondition(client.text == "（）" && client.selection.location == 2,
-                     "直接提交的括号应可通过右括号跳过：\(client.text) sel=\(client.selection)")
-
-        // 12. Bracket single-character selection ([ / ]) applies to Chinese words only, not English or date expansions.
+        // Bracket single-character selection ([ / ]) applies to Chinese words only, not English or date expansions.
         resetClient()
         for (c, s) in [(kVK_ANSI_N, "n"), (kVK_ANSI_I, "i"), (kVK_ANSI_H, "h"), (kVK_ANSI_A, "a"), (kVK_ANSI_O, "o")] { send(c, s) }
         send(kVK_ANSI_LeftBracket, "[")
@@ -982,7 +802,7 @@ enum TrialCheck {
         send(kVK_ANSI_LeftBracket, "[")
         precondition(client.text.contains("【") && client.text.count > 4, "日期扩展词按 [ 不应截断为单字符：\(client.text)")
 
-        // 13. Long-document `before` context aligns to 128-unit blocks for stable server-side KV prompt caching.
+        // Long-document `before` context aligns to 128-unit blocks for stable server-side KV prompt caching.
         precondition(CompositionTarget.beforeWindowStart(for: 0) == 0)
         precondition(CompositionTarget.beforeWindowStart(for: 256) == 0)
         precondition(CompositionTarget.beforeWindowStart(for: 257) == 128)

@@ -15,6 +15,8 @@ private final class MockAI: URLProtocol {
         var usageJSON: Data?
         var rejectedParameters: Set<String> = []
         var emptyJSONReplies = 0
+        var queuedStatuses: [Int] = []
+        var retryAfter: String?
     }
     private static let state = OSAllocatedUnfairLock(initialState: State())
     static var callCount: Int {
@@ -54,6 +56,16 @@ private final class MockAI: URLProtocol {
     static var emptyJSONReplies: Int {
         get { state.withLock { $0.emptyJSONReplies } }
         set { state.withLock { $0.emptyJSONReplies = newValue } }
+    }
+    /// Statuses for the next requests, before `status` applies again.
+    static var queuedStatuses: [Int] {
+        get { state.withLock { $0.queuedStatuses } }
+        set { state.withLock { $0.queuedStatuses = newValue } }
+    }
+    /// The Retry-After header sent with HTTP 429.
+    static var retryAfter: String? {
+        get { state.withLock { $0.retryAfter } }
+        set { state.withLock { $0.retryAfter = newValue } }
     }
     static func parameter(_ name: String) -> Any? {
         (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?[name]
@@ -98,7 +110,9 @@ private final class MockAI: URLProtocol {
             return true
         }
         let content = emptyJSON ? "" : Self.respond.map { $0((try? Self.fields().text) ?? "") } ?? Self.reply
-        let response = HTTPURLResponse(url: request.url!, statusCode: Self.status, httpVersion: nil, headerFields: nil)!
+        let status = Self.state.withLock { $0.queuedStatuses.isEmpty ? $0.status : $0.queuedStatuses.removeFirst() }
+        let headers = status == 429 ? Self.retryAfter.map { ["Retry-After": $0] } : nil
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: headers)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         var resultBody: [String: Any] = ["choices": [["message": ["content": content]]]]
         resultBody["usage"] = Self.usage
@@ -222,7 +236,8 @@ private func checkMenuActions(_ service: AIService, settings: AISettings) async 
         catch is AIError {}
     }
     let rejected = try stats.days()[0]
-    precondition(rejected.requests == attempts.requests + 3 && rejected.inputTokens == attempts.inputTokens + 39)
+    // Each rejected reply is retried once with a stricter prompt, and both requests are billed.
+    precondition(rejected.requests == attempts.requests + 6 && rejected.inputTokens == attempts.inputTokens + 78)
     MockAI.usage = nil
     MockAI.reply = "代码评审通过。"
     let explanation = try await service.explain("LGTM", before: "code review", after: "")
@@ -478,8 +493,81 @@ private func checkPersonalConversion(_ service: AIService, settings: AISettings)
     precondition(batch.map(\.text) == ["工时", "公示", "共识"])
 }
 
+/// Transient failures are retried a bounded number of times, a rejected reply once with a stricter prompt,
+/// configuration errors never; at most `limit` requests start per window, and a newer suggestion supersedes older ones.
+private func checkRetries(settings: AISettings, session: URLSession) async throws {
+    let throttle = AIRequestThrottle(limit: 3, per: .milliseconds(300))
+    let clock = ContinuousClock()
+    let begun = clock.now
+    for _ in 0..<4 { try await throttle.acquire(throttle.ticket(in: nil)) }
+    precondition(clock.now - begun >= .milliseconds(250), "超过限流的请求应等待空出的名额")
+    let older = await throttle.ticket(in: .suggestion)
+    let plain = await throttle.ticket(in: nil)
+    let newer = await throttle.ticket(in: .suggestion)
+    do { try await throttle.acquire(older); preconditionFailure("被取代的联想不应再发送") } catch is CancellationError {}
+    try await throttle.acquire(plain)
+    try await throttle.acquire(newer)
+
+    let service = AIService(settings: settings, session: session, throttle: AIRequestThrottle(limit: 1000),
+                            retryDelay: .milliseconds(1))
+    MockAI.status = 200
+    MockAI.reply = "重试后成功。"
+    var start = MockAI.callCount
+    MockAI.queuedStatuses = [503, 502]
+    let recovered = try await service.polish("偶发故障重试")
+    precondition(recovered == "重试后成功。" && MockAI.callCount == start + 3, "5xx 应重试且最多重试两次")
+    start = MockAI.callCount
+    MockAI.queuedStatuses = [503, 503, 503, 503]
+    do { _ = try await service.polish("持续故障放弃"); preconditionFailure("持续 5xx 应失败") } catch is AIError {}
+    precondition(MockAI.callCount == start + 3, "重试次数应有上限")
+    MockAI.queuedStatuses = []
+    for (status, after, calls) in [(401, nil, 1), (429, "60", 1), (429, "0", 2)] as [(Int, String?, Int)] {
+        start = MockAI.callCount
+        MockAI.queuedStatuses = [status]
+        MockAI.retryAfter = after
+        let text = "状态\(status)\(after ?? "")"
+        if calls == 1 {
+            do { _ = try await service.polish(text); preconditionFailure("HTTP \(status) 应失败") } catch is AIError {}
+        } else { _ = try await service.polish(text) }
+        precondition(MockAI.callCount == start + calls, "HTTP \(status) Retry-After=\(after ?? "-") 的请求次数不对")
+    }
+    MockAI.queuedStatuses = []
+    MockAI.retryAfter = nil
+
+    let valid = #"{"segments":[{"source":"ni","text":"你"}]}"#
+    let replies = OSAllocatedUnfairLock(initialState: [#"{"segments":[]}"#, valid])
+    MockAI.respond = { _ in replies.withLock { $0.count > 1 ? $0.removeFirst() : $0[0] } }
+    start = MockAI.callCount
+    let converted = try await service.convert(spelling: "ni", before: "校验重试", after: "", candidates: [])
+    let stricter = try MockAI.fields().instruction
+    precondition(converted == "你" && MockAI.callCount == start + 2 && stricter.contains("上一次回复不符合要求"),
+                 "回复不合格时应加严提示重试一次")
+    MockAI.respond = { _ in #"{"segments":[]}"# }
+    start = MockAI.callCount
+    do {
+        _ = try await service.convert(spelling: "ni", before: "两次不合格", after: "", candidates: [])
+        preconditionFailure("两次不合格应失败")
+    } catch is AIError {}
+    precondition(MockAI.callCount == start + 2, "不合格回复只重试一次")
+    MockAI.respond = nil
+
+    // An older suggestion waiting to retry gives way to a newer one and sends nothing more.
+    let slow = AIService(settings: settings, session: session, throttle: AIRequestThrottle(limit: 1000),
+                         retryDelay: .milliseconds(300))
+    MockAI.reply = valid
+    start = MockAI.callCount
+    MockAI.queuedStatuses = [503]
+    let stale = Task { try await slow.convert(spelling: "ni", before: "旧联想", after: "", candidates: []) }
+    while MockAI.callCount == start { try await Task.sleep(for: .milliseconds(5)) }
+    let fresh = try await slow.convert(spelling: "ni", before: "新联想", after: "", candidates: [])
+    precondition(fresh == "你")
+    do { _ = try await stale.value; preconditionFailure("被取代的联想不应返回结果") } catch is CancellationError {}
+    precondition(MockAI.callCount == start + 2, "被取代的联想不应再重试")
+    MockAI.reply = ""
+}
+
 private func checkResultCache(_ service: AIService, settings: AISettings) async throws {
-    let start = MockAI.callCount
+    var start = MockAI.callCount
     let text = "请复核附件。"
     MockAI.reply = "请核对附件。"
     MockAI.status = 503
@@ -487,6 +575,8 @@ private func checkResultCache(_ service: AIService, settings: AISettings) async 
         _ = try await service.polish(text)
         preconditionFailure("服务出错时不应返回缓存结果")
     } catch is AIError {}
+    precondition(MockAI.callCount == start + 3, "503 应重试两次后放弃")
+    start += 2
     MockAI.status = 200
     let original = try await service.polish(text)
     MockAI.reply = "另一回复"
@@ -666,7 +756,10 @@ private enum AICheck {
 
         let urlConfig = URLSessionConfiguration.ephemeral
         urlConfig.protocolClasses = [MockAI.self]
-        let service = AIService(settings: settings, session: URLSession(configuration: urlConfig))
+        // Throttling and retry timing are checked on their own in checkRetries.
+        let service = AIService(settings: settings, session: URLSession(configuration: urlConfig),
+                                throttle: AIRequestThrottle(limit: 1000), retryDelay: .milliseconds(1))
+        try await checkRetries(settings: settings, session: URLSession(configuration: urlConfig))
         let spelling = "erqiehaiyaotianjiazhinenjiuchuo"
         let before = String(repeating: "旧", count: 257) + "输入法需求。"
         let after = "请复核。" + String(repeating: "后", count: 130)
@@ -785,6 +878,18 @@ private enum AICheck {
                      && contextual.instruction.contains("before 与 after"), "润色应携带前后文")
         precondition(!contextual.text.contains(contextSecret) && !contextual.text.contains("ctxSig987") && !contextual.text.contains("example.test"),
                      "润色前后文必须脱敏")
+        _ = try await service.polish("请把之一模型的数据发给我", dictation: true,
+                                     terms: ["知意", "sk-proj-termFixture12345"])
+        let dictated = try MockAI.fields()
+        let dictatedSent = try JSONSerialization.jsonObject(with: Data(dictated.text.utf8)) as? [String: Any]
+        precondition(dictatedSent?["terms"] as? [String] == ["知意"] && dictatedSent?["text"] as? String == "请把之一模型的数据发给我"
+                     && dictated.instruction.contains("terms 是用户词库") && dictated.instruction.contains("多余的语气词")
+                     && !dictated.instruction.contains("不换同义词") && !dictated.text.contains("termFixture"),
+                     "听写润色应带上词库提示词并去掉多余语气词，凭据样式的词不得发送")
+        _ = try await service.polish("这个功能以经完成")
+        let plain = try MockAI.fields()
+        precondition(plain.text == "这个功能以经完成" && plain.instruction.contains("不换同义词") && !plain.instruction.contains("语气词"),
+                     "普通润色仍应尽量少改")
         do {
             try restored.save(initial, replacing: saved, keys: [:])
             preconditionFailure("旧窗口覆盖了新设置")

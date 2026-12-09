@@ -106,6 +106,11 @@ final class DictationSession: Dictating {
     private var deviceChange: NSObjectProtocol?
     private var timeout: DispatchWorkItem?
     private var lastPartial = ""
+    /// `ModernTranscription.Live` on macOS 26+, kept untyped for the older deployment target.
+    private var live: AnyObject?
+    private let useModern: @MainActor () -> Bool
+    /// Personal phrases offered to the recognizer as likely words.
+    var vocabulary: @MainActor () -> [String] = { [] }
 
     init(settings: AISettings = .shared, requestMicrophone: @escaping PermissionRequest = { AVCaptureDevice.requestAccess(for: .audio, completionHandler: $0) },
          requestRecognition: @escaping PermissionRequest = { reply in
@@ -113,6 +118,7 @@ final class DictationSession: Dictating {
          },
          makeRecording: @escaping (@escaping @Sendable (DictationEvent) -> Void) throws -> DictationAudioRecording = { try MicrophoneWAV(report: $0) },
          recognizeFile: @escaping FileRecognition = DictationSession.recognizeFileOnDevice,
+         useModern: @escaping @MainActor () -> Bool = DictationSession.modernRecognitionReady,
          transcribe: @escaping @Sendable (Data, DictationRoute, AISettings) async throws -> String = { try await CloudASR.transcribe(wav: $0, route: $1, settings: $2) }) {
         self.settings = settings
         self.makeRecording = makeRecording
@@ -120,6 +126,14 @@ final class DictationSession: Dictating {
         self.recognizeFile = recognizeFile
         self.requestMicrophone = requestMicrophone
         self.requestRecognition = requestRecognition
+        self.useModern = useModern
+    }
+
+    /// SpeechAnalyzer is used once the Mandarin model is installed; checking also starts its download.
+    static func modernRecognitionReady() -> Bool {
+        guard #available(macOS 26.0, *) else { return false }
+        ModernTranscription.refresh()
+        return ModernTranscription.isReady
     }
 
     func start(_ receive: @escaping (DictationEvent) -> Void) {
@@ -154,7 +168,7 @@ final class DictationSession: Dictating {
                     DispatchQueue.main.async {
                         guard let self, self.id == id else { return }
                         if allowed {
-                            self.record(id: id)
+                            if self.useModern() { self.recordModern(id: id) } else { self.record(id: id) }
                         } else {
                             self.finish(.failure("请在系统设置 → 隐私与安全性 → 语音识别中允许 AIME 听写。"))
                         }
@@ -248,6 +262,9 @@ final class DictationSession: Dictating {
     }
 
     static func recognizeFileOnDevice(_ url: URL, completion: @escaping @Sendable (Result<String, Error>) -> Void) throws -> () -> Void {
+        if #available(macOS 26.0, *), ModernTranscription.isReady {
+            return ModernTranscription.recognizeFile(url, completion: completion)
+        }
         let recognizer = try deviceRecognizer()
         let request = SFSpeechURLRecognitionRequest(url: url)
         request.requiresOnDeviceRecognition = true
@@ -281,6 +298,7 @@ final class DictationSession: Dictating {
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
         request.taskHint = .dictation
+        request.contextualStrings = vocabulary()
         self.request = request
         input.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
             request.append(buffer)
@@ -313,6 +331,61 @@ final class DictationSession: Dictating {
         // End the buffer before the recognizer's roughly one-minute task limit.
         schedule(after: 55, id: id) { $0.stop() }
         receive?(.recording)
+    }
+
+    private func recordModern(id: UUID) {
+        guard #available(macOS 26.0, *) else { record(id: id); return }
+        let engine = AVAudioEngine()
+        let format = engine.inputNode.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            finish(.failure("找不到可用的麦克风。请检查声音输入设备。"))
+            return
+        }
+        let live = ModernTranscription.Live()
+        self.live = live
+        self.engine = engine
+        let vocabulary = vocabulary()
+        Task { @MainActor [weak self] in
+            do {
+                try await live.start(on: engine, vocabulary: vocabulary, onText: { [weak self] text in
+                    guard let self, self.id == id, self.live === live else { return }
+                    self.lastPartial = text
+                    self.receive?(.partial(text))
+                }, onEnd: { [weak self] result in
+                    guard let self, self.id == id, self.live === live else { return }
+                    switch result {
+                    case .success(let text) where !text.isEmpty: self.finish(.final(text))
+                    case .success: self.finish(Self.deviceTimeoutEvent(lastPartial: self.lastPartial))
+                    case .failure(let error):
+                        NSLog("AIME modern dictation failed: %@", String(describing: error))
+                        if self.engine == nil, !self.lastPartial.isEmpty { self.finish(.final(self.lastPartial)) }
+                        else { self.finish(.failure("普通话听写失败：\(error.localizedDescription)")) }
+                    }
+                })
+                guard let self, self.id == id, self.live === live else { return }
+                try engine.start()
+            } catch {
+                guard let self, self.id == id, self.live === live else { return }
+                // Fall back to the legacy recognizer for this session.
+                live.cancel()
+                engine.inputNode.removeTap(onBus: 0)
+                self.live = nil
+                self.engine = nil
+                self.record(id: id)
+                return
+            }
+            guard let self, self.id == id, self.live === live else { return }
+            self.deviceChange = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
+                                                                       object: engine, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.id == id, self.engine != nil else { return }
+                    self.finish(.failure("声音输入设备已切换，请重新开始听写。"))
+                }
+            }
+            // Stay within the two-minute recording limit shared with cloud dictation.
+            self.schedule(after: 115, id: id) { $0.stop() }
+            self.receive?(.recording)
+        }
     }
 
     static func deviceRecognitionEvent(text: String, isFinal: Bool, error: Error?,
@@ -351,7 +424,7 @@ final class DictationSession: Dictating {
             recognize(audio, id: id)
             return
         }
-        guard task != nil else {
+        guard task != nil || live != nil else {
             finish(.failure("听写尚未开始。"))
             return
         }
@@ -378,6 +451,8 @@ final class DictationSession: Dictating {
         task?.cancel()
         task = nil
         recognizer = nil
+        if #available(macOS 26.0, *) { (live as? ModernTranscription.Live)?.cancel() }
+        live = nil
     }
 
     private func releaseMicrophone() {
@@ -390,6 +465,7 @@ final class DictationSession: Dictating {
         engine = nil
         request?.endAudio()
         request = nil
+        if #available(macOS 26.0, *) { (live as? ModernTranscription.Live)?.finish() }
     }
 
     private func finish(_ event: DictationEvent) {

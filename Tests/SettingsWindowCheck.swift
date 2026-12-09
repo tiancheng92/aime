@@ -361,13 +361,7 @@ enum SettingsWindowCheck {
                 let realToggle = buttons.first { $0.title == "登录后自动选用 AIME" }!
                 precondition(!realToggle.isEnabled, "测试可执行文件不应提供真实登录项注册")
                 precondition(page.compactMap { $0 as? NSTextField }.contains { $0.stringValue.contains("辅助功能") || $0.stringValue.contains("已授权") || $0.stringValue.contains("未授权") })
-                let paired = buttons.first { $0.title == "自动补全括号和引号" }!
-                precondition(paired.state == .on)
-                for expected in [false, true] {
-                    paired.performClick(nil)
-                    let persisted = try lexicon.pairedPunctuationEnabled()
-                    precondition(persisted == expected)
-                }
+                precondition(!buttons.contains { $0.title.contains("括号") }, "设置页不应再有括号自动补全开关")
                 let fontHelp = buttons.first { $0.title == "生僻字字体…" }!
                 let size = buttons.compactMap { $0 as? NSPopUpButton }.first { $0.accessibilityLabel() == "每页候选数" }!
                 fontHelp.performClick(nil)

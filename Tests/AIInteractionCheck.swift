@@ -63,14 +63,16 @@ private final class InteractionModel: URLProtocol, @unchecked Sendable {
     }
     private struct State: Sendable {
         var recorded: [Call] = []
-        var nextResponse: String?
+        var nextResponses: [String] = []
         var holdNext = false
         var timeoutNext = false
         var held: (@Sendable () -> Void)?
     }
     private static let state = OSAllocatedUnfairLock(initialState: State())
     static var calls: [Call] { state.withLock { $0.recorded } }
-    static func replyOnce(with text: String) { state.withLock { $0.nextResponse = text } }
+    static func replyOnce(with text: String, times: Int = 1) {
+        state.withLock { $0.nextResponses = Array(repeating: text, count: times) }
+    }
     static func timeOutOnce() { state.withLock { $0.timeoutNext = true } }
     static func holdNextReply() { state.withLock { $0.holdNext = true } }
     static var isReplyHeld: Bool { state.withLock { $0.held != nil } }
@@ -126,12 +128,12 @@ private final class InteractionModel: URLProtocol, @unchecked Sendable {
         let reply = Self.state.withLock { state in
             var value = "回复\(state.recorded.count + 1)"
             if user == "嗯我们明天明天下午三点见" || Self.polishText(user) == "嗯我们明天明天下午三点见" { value = "我们明天下午三点见。" }
+            if user == "啊改天再聊吧" || Self.polishText(user) == "啊改天再聊吧" { value = "改天再聊吧。" }
             var result: String?
             if let input {
                 let segments = Self.segments(for: input)
-                if let override = state.nextResponse {
-                    value = override
-                    state.nextResponse = nil
+                if !state.nextResponses.isEmpty {
+                    value = state.nextResponses.removeFirst()
                 } else {
                     let data = try! JSONSerialization.data(withJSONObject: [
                         "segments": segments.map { ["source": $0.0, "text": $0.1] }
@@ -234,7 +236,7 @@ private enum AIInteractionCheck {
         try policy.save(config, replacing: base, keys: [:])
         let http = URLSessionConfiguration.ephemeral
         http.protocolClasses = [InteractionModel.self]
-        let service = AIService(settings: policy, session: URLSession(configuration: http))
+        let service = AIService(settings: policy, session: URLSession(configuration: http), throttle: AIRequestThrottle(limit: 1000))
         let engine = PinyinEngine(resources: URL(fileURLWithPath: CommandLine.arguments[1]),
                                   userDirectory: temp.appendingPathComponent("rime"), databaseURL: db)
         let trial = TrialWindow.shared
@@ -587,10 +589,20 @@ private enum AIInteractionCheck {
         let expansion = "你还可以再写一大段。"
         let invalidSegments = ["segments": [["source": "ni", "text": expansion]]]
         let invalid = try JSONSerialization.data(withJSONObject: invalidSegments)
+        // One expanded reply is rejected and retried once with a stricter prompt; the valid retry is shown.
+        let beforeRetry = InteractionModel.calls.count
         InteractionModel.replyOnce(with: String(decoding: invalid, as: UTF8.self))
         convertGesture()
+        try await wait("扩写被拒绝后未加严重试") { InteractionModel.calls.count == beforeRetry + 2 && detail.contains("泥") }
+        try expect(!detail.contains(expansion), "加严重试后仍显示了扩写")
+        // A different context, so the valid reply just cached is not reused.
+        setText("左右", NSRange(location: 1, length: 0))
+        pinyin("ni")
+        // An expansion that persists through the retry is still rejected.
+        InteractionModel.replyOnce(with: String(decoding: invalid, as: UTF8.self), times: 2)
+        convertGesture()
         try await wait("模型扩写未被拒绝") { detail.contains("当前拼写") }
-        try expect(editor.string == "边ni界" && editor.hasMarkedText(), "模型扩写改变了当前组合")
+        try expect(editor.string == "左ni右" && editor.hasMarkedText(), "模型扩写改变了当前组合")
         key(kVK_Tab, "\t")
         try expect(!editor.string.contains(expansion), "Tab 提交了模型生成的扩写")
         setText("")
@@ -961,6 +973,8 @@ private enum AIInteractionCheck {
         try await wait("相同内容切换文档后菜单未关闭") { panel == nil }
         try expect(firstStorage.string == originalText && secondStorage.string == originalText, "旧请求改写了同内容的另一份文档")
         let voice = SpokenFixture()
+        var copied: [String] = []
+        DictationHistory.shared.copy = { copied.append($0) }
         editor.composition = PinyinComposition(engine: engine, settings: shortcuts, aiSettings: policy, service: service,
                                                voice: voice, actionPasteboard: clipboard)
         let spokenPrefix = "前文🧪"
@@ -983,6 +997,8 @@ private enum AIInteractionCheck {
                    "听写润色未携带前后文")
         InteractionModel.releaseReply()
         try await wait("润色未就地替换听写") { editor.string == spokenPrefix + "我们明天下午三点见。后文" }
+        try expect(DictationHistory.shared.items.first == "我们明天下午三点见。" && !DictationHistory.shared.items.contains(spoken),
+                   "最近听写应记录润色后的文字")
         let afterDictation = try inputCount()
         try expect(afterDictation == beforeDictation + spoken.count, "润色又统计了一次输入")
         InteractionModel.holdNextReply()
@@ -996,7 +1012,29 @@ private enum AIInteractionCheck {
         try await speak("暂时离线")
         try await wait("模拟超时未返回") { detail.contains("超时") }
         try expect(editor.string == spokenPrefix + "暂时离线后文", "润色错误破坏了已上屏的转写")
+        try expect(DictationHistory.shared.items.first == "暂时离线", "润色失败时最近听写保留识别原文")
+
+        let orphan = "啊改天再聊吧"
+        setText(spokenPrefix + "旧后文", NSRange(location: spokenPrefix.utf16.count, length: 1))
+        voice.text = orphan
+        InteractionModel.holdNextReply()
+        let globe = ShortcutKey.globeKey.chord
+        try expect(editor.composition.gestureKey(globe, pressed: true, target: .trial(editor)), "地球键未开始计时")
+        try await Task.sleep(for: .milliseconds(470))
+        editor.composition.end(client: .trial(editor), commit: false)
+        _ = editor.composition.gestureKey(globe, pressed: false, target: .trial(editor))
+        try await wait("切走后未润色听写") { InteractionModel.isReplyHeld }
+        let orphanCall = InteractionModel.calls.last!
+        try expect(orphanCall.user == orphan || InteractionModel.polishText(orphanCall.user) == orphan, "切走后的听写润色原文不对")
+        try expect((try? polishFields(orphanCall))?["before"] ?? "" == "", "切走后的听写润色不应携带旧输入框的前后文")
+        try expect(copied.isEmpty, "润色完成前不应复制原文")
+        InteractionModel.releaseReply()
+        try await wait("切走后未复制润色后的听写") { copied.last == "改天再聊吧。" }
+        try expect(DictationHistory.shared.items.first == "改天再聊吧。" && !DictationHistory.shared.items.contains(orphan),
+                   "切走后的听写应以润色后的文字记入最近听写")
+        try expect(editor.string == spokenPrefix + "旧后文", "切走后的听写不得上屏")
         print("听写原文立即上屏，自动润色仅替换本次转写，继续编辑与超时均保留原文。")
+        print("最近听写与切走后复制的内容均为润色后的文字，润色失败保留原文。")
         print("中英文动作菜单、原地转换与换词、只读解释、双向翻译预览及确认通过")
         print("AI 编辑器验收通过：上下文消歧、本地候选外的整句纠错、完整上屏、分段前缀、拒绝扩写、缓存复用、门槛与去抖、过期请求及选区和段落润色")
 

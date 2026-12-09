@@ -332,6 +332,15 @@ final class EditorActionMenu {
         }
     }
 
+    /// Polishes dictation whose input position is gone. There is no editor context to send, only the text and
+    /// hint terms; any failure keeps the text as recognized.
+    func polishOrphanedDictation(_ text: String) async -> String {
+        let terms = DictationTerms.hints(for: text, engine: engine)
+        guard let value = try? await service.polish(text, dictation: true, terms: terms) else { return text }
+        let polished = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return polished.isEmpty ? text : polished
+    }
+
     private func prepare(in client: CompositionTarget) -> Bool {
         pendingKeyPick?.cancel(); pendingKeyPick = nil
         guard client.allowsAssistance else { close(); return false }
@@ -645,9 +654,13 @@ final class EditorActionMenu {
                         apply(next, round: round, input: input, in: client)
                         return
                     case .polish:
+                        let terms = dictation != nil ? DictationTerms.hints(for: input.original, engine: engine) : []
                         let value = try await service.polish(input.original, before: context.before, after: context.after,
-                                                             dictation: dictation != nil)
-                        guard !Task.isCancelled, stillCurrent(checkFocus: true) else { return }
+                                                             dictation: dictation != nil, terms: terms)
+                        guard !Task.isCancelled else { return }
+                        // Recent dictations keep the polished text, even when the user has moved on.
+                        if dictation != nil { DictationHistory.shared.replace(input.original, with: value) }
+                        guard stillCurrent(checkFocus: true) else { return }
                         replace(input, with: value, in: client)
                         return
                     case .explain:

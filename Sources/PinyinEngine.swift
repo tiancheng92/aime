@@ -46,6 +46,11 @@ final class PinyinEngine {
     private(set) var maxLocalCandidateLength = 0
     private(set) var candidateSettings = PinyinCandidateSettings()
     var currentSettings: PinyinCandidateSettings? { try? lexicon?.candidateSettings() }
+
+    /// Toneless syllables of a run of Chinese characters, phrase-aware when the readings database is available.
+    func readingSyllables(of text: String) -> [String]? {
+        correctionHints?.standardSyllables(for: text) ?? AITextCandidate.syllables(of: text)
+    }
     var settingsDatabaseURL: URL? { lexicon?.databaseURL }
     var candidateFuzzyGroups: [String] { candidateSettings.fuzzyGroups }
     /// The keyboard scheme in effect, read fresh so key handling follows the settings window at once.
