@@ -116,13 +116,6 @@ final class PinyinEngine {
         try? lexicon?.recordNewWord(PinyinWord(text: text, code: code), alternateCodes: alternateCodes)
     }
 
-    /// Full-pinyin personal code for `term`; `typedCode` only settles polyphonic characters.
-    static func entryCode(for term: String, typedCode: String?, hints: PinyinCorrectionHints) -> String? {
-        guard term.unicodeScalars.contains(where: { $0.properties.isIdeographic }) else { return nil }
-        if let syllables = hints.standardSyllables(for: term, typedCode: typedCode) { return syllables.joined() }
-        return hints.standardCode(for: term)
-    }
-
     private static let fuzzySyllableMaps = OSAllocatedUnfairLock<[Int: [String: [String]]]>(initialState: [:])
 
     private static func fuzzySyllableMap(mask: Int) -> [String: [String]] {
@@ -270,9 +263,6 @@ final class PinyinEngine {
         lexicon = try? PinyinLexicon(url: databaseURL ?? userDirectory.appendingPathComponent("settings.sqlite3"),
                                      domainDatabaseURL: resources?.appendingPathComponent("domain-lexicons.sqlite3"))
         correctionHints = resources.map { PinyinCorrectionHints(databaseURL: $0.appendingPathComponent("pinyin-readings.sqlite3")) }
-        if let lexicon, let hints = correctionHints, hints.isAvailable {
-            _ = try? lexicon.normalizePersonalCodes { code, term in Self.entryCode(for: term, typedCode: code, hints: hints) }
-        }
         Self.initialize(resources: resources, userDirectory: userDirectory)
         guard Self.initialized else { return }
         candidateSettings = currentSettings ?? PinyinCandidateSettings()

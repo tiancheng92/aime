@@ -8,6 +8,10 @@ docs/*
 !docs/assets/
 todolist.md
 
+# Local-only developer tools
+scripts/screenshots.sh
+Tools/
+
 # Python bytecode caches
 __pycache__/
 *.py[cod]

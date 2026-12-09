@@ -47,16 +47,19 @@ final class ShuangpinDecoder: Sendable {
     private let swaps: [String: String]
     private let prefixes: [Character: String]
 
-    private static let cache = OSAllocatedUnfairLock<[PinyinScheme: ShuangpinDecoder]>(initialState: [:])
+    /// Loaded decoders, and nil for a layout whose table is missing or invalid, so a damaged install
+    /// costs one failed read instead of a file read on every keystroke.
+    private static let cache = OSAllocatedUnfairLock<[String: ShuangpinDecoder?]>(initialState: [:])
 
     static func shared(_ scheme: PinyinScheme, resources: URL?) -> ShuangpinDecoder? {
-        guard scheme.isShuangpin else { return nil }
-        if let cached = cache.withLock({ $0[scheme] }) { return cached }
-        guard let resources,
-              let text = try? String(contentsOf: resources.appendingPathComponent("shuangpin-\(scheme.rawValue).tsv"),
-                                     encoding: .utf8),
-              let decoder = ShuangpinDecoder(scheme: scheme, table: text) else { return nil }
-        cache.withLock { $0[scheme] = decoder }
+        // Before the engine knows its resources there is nothing to remember yet.
+        guard scheme.isShuangpin, let resources else { return nil }
+        let key = resources.path + "\n" + scheme.rawValue
+        if let cached = cache.withLock({ $0[key] }) { return cached }
+        let decoder = (try? String(contentsOf: resources.appendingPathComponent("shuangpin-\(scheme.rawValue).tsv"),
+                                   encoding: .utf8)).flatMap { ShuangpinDecoder(scheme: scheme, table: $0) }
+        if decoder == nil { NSLog("AIME: 无法读取\(scheme.title)键位表。") }
+        cache.withLock { $0[key] = .some(decoder) }
         return decoder
     }
 

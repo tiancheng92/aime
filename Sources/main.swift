@@ -75,25 +75,6 @@ if let action = CommandLine.arguments.dropFirst().first, CommandLine.arguments.c
 
 private let trialOnly = CommandLine.arguments.contains("--trial")
 
-// The installer creates hold before moving the old directory and keeps it through handover or rollback.
-private let supportDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-for (path, message) in [("AI Pinyin", "检测到旧版 AI 拼音的数据目录。"),
-                        (".AIME-Migration/hold", "AIME 的安装迁移尚未完成。")] {
-    var info = stat()
-    let found = lstat(supportDirectory.appendingPathComponent(path).path, &info) == 0
-    if !found && errno == ENOENT { continue }
-    let reason = found ? message : "无法检查旧版数据的迁移状态。"
-    let instruction = "请在项目目录运行 scripts/install.sh 完成迁移。若安装脚本正在运行，请等待它结束。"
-    fputs(reason + instruction + "\n", stderr)
-    if trialOnly || CommandLine.arguments.contains("--show-trial") {
-        let alert = NSAlert()
-        alert.messageText = reason
-        alert.informativeText = instruction
-        alert.runModal()
-    }
-    exit(EXIT_FAILURE)
-}
-
 if CommandLine.arguments.dropFirst() == ["--select-at-login"] {
     exit(InputSourceSetup.selectAtLogin() ? EXIT_SUCCESS : EXIT_FAILURE)
 }

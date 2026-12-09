@@ -4,22 +4,9 @@ import Carbon
 let fm = FileManager.default
 let bundleID = "io.github.tiancheng92.inputmethod.aime"
 let modeID = "io.github.tiancheng92.inputmethod.aime.main"
-let legacyID = "local.ai-ime.inputmethod.AIPinyin"
-let legacyModeID = "local.ai-ime.inputmethod.AIPinyin.Pinyin"
 let directory = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Input Methods")
 let destination = directory.appendingPathComponent("AIME.app")
-let legacy = directory.appendingPathComponent("AI Pinyin.app")
-let migration = URL(fileURLWithPath: "scripts/migrate-data.swift")
-let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-let staging = support.appendingPathComponent(".AIME-Migration")
-let hold = staging.appendingPathComponent("hold")
-let previousLoginEnabled = staging.appendingPathComponent("previous-login-enabled")
-let backup = staging.appendingPathComponent("previous-input-method")
-let parkedContents = backup.appendingPathComponent("InactiveContents")
-let oldData = support.appendingPathComponent("AI Pinyin")
 let lsregister = URL(fileURLWithPath: "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
-let launchctl = URL(fileURLWithPath: "/bin/launchctl")
-let legacyAgent = "gui/\(getuid())/\(legacyID).select-at-login"
 
 func failure(_ message: String) -> NSError {
     NSError(domain: bundleID, code: 1, userInfo: [NSLocalizedDescriptionKey: message])
@@ -47,11 +34,7 @@ func enabledIDs(_ id: String) -> Set<String> {
     Set(sources(id).filter { property($0, kTISPropertyInputSourceIsEnabled) == true }.map(sourceID))
 }
 
-func expectedIDs(_ id: String) -> Set<String> { id == legacyID ? [legacyID, legacyModeID] : [bundleID, modeID] }
-
-func legacyIsInactive() -> Bool {
-    !enabledIDs(legacyID).contains(legacyID) && !expectedIDs(legacyID).contains(currentID())
-}
+let expectedIDs: Set<String> = [bundleID, modeID]
 
 func waitUntil(_ done: () -> Bool) -> Bool {
     let deadline = ProcessInfo.processInfo.systemUptime + 5
@@ -188,42 +171,8 @@ func atomicMove(_ from: URL, _ to: URL, swap: Bool) throws {
     }
 }
 
-func oldAgentLoaded() throws -> Bool {
-    let tool = Process()
-    tool.executableURL = launchctl
-    tool.arguments = ["print", legacyAgent]
-    tool.standardOutput = FileHandle.nullDevice
-    tool.standardError = FileHandle.nullDevice
-    try tool.run()
-    tool.waitUntilExit()
-    if tool.terminationStatus == 0 { return true }
-    // launchctl versions report an unknown service as either 3 or 113.
-    guard [3, 113].contains(tool.terminationStatus) else { throw failure("无法读取旧登录项状态（\(tool.terminationStatus)）。") }
-    return false
-}
-
-func prepareStaging() throws {
-    if try !exists(staging) {
-        try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-    }
-    var info = stat()
-    guard lstat(staging.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
-          info.st_uid == getuid(), info.st_mode & 0o077 == 0 else {
-        throw failure("迁移暂存目录不是当前用户的私有目录：\(staging.path)")
-    }
-}
-
-func holdNewApp() throws {
-    try prepareStaging()
-    if try !exists(hold) { try Data().write(to: hold, options: .withoutOverwriting) }
-}
-
-func releaseNewApp() throws {
-    if try exists(hold) { try fm.removeItem(at: hold) }
-}
-
 func registrationPending(registered: Set<String>, enabled: Set<String>) -> String? {
-    let required = expectedIDs(bundleID)
+    let required = expectedIDs
     let settings = "「系统设置 → 键盘 → 文本输入 → 编辑 → ＋」"
     if registered.isEmpty {
         return "当前登录会话尚未识别 AIME。请退出 macOS 用户再重新登录，到\(settings)检查并按需添加 AIME，然后重新运行 scripts/install.sh。"
@@ -240,44 +189,23 @@ func registrationPending(registered: Set<String>, enabled: Set<String>) -> Strin
 func prepareInputSource(_ app: URL) throws {
     try register(app)
     // The parent and mode can arrive at different times. Obtain fresh TIS references after registration.
-    let appeared = waitUntil({ expectedIDs(bundleID).isSubset(of: Set(sources(bundleID).map(sourceID))) })
+    let appeared = waitUntil({ expectedIDs.isSubset(of: Set(sources(bundleID).map(sourceID))) })
     var enableError: Error?
     if appeared {
-        do { try setEnabled(bundleID, expectedIDs(bundleID)) }
+        do { try setEnabled(bundleID, expectedIDs) }
         catch { enableError = error }
-        if waitUntil({ expectedIDs(bundleID).isSubset(of: enabledIDs(bundleID)) }) { return }
+        if waitUntil({ expectedIDs.isSubset(of: enabledIDs(bundleID)) }) { return }
     }
     if let reason = registrationPending(registered: Set(sources(bundleID).map(sourceID)), enabled: enabledIDs(bundleID)) {
         throw failure([reason, enableError?.localizedDescription].compactMap { $0 }.joined(separator: " "))
     }
 }
 
-func restoreLegacyBundle(identity: String) throws {
-    let contents = backup.appendingPathComponent("Contents")
-    if try exists(parkedContents) { try atomicMove(parkedContents, contents, swap: false) }
-    try verify(backup, id: legacyID, identity: identity)
-    try atomicMove(backup, legacy, swap: false)
-}
-
 func install(identity: String) throws {
     let source = URL(fileURLWithPath: "dist/AIME.app")
     let upgrading = try exists(destination)
-    let migrating = try exists(legacy)
-    let hasBackup = try exists(backup)
-    if hasBackup {
-        try prepareStaging()
-        guard !migrating else { throw failure("同时发现旧安装和迁移备份，请先核对 \(backup.path)。") }
-        if try exists(oldData) {
-            // An interrupted handover left the old data in place. Put its signed bundle back first.
-            try restoreLegacyBundle(identity: identity)
-            try register(legacy)
-            try setEnabled(legacyID, expectedIDs(legacyID))
-            return try install(identity: identity)
-        }
-    }
     try verify(source, id: bundleID, identity: identity)
     if upgrading { try verify(destination, id: bundleID, identity: identity) }
-    if migrating { try verify(legacy, id: legacyID, identity: identity) }
     let stage = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: directory, create: true)
     var removeStage = true
     defer { if removeStage { try? fm.removeItem(at: stage) } }
@@ -288,94 +216,63 @@ func install(identity: String) throws {
         fm.contentsEqual(atPath: source.appendingPathComponent($0).path,
                          andPath: destination.appendingPathComponent($0).path)
     }
-    if !sameBuild {
-        try fm.copyItem(at: source, to: copy)
-        try verify(copy, id: bundleID, identity: identity)
-    }
-    let originalID = currentID()
-    let oldEnabled = enabledIDs(legacyID), newEnabled = enabledIDs(bundleID)
-    let selectedEither = expectedIDs(legacyID).union(expectedIDs(bundleID)).contains(originalID)
-    let legacyProcesses = processes(at: legacy, id: legacyID)
-    let newProcesses = processes(at: destination, id: bundleID)
-    let newExecutable = destination.appendingPathComponent(executablePath)
-    let guarded = try migrating || hasBackup || exists(oldData)
-    if sameBuild && !guarded {
+    if sameBuild {
         try prepareInputSource(destination)
         print("已安装相同版本：\(destination.path)（无需重启输入法）")
         return
     }
-    if guarded { try holdNewApp() }
-    // launchd can lose the old job across the login required to discover a new input source.
-    if migrating, try oldAgentLoaded(), try !exists(previousLoginEnabled) {
-        try Data().write(to: previousLoginEnabled, options: .withoutOverwriting)
+    try fm.copyItem(at: source, to: copy)
+    try verify(copy, id: bundleID, identity: identity)
+    let originalID = currentID()
+    let originalEnabled = enabledIDs(bundleID)
+    let selected = expectedIDs.contains(originalID)
+    let running = processes(at: destination, id: bundleID)
+    let executable = destination.appendingPathComponent(executablePath)
+    func reselectOriginal() {
+        if let original = sources(bundleID).first(where: { sourceID($0) == originalID }) { try? select(original) }
     }
-    let oldLogin = try (migrating || hasBackup) && exists(previousLoginEnabled)
 
     // For in-place upgrades, switch away and stop the running server BEFORE swapping the bundle on disk
     // so clients receive a clean deactivateServer and the old Mach port is released before re-registration.
     var switchedAway = false
     do {
-        if upgrading && !sameBuild {
-            if selectedEither {
+        if upgrading {
+            if selected {
                 try switchToKeyboard()
                 switchedAway = true
             }
-            try stop(destination, id: bundleID, previouslyRunning: newProcesses, includeOtherLocations: true)
+            try stop(destination, id: bundleID, previouslyRunning: running, includeOtherLocations: true)
         }
-        if !sameBuild { try atomicMove(copy, destination, swap: upgrading) }
+        try atomicMove(copy, destination, swap: upgrading)
     } catch {
         // The old bundle is still in place; do not leave the user on the fallback keyboard.
-        if switchedAway, let original = sources(bundleID).first(where: { sourceID($0) == originalID }) {
-            try? select(original)
-        }
+        if switchedAway { reselectOriginal() }
         throw error
     }
-    // Before macOS approves a new ID it may start the app and expose only its child mode.
-    // Keep the signed bundle in place for System Settings. The startup guard prevents writes.
+    // Before macOS approves a new ID it may expose only part of the input source.
+    // A first install keeps the signed bundle in place so System Settings can add it after the next login.
     do {
         try prepareInputSource(destination)
     } catch {
-        if upgrading && !sameBuild && !guarded {
+        if upgrading {
             try atomicMove(copy, destination, swap: true)
             try register(destination)
-            try setEnabled(bundleID, newEnabled)
-            if switchedAway, let original = sources(bundleID).first(where: { sourceID($0) == originalID }) {
-                try? select(original)
-            }
+            try setEnabled(bundleID, originalEnabled)
+            if switchedAway { reselectOriginal() }
         }
         throw error
     }
 
-    var parked = false, dataMoved = false, registeredLogin = false
     do {
-        if selectedEither && !switchedAway { try switchToKeyboard() }
-        if migrating {
-            try setEnabled(legacyID, [])
-            guard waitUntil(legacyIsInactive) else { throw failure("旧输入法仍已启用或仍是当前输入源。") }
-            try atomicMove(legacy, backup, swap: false)
-            parked = true
-            // Launch Services can follow renames. Make the saved bundle unlaunchable until rollback.
-            try atomicMove(backup.appendingPathComponent("Contents"), parkedContents, swap: false)
-            try stop(legacy, id: legacyID, previouslyRunning: legacyProcesses)
-            try stop(backup, id: legacyID)
+        if selected && !switchedAway { try switchToKeyboard() }
+        try stop(destination, id: bundleID, previouslyRunning: running, includeOtherLocations: true)
+        if upgrading {
+            try run(executable, ["--refresh-login-registration"])
+            // Refresh TextInputMenuAgent so macOS drops cached handles to the replaced bundle, then let IMK
+            // spawn AIME on demand with a clean system environment instead of forcing `open -g`.
+            refreshTextInputMenuAgent()
         }
-        try stop(destination, id: bundleID, previouslyRunning: newProcesses, includeOtherLocations: true)
-        let migrationStatus = try run(migration, ["prepare"], capture: true)
-        dataMoved = migrationStatus == "moved"
-        guard dataMoved || migrationStatus == "unchanged" else { throw failure("无法确认数据迁移状态。") }
-        if guarded { try releaseNewApp() }
-        if oldLogin {
-            let before = try run(newExecutable, ["--login-registration-status"], capture: true)
-            registeredLogin = before.hasSuffix("notFound") || before.hasSuffix("notRegistered")
-            try run(newExecutable, ["--register-login-selection"])
-            try fm.removeItem(at: previousLoginEnabled)
-        } else if upgrading && !sameBuild {
-            try run(newExecutable, ["--refresh-login-registration"])
-        }
-        // Refresh TextInputMenuAgent so macOS drops cached handles to the replaced bundle, then let IMK
-        // spawn AIME on demand with a clean system environment instead of forcing `open -g`.
-        if upgrading || migrating { refreshTextInputMenuAgent() }
-        if selectedEither {
+        if selected {
             guard let mode = sources(bundleID).first(where: { sourceID($0) == modeID }) else {
                 throw failure("找不到新版 AIME 拼音模式。")
             }
@@ -383,69 +280,37 @@ func install(identity: String) throws {
         }
         // IMK only launches the selected input method. A previously running AIME that is not selected still
         // hosts the global gestures and hotkeys, so start it in the background through LaunchServices.
-        if !selectedEither, !newProcesses.isEmpty || !legacyProcesses.isEmpty, processes(at: destination, id: bundleID).isEmpty {
+        if !selected, !running.isEmpty, processes(at: destination, id: bundleID).isEmpty {
             do { _ = try run(URL(fileURLWithPath: "/usr/bin/open"), ["-g", destination.path]) }
             catch { print("提示：未能在后台启动 AIME（\(error.localizedDescription)），切换到 AIME 后会自动启动。") }
         }
         print("已安装到 \(destination.path)")
-        if upgrading && !sameBuild {
+        if upgrading {
             print("提示：若个别升级前已打开的应用暂未接管输入，切换一次输入法或重启该应用即可；若多款应用异常，注销重登 macOS 即可彻底重置连接。")
         }
-        if migrating || hasBackup { print("旧包已停用并移入 \(backup.path)。验收后运行 scripts/install.sh --remove-legacy 清理。") }
     } catch let installError {
         do {
-            if guarded { try holdNewApp() }
-            if expectedIDs(bundleID).contains(currentID()) { try switchToKeyboard() }
-            if !newEnabled.contains(bundleID) { try setEnabled(bundleID, []) }
+            if expectedIDs.contains(currentID()) { try switchToKeyboard() }
+            if !originalEnabled.contains(bundleID) { try setEnabled(bundleID, []) }
             try stop(destination, id: bundleID, includeOtherLocations: true)
-            if registeredLogin { try run(newExecutable, ["--unregister-login-selection"]) }
-            if dataMoved { try run(migration, ["rollback"]) }
-            if parked { try restoreLegacyBundle(identity: identity) }
-            if !sameBuild { try atomicMove(destination, copy, swap: upgrading) }
-            if upgrading { try register(destination); try setEnabled(bundleID, newEnabled) }
-            if migrating { try register(legacy); try setEnabled(legacyID, oldEnabled) }
-            if upgrading || migrating { refreshTextInputMenuAgent() }
-            if selectedEither, let original = (sources(legacyID) + sources(bundleID)).first(where: { sourceID($0) == originalID }) {
-                try select(original)
-            } else {
-                // Unselected servers are not relaunched by IMK; bring back whichever one was running.
-                if !legacyProcesses.isEmpty, processes(at: legacy, id: legacyID).isEmpty {
-                    try run(URL(fileURLWithPath: "/usr/bin/open"), ["-g", legacy.path])
-                }
-                if !guarded, !newProcesses.isEmpty, processes(at: destination, id: bundleID).isEmpty {
-                    try run(URL(fileURLWithPath: "/usr/bin/open"), ["-g", destination.path])
-                }
+            try atomicMove(destination, copy, swap: upgrading)
+            if upgrading {
+                try register(destination)
+                try setEnabled(bundleID, originalEnabled)
+                refreshTextInputMenuAgent()
+            }
+            if selected {
+                reselectOriginal()
+            } else if upgrading, !running.isEmpty, processes(at: destination, id: bundleID).isEmpty {
+                // Unselected servers are not relaunched by IMK; bring back the one that was running.
+                try run(URL(fileURLWithPath: "/usr/bin/open"), ["-g", destination.path])
             }
         } catch {
             removeStage = false
-            throw failure("\(installError.localizedDescription) 恢复遇到问题：\(error.localizedDescription)。暂存路径：\(stage.path)，旧包备份：\(backup.path)。")
+            throw failure("\(installError.localizedDescription) 恢复遇到问题：\(error.localizedDescription)。暂存路径：\(stage.path)。")
         }
         throw installError
     }
-}
-
-func removeLegacy(identity: String) throws {
-    guard try !exists(legacy) else { throw failure("旧版仍在输入法目录，请先运行 scripts/install.sh 完成迁移。") }
-    guard try exists(backup) else { print("旧应用已经移除。"); return }
-    try prepareStaging()
-    try verify(destination, id: bundleID, identity: identity)
-    guard expectedIDs(bundleID).isSubset(of: enabledIDs(bundleID)), legacyIsInactive(),
-          processes(at: legacy, id: legacyID).isEmpty, processes(at: backup, id: legacyID).isEmpty,
-          try !exists(oldData), try !exists(hold), try !exists(previousLoginEnabled) else {
-        throw failure("请先运行 scripts/install.sh 完成 AIME 输入源、数据与登录项迁移。")
-    }
-    if try oldAgentLoaded() { try run(launchctl, ["bootout", legacyAgent]) }
-    let contents = backup.appendingPathComponent("Contents")
-    if try exists(parkedContents) { try atomicMove(parkedContents, contents, swap: false) }
-    do {
-        try verify(backup, id: legacyID, identity: identity)
-        try fm.removeItem(at: backup)
-    } catch {
-        if try exists(contents) { try atomicMove(contents, parkedContents, swap: false) }
-        throw error
-    }
-    if try fm.contentsOfDirectory(atPath: staging.path).isEmpty { try fm.removeItem(at: staging) }
-    print("已移除旧输入法备份。")
 }
 
 do {
@@ -458,7 +323,7 @@ do {
         }
         exit(0)
     }
-    guard CommandLine.arguments.count == 3, ["--install", "--remove-legacy"].contains(CommandLine.arguments[1]),
+    guard CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--install",
           CommandLine.arguments[2].range(of: "^[A-Fa-f0-9]{40}$", options: .regularExpression) != nil else {
         throw failure("请使用 scripts/install.sh 安装。")
     }
@@ -466,8 +331,7 @@ do {
     let fd = open(directory.path, O_RDONLY | O_DIRECTORY)
     guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw failure("无法锁定安装目录，请检查是否有另一个安装正在进行。") }
     defer { close(fd) }
-    if CommandLine.arguments[1] == "--remove-legacy" { try removeLegacy(identity: CommandLine.arguments[2]) }
-    else { try install(identity: CommandLine.arguments[2]) }
+    try install(identity: CommandLine.arguments[2])
 } catch {
     FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
     exit(1)

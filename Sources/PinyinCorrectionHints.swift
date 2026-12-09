@@ -264,9 +264,6 @@ final class PinyinCorrectionHints {
 
     // MARK: - Database Access
 
-    /// Whether the readings database could be opened.
-    var isAvailable: Bool { openIfNeeded() }
-
     private func openIfNeeded() -> Bool {
         if opened { return db != nil }
         opened = true

@@ -5,12 +5,6 @@ import os
 /// Pure-Swift 32k Unigram Viterbi tokenizer matching Zhiyi zhen-feather-1127's
 /// `tokenizer.json` (`prepend_scheme: always`) and `tokenizer.candidates.json` (`never`).
 final class ZhiyiTokenizer {
-    private struct TrieNode {
-        var tokenID: Int32 = -1
-        var score: Float = -.infinity
-        var children: [UInt8: Int] = [:]
-    }
-
     let bosID: Int32
     let eosID: Int32
     let unkID: Int32
@@ -20,7 +14,13 @@ final class ZhiyiTokenizer {
     let maxSlots: Int
     let units: [String: Int32]
 
-    private var nodes: [TrieNode]
+    // Byte trie in flat arrays: node `n` owns edges `edgeStart[n]..<edgeStart[n + 1]`, sorted by byte.
+    // Avoids one hash table per node (~38k of them) and hashing on every Viterbi step.
+    private let tokenIDs: [Int32]
+    private let scores: [Float]
+    private let edgeStart: [Int32]
+    private let edgeBytes: [UInt8]
+    private let edgeTargets: [Int32]
     private var byteTokens: [Int32]
 
     private struct CompactVocab: Decodable {
@@ -57,10 +57,9 @@ final class ZhiyiTokenizer {
         maxSlots = parsed.max_slots
         units = parsed.units
 
-        var trie = [TrieNode()]
-        trie.reserveCapacity(parsed.vocab.count * 2)
         var bytes = Array(repeating: parsed.unk, count: 256)
-
+        var pieces = [(bytes: [UInt8], id: Int32, score: Float)]()
+        pieces.reserveCapacity(parsed.vocab.count)
         for (index, pair) in parsed.vocab.enumerated() {
             guard pair.count == 2,
                   case .string(let piece) = pair[0],
@@ -75,21 +74,45 @@ final class ZhiyiTokenizer {
             }
             // Skip special control tokens from normal Viterbi segmentation.
             if id < 5 { continue }
+            pieces.append((Array(piece.utf8), id, Float(score)))
+        }
+        // Inserting in byte order appends each node's children already sorted.
+        pieces.sort { $0.bytes == $1.bytes ? $0.id < $1.id : $0.bytes.lexicographicallyPrecedes($1.bytes) }
+        var ids: [Int32] = [-1], weights: [Float] = [-.infinity]
+        var children: [[(byte: UInt8, node: Int32)]] = [[]]
+        for piece in pieces {
             var current = 0
-            for byte in piece.utf8 {
-                if let next = trie[current].children[byte] {
-                    current = next
+            for byte in piece.bytes {
+                if let last = children[current].last, last.byte == byte {
+                    current = Int(last.node)
                 } else {
-                    let next = trie.count
-                    trie.append(TrieNode())
-                    trie[current].children[byte] = next
+                    let next = ids.count
+                    ids.append(-1)
+                    weights.append(-.infinity)
+                    children.append([])
+                    children[current].append((byte, Int32(next)))
                     current = next
                 }
             }
-            trie[current].tokenID = id
-            trie[current].score = Float(score)
+            // Duplicate pieces keep the last entry, as the former dictionary trie did.
+            ids[current] = piece.id
+            weights[current] = piece.score
         }
-        nodes = trie
+        var starts = [Int32](), edgeBytes = [UInt8](), edgeTargets = [Int32]()
+        starts.reserveCapacity(children.count + 1)
+        for edges in children {
+            starts.append(Int32(edgeBytes.count))
+            for edge in edges {
+                edgeBytes.append(edge.byte)
+                edgeTargets.append(edge.node)
+            }
+        }
+        starts.append(Int32(edgeBytes.count))
+        tokenIDs = ids
+        scores = weights
+        edgeStart = starts
+        self.edgeBytes = edgeBytes
+        self.edgeTargets = edgeTargets
         byteTokens = bytes
     }
 
@@ -128,6 +151,18 @@ final class ZhiyiTokenizer {
         return result
     }
 
+    @inline(__always)
+    private func child(of node: Int, byte: UInt8) -> Int? {
+        var low = Int(edgeStart[node]), high = Int(edgeStart[node + 1])
+        while low < high {
+            let mid = (low + high) >> 1
+            let value = edgeBytes[mid]
+            if value == byte { return Int(edgeTargets[mid]) }
+            if value < byte { low = mid + 1 } else { high = mid }
+        }
+        return nil
+    }
+
     private func viterbiEncode(_ segment: Substring, into out: inout [Int32]) {
         let utf8 = Array(segment.utf8)
         let n = utf8.count
@@ -144,13 +179,13 @@ final class ZhiyiTokenizer {
             var node = 0
             var matched = false
             var j = i
-            while j < n, let next = nodes[node].children[utf8[j]] {
+            while j < n, let next = child(of: node, byte: utf8[j]) {
                 node = next
                 j += 1
-                let tid = nodes[node].tokenID
+                let tid = tokenIDs[node]
                 if tid >= 0 {
                     matched = true
-                    let candScore = base + nodes[node].score
+                    let candScore = base + scores[node]
                     if candScore > bestScore[j] {
                         bestScore[j] = candScore
                         bestPrev[j] = i

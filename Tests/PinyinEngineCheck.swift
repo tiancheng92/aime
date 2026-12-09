@@ -239,13 +239,20 @@ struct PinyinEngineCheck {
         try store.setScheme(.quanpin)
         expect("xingquexuan", "星阙轩", "全拼共用个人词")
         expect("nihao", "你好", "切回全拼")
+        let missing = directory.appendingPathComponent("no-layouts")
+        precondition(ShuangpinDecoder.shared(.flypy, resources: missing) == nil
+                     && ShuangpinDecoder.shared(.flypy, resources: missing) == nil, "缺失键位表应返回空")
+        precondition(ShuangpinDecoder.shared(.flypy, resources: resources)?.decode("nihc")?.pinyin == "nihao",
+                     "缺失目录的失败缓存不应影响正常资源")
         print("小鹤/微软/搜狗双拼通过：候选、键序纠错、分号 ing、模糊音、快捷输入关闭、个人词共享与全拼收词编码。")
     }
 
-    /// Personal codes come from the entry, not the keystrokes, and older keystroke codes are repaired once.
+    /// Personal codes come from the entry, not the keystrokes.
     private static func checkEntryCodes(resources: URL, directory: URL) throws {
         let hints = PinyinCorrectionHints(databaseURL: resources.appendingPathComponent("pinyin-readings.sqlite3"))
-        func code(_ term: String, _ typed: String? = nil) -> String? { PinyinEngine.entryCode(for: term, typedCode: typed, hints: hints) }
+        func code(_ term: String, _ typed: String? = nil) -> String? {
+            hints.standardSyllables(for: term, typedCode: typed)?.joined() ?? hints.standardCode(for: term)
+        }
         for (term, typed, expected) in [
             ("蓝色大肥鱼", "lansdfy", "lansedafeiyu"), ("双拼音", "shuangpingying", "shuangpinyin"),
             ("重排模型", "chongpaimoxin", "chongpaimoxing"), ("重排模型", nil, "chongpaimoxing"),
@@ -266,36 +273,7 @@ struct PinyinEngineCheck {
         let pending = try store.pendingWords()
         precondition(pending.map(\.code) == ["lansedafeiyu"] && pending[0].confirmations == 2, "半拼与全拼未记成同一编码：\(pending)")
 
-        // Rows written by older builds with keystroke codes, then one repair pass.
-        let legacy = directory.appendingPathComponent("legacy-codes.sqlite3")
-        do {
-            let old = try PinyinLexicon(url: legacy, domainDatabaseURL: resources.appendingPathComponent("domain-lexicons.sqlite3"))
-            try old.upsertPersonalWord(code: "wushong", term: "雾凇", uses: 2)
-            try old.upsertPersonalWord(code: "wusong", term: "雾凇", uses: 3)
-            try old.upsertPersonalWord(code: "kazhulema", term: "卡住了吗")
-            try old.upsertPersonalWord(code: "zf", term: "祖", uses: 1)
-            try old.upsertPersonalWord(code: "aierduyin", term: "艾尔度因，正义之剑")
-            try old.setLearningThreshold(2)
-        }
-        var handle: OpaquePointer?
-        precondition(sqlite3_open(legacy.path, &handle) == SQLITE_OK)
-        precondition(sqlite3_exec(handle, """
-            DELETE FROM pinyin_preferences WHERE name='personal_codes_normalized';
-            INSERT INTO pinyin_word_confirmations VALUES('shangpingmu','上屏幕',1),('shanpingmu','上屏幕',1),
-                ('went','问题',2),('b','吧',1),('chongpaimoxin','重排模型',1);
-            """, nil, nil, nil) == SQLITE_OK)
-        sqlite3_close(handle)
-        let repaired = PinyinEngine(resources: resources, userDirectory: directory, databaseURL: legacy).lexicon!
-        let personal = Dictionary(try repaired.personalWords().map { ("\($0.code) \($0.term)", $0.uses) }, uniquingKeysWith: +)
-        precondition(personal == ["wusong 雾凇": 5, "kazhulema 卡住了吗": 0, "zf 祖": 1, "aierduyin 艾尔度因，正义之剑": 0,
-                                  "shangpingmu 上屏幕": 0], "个人词库修复结果不对：\(personal)")
-        let left = try repaired.pendingWords().map { "\($0.code) \($0.term) \($0.confirmations)" }
-        precondition(left == ["chongpaimoxing 重排模型 1"], "待确认词修复结果不对：\(left)")
-        try repaired.upsertPersonalWord(code: "wushong", term: "雾凇")
-        _ = PinyinEngine(resources: resources, userDirectory: directory, databaseURL: legacy)
-        let edited = try repaired.personalWords().contains { $0.code == "wushong" }
-        precondition(edited, "修复应只执行一次，不应改动之后手动编辑的编码")
-        print("个人词编码取自词条：半拼/简拼/错拼统一为标准全拼，多音字按词组读音，旧词库一次性修复通过。")
+        print("个人词编码取自词条：半拼/简拼/错拼统一为标准全拼，多音字按词组读音通过。")
     }
 
     private static func checkWordLearning(resources: URL, directory: URL) throws {
