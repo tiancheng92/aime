@@ -11,6 +11,14 @@ private func expect(_ condition: @autoclosure () -> Bool, _ message: String) thr
     guard condition() else { throw CheckFailure(message) }
 }
 
+/// Polish requests with surrounding text are JSON objects of masked before/after plus text.
+private func polishFields(_ call: InteractionModel.Call) throws -> [String: String] {
+    guard let fields = try? JSONSerialization.jsonObject(with: Data(call.user.utf8)) as? [String: String] else {
+        throw CheckFailure("润色请求不是带前后文的 JSON")
+    }
+    return fields
+}
+
 private final class RewriteHost: NSObject, NSTextViewDelegate {
     private(set) var attempts = 0
     private let expected: String
@@ -92,6 +100,10 @@ private final class InteractionModel: URLProtocol, @unchecked Sendable {
         }
     }
 
+    static func polishText(_ user: String) -> String? {
+        (try? JSONSerialization.jsonObject(with: Data(user.utf8)) as? [String: Any])?["text"] as? String
+    }
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
@@ -113,7 +125,7 @@ private final class InteractionModel: URLProtocol, @unchecked Sendable {
         let input = try? JSONDecoder().decode(Conversion.self, from: Data(user.utf8))
         let reply = Self.state.withLock { state in
             var value = "回复\(state.recorded.count + 1)"
-            if user == "嗯我们明天明天下午三点见" { value = "我们明天下午三点见。" }
+            if user == "嗯我们明天明天下午三点见" || Self.polishText(user) == "嗯我们明天明天下午三点见" { value = "我们明天下午三点见。" }
             var result: String?
             if let input {
                 let segments = Self.segments(for: input)
@@ -311,7 +323,10 @@ private enum AIInteractionCheck {
         polish()
         let replaced = original.replacingOccurrences(of: "明天同步", with: "回复1")
         try await wait("选区润色未自动替换或写回越界") { editor.string == replaced && panel == nil }
-        try expect(InteractionModel.calls[0].user == "明天同步", "选区发送了额外文字")
+        let selectionCall = try polishFields(InteractionModel.calls[0])
+        try expect(selectionCall["text"] == "明天同步", "选区发送了额外文字")
+        try expect(selectionCall["before"]?.hasSuffix("先确认目标。项目进度") == true && selectionCall["after"]?.hasPrefix("。再复核风险！") == true,
+                   "选区润色未携带前后文")
         setText(original, portion)
         polish()
         try await wait("缓存中的选区润色未自动替换") { editor.string == replaced && panel == nil }
@@ -378,7 +393,8 @@ private enum AIInteractionCheck {
         try await wait("光标所在整段未自动润色，或相邻段落受到修改") {
             editor.string == "第一段🟩\n回复2\n下一段🔷" && panel == nil
         }
-        try expect(InteractionModel.calls[1].user == paragraph, "段落发送范围错误")
+        let paragraphCall = try polishFields(InteractionModel.calls[1])
+        try expect(paragraphCall["text"] == paragraph, "段落发送范围错误")
 
         func holdPolish(_ text: String, selection: NSRange) async throws {
             setText(text, selection)
@@ -962,7 +978,9 @@ private enum AIInteractionCheck {
         InteractionModel.holdNextReply()
         try await speak(spoken)
         try await wait("未自动润色听写") { InteractionModel.isReplyHeld }
-        try expect(InteractionModel.calls.last?.user == spoken, "听写润色请求夹带了前后文")
+        let dictationCall = try polishFields(InteractionModel.calls.last!)
+        try expect(dictationCall["text"] == spoken && dictationCall["before"]?.hasSuffix(spokenPrefix) == true && dictationCall["after"]?.hasPrefix("后文") == true,
+                   "听写润色未携带前后文")
         InteractionModel.releaseReply()
         try await wait("润色未就地替换听写") { editor.string == spokenPrefix + "我们明天下午三点见。后文" }
         let afterDictation = try inputCount()

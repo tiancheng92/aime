@@ -168,6 +168,20 @@ func stop(_ app: URL, id: String, previouslyRunning: [NSRunningApplication] = []
     }
 }
 
+/// Refreshes macOS's TextInputMenuAgent (com.apple.tsm.uiserver, KeepAlive=true) so the input menu
+/// and TIS cache drop stale handles to the replaced input method bundle.
+func refreshTextInputMenuAgent() {
+    let agentID = "com.apple.TextInputMenuAgent"
+    let existing = NSRunningApplication.runningApplications(withBundleIdentifier: agentID)
+    guard !existing.isEmpty else { return }
+    let previousPIDs = Set(existing.map(\.processIdentifier))
+    for app in existing where !app.isTerminated { _ = app.terminate() }
+    _ = waitUntil {
+        NSRunningApplication.runningApplications(withBundleIdentifier: agentID)
+            .contains { !previousPIDs.contains($0.processIdentifier) && !$0.isTerminated }
+    }
+}
+
 func atomicMove(_ from: URL, _ to: URL, swap: Bool) throws {
     guard renamex_np(from.path, to.path, UInt32(swap ? RENAME_SWAP : RENAME_EXCL)) == 0 else {
         throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
@@ -285,13 +299,37 @@ func install(identity: String) throws {
     let newProcesses = processes(at: destination, id: bundleID)
     let newExecutable = destination.appendingPathComponent(executablePath)
     let guarded = try migrating || hasBackup || exists(oldData)
+    if sameBuild && !guarded {
+        try prepareInputSource(destination)
+        print("已安装相同版本：\(destination.path)（无需重启输入法）")
+        return
+    }
     if guarded { try holdNewApp() }
     // launchd can lose the old job across the login required to discover a new input source.
     if migrating, try oldAgentLoaded(), try !exists(previousLoginEnabled) {
         try Data().write(to: previousLoginEnabled, options: .withoutOverwriting)
     }
     let oldLogin = try (migrating || hasBackup) && exists(previousLoginEnabled)
-    if !sameBuild { try atomicMove(copy, destination, swap: upgrading) }
+
+    // For in-place upgrades, switch away and stop the running server BEFORE swapping the bundle on disk
+    // so clients receive a clean deactivateServer and the old Mach port is released before re-registration.
+    var switchedAway = false
+    do {
+        if upgrading && !sameBuild {
+            if selectedEither {
+                try switchToKeyboard()
+                switchedAway = true
+            }
+            try stop(destination, id: bundleID, previouslyRunning: newProcesses, includeOtherLocations: true)
+        }
+        if !sameBuild { try atomicMove(copy, destination, swap: upgrading) }
+    } catch {
+        // The old bundle is still in place; do not leave the user on the fallback keyboard.
+        if switchedAway, let original = sources(bundleID).first(where: { sourceID($0) == originalID }) {
+            try? select(original)
+        }
+        throw error
+    }
     // Before macOS approves a new ID it may start the app and expose only its child mode.
     // Keep the signed bundle in place for System Settings. The startup guard prevents writes.
     do {
@@ -301,13 +339,16 @@ func install(identity: String) throws {
             try atomicMove(copy, destination, swap: true)
             try register(destination)
             try setEnabled(bundleID, newEnabled)
+            if switchedAway, let original = sources(bundleID).first(where: { sourceID($0) == originalID }) {
+                try? select(original)
+            }
         }
         throw error
     }
 
     var parked = false, dataMoved = false, registeredLogin = false
     do {
-        if selectedEither { try switchToKeyboard() }
+        if selectedEither && !switchedAway { try switchToKeyboard() }
         if migrating {
             try setEnabled(legacyID, [])
             guard waitUntil(legacyIsInactive) else { throw failure("旧输入法仍已启用或仍是当前输入源。") }
@@ -323,15 +364,6 @@ func install(identity: String) throws {
         dataMoved = migrationStatus == "moved"
         guard dataMoved || migrationStatus == "unchanged" else { throw failure("无法确认数据迁移状态。") }
         if guarded { try releaseNewApp() }
-        if selectedEither {
-            guard let mode = sources(bundleID).first(where: { sourceID($0) == modeID }) else {
-                throw failure("找不到新版 AIME 拼音模式。")
-            }
-            try select(mode)
-        }
-        if (!newProcesses.isEmpty || !legacyProcesses.isEmpty) && processes(at: destination, id: bundleID).isEmpty {
-            try run(URL(fileURLWithPath: "/usr/bin/open"), ["-g", destination.path])
-        }
         if oldLogin {
             let before = try run(newExecutable, ["--login-registration-status"], capture: true)
             registeredLogin = before.hasSuffix("notFound") || before.hasSuffix("notRegistered")
@@ -340,7 +372,25 @@ func install(identity: String) throws {
         } else if upgrading && !sameBuild {
             try run(newExecutable, ["--refresh-login-registration"])
         }
+        // Refresh TextInputMenuAgent so macOS drops cached handles to the replaced bundle, then let IMK
+        // spawn AIME on demand with a clean system environment instead of forcing `open -g`.
+        if upgrading || migrating { refreshTextInputMenuAgent() }
+        if selectedEither {
+            guard let mode = sources(bundleID).first(where: { sourceID($0) == modeID }) else {
+                throw failure("找不到新版 AIME 拼音模式。")
+            }
+            try select(mode)
+        }
+        // IMK only launches the selected input method. A previously running AIME that is not selected still
+        // hosts the global gestures and hotkeys, so start it in the background through LaunchServices.
+        if !selectedEither, !newProcesses.isEmpty || !legacyProcesses.isEmpty, processes(at: destination, id: bundleID).isEmpty {
+            do { _ = try run(URL(fileURLWithPath: "/usr/bin/open"), ["-g", destination.path]) }
+            catch { print("提示：未能在后台启动 AIME（\(error.localizedDescription)），切换到 AIME 后会自动启动。") }
+        }
         print("已安装到 \(destination.path)")
+        if upgrading && !sameBuild {
+            print("提示：若个别升级前已打开的应用暂未接管输入，切换一次输入法或重启该应用即可；若多款应用异常，注销重登 macOS 即可彻底重置连接。")
+        }
         if migrating || hasBackup { print("旧包已停用并移入 \(backup.path)。验收后运行 scripts/install.sh --remove-legacy 清理。") }
     } catch let installError {
         do {
@@ -354,14 +404,17 @@ func install(identity: String) throws {
             if !sameBuild { try atomicMove(destination, copy, swap: upgrading) }
             if upgrading { try register(destination); try setEnabled(bundleID, newEnabled) }
             if migrating { try register(legacy); try setEnabled(legacyID, oldEnabled) }
+            if upgrading || migrating { refreshTextInputMenuAgent() }
             if selectedEither, let original = (sources(legacyID) + sources(bundleID)).first(where: { sourceID($0) == originalID }) {
                 try select(original)
-            }
-            if !legacyProcesses.isEmpty && processes(at: legacy, id: legacyID).isEmpty {
-                try run(URL(fileURLWithPath: "/usr/bin/open"), ["-g", legacy.path])
-            }
-            if !guarded && !newProcesses.isEmpty && processes(at: destination, id: bundleID).isEmpty {
-                try run(URL(fileURLWithPath: "/usr/bin/open"), ["-g", destination.path])
+            } else {
+                // Unselected servers are not relaunched by IMK; bring back whichever one was running.
+                if !legacyProcesses.isEmpty, processes(at: legacy, id: legacyID).isEmpty {
+                    try run(URL(fileURLWithPath: "/usr/bin/open"), ["-g", legacy.path])
+                }
+                if !guarded, !newProcesses.isEmpty, processes(at: destination, id: bundleID).isEmpty {
+                    try run(URL(fileURLWithPath: "/usr/bin/open"), ["-g", destination.path])
+                }
             }
         } catch {
             removeStage = false

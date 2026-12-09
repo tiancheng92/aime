@@ -32,6 +32,7 @@ final class PinyinEngine {
     private var navigationSession: RimeSessionId = 0
     private var navigationSchema = ""
     let lexicon: PinyinLexicon?
+    private let correctionHints: PinyinCorrectionHints?
     private var displayed = [Candidate]()
     private(set) var candidateAnnotations = [String?]()
     private var activeDictionary: PinyinDictionary?
@@ -210,6 +211,7 @@ final class PinyinEngine {
     init(resources: URL?, userDirectory: URL, databaseURL: URL? = nil) {
         lexicon = try? PinyinLexicon(url: databaseURL ?? userDirectory.appendingPathComponent("settings.sqlite3"),
                                      domainDatabaseURL: resources?.appendingPathComponent("domain-lexicons.sqlite3"))
+        correctionHints = resources.map { PinyinCorrectionHints(databaseURL: $0.appendingPathComponent("pinyin-readings.sqlite3")) }
         Self.initialize(resources: resources, userDirectory: userDirectory)
         guard Self.initialized else { return }
         candidateSettings = currentSettings ?? PinyinCandidateSettings()
@@ -352,6 +354,7 @@ final class PinyinEngine {
         var annotations = Array<String?>(repeating: nil, count: words.count)
 
         applyNeuralRerank(input: input, context: context, words: &words, annotations: &annotations)
+        applyCorrectionHints(input: input, words: words, annotations: &annotations)
 
         // Date / time / weekday quick expansions (rq/date, sj/time, xq/week).
         if let expansion = InputExpansions.dateTimeCandidates(for: input) {
@@ -523,6 +526,50 @@ final class PinyinEngine {
             words[dest] = originalWords[source]
             displayed[dest] = originalDisplayed[source]
             annotations[dest] = originalAnnotations[source]
+        }
+    }
+
+    private func applyCorrectionHints(input: String, words: [String], annotations: inout [String?]) {
+        guard candidateSettings.pinyinCorrectionHintEnabled,
+              let hints = correctionHints,
+              !words.isEmpty,
+              input.utf8.allSatisfy({ (97...122).contains($0) || $0 == 39 }) else { return }
+
+        let cleanInput = input.replacingOccurrences(of: "'", with: "")
+        guard !cleanInput.isEmpty else { return }
+        let fuzzyMask = candidateSettings.fuzzyMask
+
+        for index in words.indices {
+            guard annotations[index] == nil else { continue }
+            let word = words[index]
+            guard !word.isEmpty, word.count <= 8,
+                  word.unicodeScalars.allSatisfy(\.properties.isIdeographic) else { continue }
+
+            let covered: String
+            switch displayed[index] {
+            case .literal, .emoji, .radical, .expansion:
+                continue
+            case .imported:
+                covered = cleanInput
+            case .segment(let rest):
+                if rest.isEmpty {
+                    covered = cleanInput
+                } else if input.hasSuffix(rest), input.count > rest.count {
+                    covered = String(input.dropLast(rest.count)).replacingOccurrences(of: "'", with: "")
+                } else {
+                    continue
+                }
+            case .rime:
+                guard let rest = remainder(after: index) else { continue }
+                if rest.isEmpty {
+                    covered = cleanInput
+                } else if input.hasSuffix(rest), input.count > rest.count {
+                    covered = String(input.dropLast(rest.count)).replacingOccurrences(of: "'", with: "")
+                } else {
+                    continue
+                }
+            }
+            annotations[index] = hints.annotation(for: word, coveredInput: covered, fuzzyMask: fuzzyMask)
         }
     }
 

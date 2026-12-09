@@ -23,6 +23,7 @@ final class PinyinSettingsPane: NSObject {
     private let dictionaryMenu = NSPopUpButton(frame: .zero, pullsDown: false)
     private let pageSizeMenu = NSPopUpButton(frame: .zero, pullsDown: false)
     private lazy var emojiToggle = NSButton(checkboxWithTitle: "Emoji 词库", target: self, action: #selector(changeEmoji))
+    private lazy var correctionHintToggle = NSButton(checkboxWithTitle: "拼错时提示正确拼音", target: self, action: #selector(changeCorrectionHint))
     private lazy var neuralRerankToggle = NSButton(checkboxWithTitle: "上下文神经重排", target: self, action: #selector(changeNeuralRerank))
     private let learningCount = NSTextField(string: "3")
     private var savedDictionary = PinyinDictionary.wanxiang
@@ -160,7 +161,7 @@ final class PinyinSettingsPane: NSObject {
         domainScroll.autohidesScrollers = true
         domainScroll.setAccessibilityLabel("专业词库")
         let domainContainer = SettingsLayout.insetScrollContainer(for: domainScroll)
-        domainContainer.heightAnchor.constraint(equalToConstant: 92).isActive = true
+        domainContainer.heightAnchor.constraint(equalToConstant: 74).isActive = true
         let domainsBlock = NSStackView(views: [domainHeader, domainContainer])
         domainsBlock.orientation = .vertical
         domainsBlock.alignment = .leading
@@ -174,8 +175,12 @@ final class PinyinSettingsPane: NSObject {
         let emojiRow = NSStackView(views: [emojiToggle, emojiHint])
         emojiRow.alignment = .firstBaseline
         emojiRow.spacing = 8
-        SettingsLayout.group("词库", symbol: "book.closed", in: content, rows: [dictRow, emojiRow, domainsBlock],
-                             trailing: neuralRerankToggle, rowSpacing: 7, paddingV: 8, spacingAfter: 10)
+        let correctionHintCaption = SettingsLayout.caption("错音、误触或模糊音匹配时，在候选词旁显示带声调拼音（如 角色 jué sè）。")
+        let correctionRow = NSStackView(views: [correctionHintToggle, correctionHintCaption])
+        correctionRow.alignment = .firstBaseline
+        correctionRow.spacing = 8
+        SettingsLayout.group("词库", symbol: "book.closed", in: content, rows: [dictRow, emojiRow, correctionRow, domainsBlock],
+                             trailing: neuralRerankToggle, rowSpacing: 6, paddingV: 7, spacingAfter: 8)
 
         let options = NSGridView()
         options.columnSpacing = 22
@@ -356,6 +361,7 @@ final class PinyinSettingsPane: NSObject {
             let settings = try connection.candidateSettings()
             pageSizeMenu.selectItem(withTag: settings.pageSize)
             emojiToggle.state = settings.emojiEnabled ? .on : .off
+            correctionHintToggle.state = settings.pinyinCorrectionHintEnabled ? .on : .off
             neuralRerankToggle.state = settings.neuralRerankEnabled ? .on : .off
             pairToggle.state = try connection.pairedPunctuationEnabled() ? .on : .off
             learningCount.stringValue = String(try connection.learningThreshold())
@@ -379,6 +385,7 @@ final class PinyinSettingsPane: NSObject {
         inputStatus.stringValue = store == nil ? message.stringValue : ""
         pageSizeMenu.isEnabled = store != nil
         emojiToggle.isEnabled = store != nil
+        correctionHintToggle.isEnabled = store != nil
         neuralRerankToggle.isEnabled = store != nil
         fuzzyNaturalToggle.isEnabled = store != nil
         learningCount.isEnabled = store != nil
@@ -507,6 +514,17 @@ final class PinyinSettingsPane: NSObject {
         guard let store else { return }
         do {
             try store.setEmojiEnabled(emojiToggle.state == .on)
+        } catch {
+            refresh()
+            message.stringValue = error.localizedDescription
+        }
+    }
+
+    @objc private func changeCorrectionHint() {
+        guard let store else { return }
+        do {
+            try store.setPinyinCorrectionHintEnabled(correctionHintToggle.state == .on)
+            if !busy && pendingPreview == nil { message.stringValue = "已保存拼错提示正确拼音设置。" }
         } catch {
             refresh()
             message.stringValue = error.localizedDescription

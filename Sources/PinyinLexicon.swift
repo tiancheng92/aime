@@ -25,6 +25,7 @@ struct PinyinCandidateSettings: Hashable {
     var pageSize = 5
     var emojiEnabled = false
     var neuralRerankEnabled = true
+    var pinyinCorrectionHintEnabled = true
     var fuzzyGroups: [String] {
         PinyinLexicon.groups.enumerated().compactMap { fuzzyMask & (1 << $0.offset) != 0 ? $0.element : nil }
     }
@@ -371,7 +372,7 @@ final class PinyinLexicon {
         if let cachedCandidateSettings { return cachedCandidateSettings }
         var result = PinyinCandidateSettings()
         try run("""
-            SELECT name, value FROM pinyin_preferences WHERE name IN ('system_dictionary','candidate_page_size','emoji_enabled','fuzzy_natural_rank','neural_rerank_enabled')
+            SELECT name, value FROM pinyin_preferences WHERE name IN ('system_dictionary','candidate_page_size','emoji_enabled','fuzzy_natural_rank','neural_rerank_enabled','pinyin_correction_hint_enabled')
             UNION ALL SELECT 'option', name FROM pinyin_options WHERE enabled=1
             """) { row in
             let key = String(cString: sqlite3_column_text(row, 0))
@@ -386,6 +387,8 @@ final class PinyinLexicon {
                 result.fuzzyNaturalRank = value == "1"
             } else if key == "neural_rerank_enabled" {
                 result.neuralRerankEnabled = value != "0"
+            } else if key == "pinyin_correction_hint_enabled" {
+                result.pinyinCorrectionHintEnabled = value != "0"
             } else if value.hasPrefix("domain."), let domain = domainsByID[String(value.dropFirst("domain.".count))] {
                 result.domains.insert(domain)
             } else if let index = Self.groups.firstIndex(of: value) {
@@ -453,6 +456,11 @@ final class PinyinLexicon {
 
     func setNeuralRerankEnabled(_ enabled: Bool) throws {
         try setPreference("neural_rerank_enabled", enabled ? "1" : "0")
+        notify(.pinyinCandidateSettingsChanged)
+    }
+
+    func setPinyinCorrectionHintEnabled(_ enabled: Bool) throws {
+        try setPreference("pinyin_correction_hint_enabled", enabled ? "1" : "0")
         notify(.pinyinCandidateSettingsChanged)
     }
 

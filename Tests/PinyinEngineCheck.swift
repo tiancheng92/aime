@@ -12,6 +12,7 @@ struct PinyinEngineCheck {
         try checkBrowserRules(at: temporary.appendingPathComponent("browser.sqlite3"))
         let engine = PinyinEngine(resources: resources, userDirectory: temporary, databaseURL: database)
         try checkSyllableCaret(resources: resources, directory: temporary)
+        try checkCorrectionHints(resources: resources, directory: temporary)
         try checkWordLearning(resources: resources, directory: temporary)
         try checkEmoji(resources: resources, directory: temporary)
         for (input, expected) in [("nihao", "你好"), ("zhongguo", "中国"), ("xi'an", "西安"), ("mingtian", "明天")] {
@@ -655,5 +656,105 @@ struct PinyinEngineCheck {
         precondition(refreshedPageSize == 7, "跨连接修改每页候选数后缓存应立即失效")
         precondition(refreshedWords == ["跨进程词"], "跨连接新增个人词后缓存应立即失效")
         print("个人词库管理、模糊音个人词匹配、长句前缀组合、学习中收录与防污染过滤通过")
+    }
+
+    private static func checkCorrectionHints(resources: URL, directory: URL) throws {
+        let db = directory.appendingPathComponent("correction-hints.sqlite3")
+        let engine = PinyinEngine(resources: resources, userDirectory: directory, databaseURL: db)
+        let store = try PinyinLexicon(url: db)
+
+        func annotation(for input: String, word: String, limit: Int = 36) -> String? {
+            let words = engine.candidates(for: input, limit: limit)
+            guard let index = words.firstIndex(of: word) else {
+                fatalError("缺少候选 \(input) → \(word)；实际：\(words.prefix(12))")
+            }
+            return engine.candidateAnnotations.indices.contains(index) ? engine.candidateAnnotations[index] : nil
+        }
+
+        // 1. Zero false positives for exact spellings, 简拼, u/v equivalences, and mid-typing prefixes.
+        for (input, word) in [
+            ("nihao", "你好"), ("nh", "你好"), ("nih", "你好"),
+            ("zhongguo", "中国"), ("zg", "中国"), ("zhg", "中国"), ("zhongg", "中国"),
+            ("xi'an", "西安"), ("juese", "角色"), ("js", "角色"), ("jues", "角色"),
+            ("jiyu", "给予"), ("chenzhi", "称职"), ("huisu", "回溯"),
+            ("bing", "并"), ("wei", "为"), ("jiu", "就"), ("shang", "上"),
+            ("nue", "虐"), ("nve", "虐"), ("lue", "略"), ("lve", "略"),
+        ] {
+            let hint = annotation(for: input, word: word)
+            precondition(hint == nil, "正确拼写或简拼不应显示纠错提示：\(input) → \(word)，实际：\(String(describing: hint))")
+        }
+
+        // Direct unit checks on mid-typing prefix vs fuzzy mismatch.
+        let directHints = PinyinCorrectionHints(databaseURL: resources.appendingPathComponent("pinyin-readings.sqlite3"))
+        let zZhMask = 1 << PinyinLexicon.groups.firstIndex(of: "z/zh")!
+        let inIngMask = 1 << PinyinLexicon.groups.firstIndex(of: "in/ing")!
+        precondition(directHints.annotation(for: "知道", coveredInput: "zhida", fuzzyMask: zZhMask) == nil,
+                     "正常输入前缀 zhida 在开启 z/zh 时不应误报")
+        precondition(directHints.annotation(for: "知道", coveredInput: "zida", fuzzyMask: zZhMask) == "zhī dào",
+                     "模糊音错误前缀 zida 应提示 zhī dào")
+        precondition(directHints.annotation(for: "任命", coveredInput: "renmin", fuzzyMask: 0) == nil,
+                     "未开启 in/ing 时 renmin 视为输入前缀不应误报")
+        precondition(directHints.annotation(for: "任命", coveredInput: "renmin", fuzzyMask: inIngMask) == "rèn mìng",
+                     "开启 in/ing 时 renmin 对应 任命 应提示 rèn mìng")
+        // Phrases dropped from the readings database fall back to per-character readings, and Rime
+        // word completions are judged only by the part the user actually typed.
+        for (word, input) in [("为什么", "weishenme"), ("更好地", "genghaode"), ("类似的", "leiside"), ("每天都", "meitiandou"),
+                              ("看得懂", "kandedong"), ("北京大学星", "beijingdaxue"), ("中国人民大学", "zhongguorenmin"),
+                              ("为什么而活", "weisme")] {
+            precondition(directHints.annotation(for: word, coveredInput: input, fuzzyMask: 0) == nil, "正确拼写 \(input) 对应 \(word) 不应误报")
+        }
+        precondition(directHints.annotation(for: "你好吗", coveredInput: "lihao", fuzzyMask: 1 << PinyinLexicon.groups.firstIndex(of: "n/l")!) != nil,
+                     "补全候选的已输入部分有模糊音时仍应提示")
+
+        // 2. Common mispronunciations (cuoyin) show tone-marked standard pinyin.
+        for (input, word, expected) in [
+            ("jiaose", "角色", "jué sè"),
+            ("geiyu", "给予", "jǐ yǔ"),
+            ("chengzhi", "称职", "chèn zhí"),
+            ("huishuo", "回溯", "huí sù"),
+            ("molingliangke", "模棱两可", "mó léng liǎng kě"),
+        ] {
+            let hint = annotation(for: input, word: word)
+            precondition(hint == expected, "错音提示不匹配：\(input) → \(word)，期望 \(expected)，实际 \(String(describing: hint))")
+        }
+
+        // 3. Keystroke transposition / typo corrections from schema algebra.
+        for (input, word, expected) in [
+            ("bign", "并", "bìng"),
+            ("wie", "为", "wèi"),
+            ("jui", "就", "jiù"),
+            ("shnag", "上", "shàng"),
+            ("nihoa", "你好", "nǐ hǎo"),
+        ] {
+            let hint = annotation(for: input, word: word)
+            precondition(hint == expected, "手滑误触提示不匹配：\(input) → \(word)，期望 \(expected)，实际 \(String(describing: hint))")
+        }
+
+        // 4. Fuzzy pinyin mismatches (including nasal prefix confusion like renmin → 任命).
+        try store.setFuzzy("z/zh", enabled: true)
+        try store.setFuzzy("in/ing", enabled: true)
+        try store.setFuzzy("n/l", enabled: true)
+        precondition(annotation(for: "zidao", word: "知道") == "zhī dào", "z/zh 模糊音应提示 知道 zhī dào")
+        precondition(annotation(for: "zhidao", word: "知道") == nil, "开启 z/zh 后精确拼写 zhidao 不应误报")
+        precondition(annotation(for: "zg", word: "中国") == nil, "开启 z/zh 后简拼 zg 不应误报")
+        precondition(annotation(for: "lihao", word: "你好") == "nǐ hǎo", "n/l 模糊音应提示 你好 nǐ hǎo")
+        precondition(annotation(for: "renming", word: "人民") == "rén mín", "in/ing 模糊音应提示 人民 rén mín")
+        precondition(annotation(for: "renmin", word: "人民") == nil, "精确拼写 renmin 对应 人民 不应提示")
+        precondition(annotation(for: "renmin", word: "任命") == "rèn mìng", "in/ing 模糊音应提示 任命 rèn mìng")
+        precondition(annotation(for: "renming", word: "任命") == nil, "精确拼写 renming 对应 任命 不应提示")
+
+        // 5. Polyphonic disambiguation picks the closest reading.
+        try store.setFuzzy("c/ch", enabled: true)
+        precondition(annotation(for: "cang", word: "长") == "cháng", "c/ch 模糊音 cang→长 应提示 cháng")
+        precondition(annotation(for: "zang", word: "长") == "zhǎng", "z/zh 模糊音 zang→长 应提示 zhǎng")
+
+        // 6. Disabling the preference suppresses all correction hints.
+        try store.setPinyinCorrectionHintEnabled(false)
+        precondition(annotation(for: "jiaose", word: "角色") == nil)
+        precondition(annotation(for: "bign", word: "并") == nil)
+        precondition(annotation(for: "zidao", word: "知道") == nil)
+        try store.setPinyinCorrectionHintEnabled(true)
+        precondition(annotation(for: "jiaose", word: "角色") == "jué sè")
+        print("拼错提示正确拼音（错音/误触/模糊音/零误报/开关控制）通过")
     }
 }

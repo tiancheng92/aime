@@ -406,12 +406,19 @@ enum SettingsWindowCheck {
                 let manager = buttons.first { $0.title == "管理词库…" }!
                 let naturalRank = buttons.first { $0.title == "允许高频模糊词置顶" }!
                 let neuralRerank = buttons.first { $0.title == "上下文神经重排" }!
-                for control in [chooser as NSView, emoji, neuralRerank, naturalRank, manager, importer, learningCount] {
+                let correctionHint = buttons.first { $0.title == "拼错时提示正确拼音" }!
+                for control in [chooser as NSView, emoji, correctionHint, neuralRerank, naturalRank, manager, importer, learningCount] {
                     let rect = control.convert(control.bounds, to: root)
                     precondition(rect.width > 0 && rect.height > 0 && root.visibleRect.contains(rect), "最小窗口中的词库设置不可见")
                 }
                 precondition(chooser.accessibilityLabel() == "系统词库")
                 precondition(chooser.itemTitles == ["万象拼音（中英文词库）"] && chooser.indexOfSelectedItem == 0)
+                precondition(correctionHint.isEnabled && correctionHint.state == .on)
+                for expected in [false, true] {
+                    correctionHint.performClick(nil)
+                    let saved = try lexicon.candidateSettings()
+                    precondition(saved.pinyinCorrectionHintEnabled == expected)
+                }
                 precondition(neuralRerank.isEnabled && neuralRerank.state == .on)
                 for expected in [false, true] {
                     neuralRerank.performClick(nil)

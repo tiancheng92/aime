@@ -13,6 +13,8 @@ private final class MockAI: URLProtocol {
         var reply = ""
         var respond: (@Sendable (String) -> String)?
         var usageJSON: Data?
+        var rejectedParameters: Set<String> = []
+        var emptyJSONReplies = 0
     }
     private static let state = OSAllocatedUnfairLock(initialState: State())
     static var callCount: Int {
@@ -43,6 +45,21 @@ private final class MockAI: URLProtocol {
         get { state.withLock { $0.respond } }
         set { state.withLock { $0.respond = newValue } }
     }
+    /// Request parameters the mock server answers with HTTP 400, naming the parameter.
+    static var rejectedParameters: Set<String> {
+        get { state.withLock { $0.rejectedParameters } }
+        set { state.withLock { $0.rejectedParameters = newValue } }
+    }
+    /// The next N requests in JSON mode receive empty content.
+    static var emptyJSONReplies: Int {
+        get { state.withLock { $0.emptyJSONReplies } }
+        set { state.withLock { $0.emptyJSONReplies = newValue } }
+    }
+    static func parameter(_ name: String) -> Any? {
+        (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?[name]
+    }
+    static var temperature: Double? { parameter("temperature") as? Double }
+    static var jsonMode: Bool { (parameter("response_format") as? [String: String]) == ["type": "json_object"] }
     static var usage: [String: Any]? {
         get { state.withLock { $0.usageJSON }.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } }
         set {
@@ -68,7 +85,19 @@ private final class MockAI: URLProtocol {
             }
         }
         if Self.hold { return }
-        let content = Self.respond.map { $0((try? Self.fields().text) ?? "") } ?? Self.reply
+        if let rejected = Self.rejectedParameters.sorted().first(where: { Self.parameter($0) != nil }) {
+            let response = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(#"{"error":{"message":"Unsupported parameter: '\#(rejected)'"}}"#.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        let emptyJSON = Self.jsonMode && Self.state.withLock { state -> Bool in
+            guard state.emptyJSONReplies > 0 else { return false }
+            state.emptyJSONReplies -= 1
+            return true
+        }
+        let content = emptyJSON ? "" : Self.respond.map { $0((try? Self.fields().text) ?? "") } ?? Self.reply
         let response = HTTPURLResponse(url: request.url!, statusCode: Self.status, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         var resultBody: [String: Any] = ["choices": [["message": ["content": content]]]]
@@ -416,6 +445,28 @@ private func checkPersonalConversion(_ service: AIService, settings: AISettings)
         catch is AIError {}
     }
     precondition(MockAI.callCount == count)
+    // Pinyin typed after a shell command is ordinary text, not command arguments.
+    let pinyinAfterCommand = "yixiadaimai ranhoufengxi zhege bug"
+    for (left, selection) in [("git clone ", pinyinAfterCommand), ("", "git clone " + pinyinAfterCommand)] {
+        MockAI.respond = { user in
+            let text = fields(user)["text"] as! String
+            precondition(text.hasSuffix(pinyinAfterCommand), "命令后的拼音被误当作命令参数")
+            return json(["segments": pieces(text)])
+        }
+        let result = try await convert(selection, before: left)
+        precondition(result.map(\.text) == [selection])
+    }
+    // Chinese "or" slashes, plain word pairs and commands followed by pinyin are prose, not paths or commands.
+    for (left, selection) in [("前端/", "houduan"), ("选择 是/", "fou"), ("ranhou cd ", "jinqu kankan"), ("", "是/否 qianduan/houduan"),
+                              ("", "yong npm anzhuang yixia"), ("", "前端/后端 sudo anzhuang")] {
+        MockAI.respond = { user in
+            let text = fields(user)["text"] as! String
+            precondition(text == selection, "普通文字被误当作路径或命令：\(text)")
+            return json(["segments": [["source": text, "text": text]]])
+        }
+        let converted = try await convert(selection, before: left)
+        precondition(converted.map(\.text) == [selection])
+    }
     MockAI.respond = { _ in json(["segments": [], "alternatives": []]) }
     let empty = try await convert("gongshi", excluding: ["公式"])
     precondition(empty.isEmpty)
@@ -724,6 +775,16 @@ private enum AICheck {
         precondition(polished.text == selectedText && polished.model == "second-model")
         precondition(MockAI.last?.url?.absoluteString == "https://deepseek.invalid/chat/completions")
         precondition(MockAI.last?.value(forHTTPHeaderField: "Authorization") == "Bearer test-only-secret-b")
+        let contextSecret = "sk-proj-contextFixture12345"
+        let contextualPolish = try await service.polish("这个功能以经完成", before: "token: \(contextSecret)\n关于 AIME 的发布：",
+                                                        after: "下周上线，详见 https://example.test/r?sig=ctxSig987。")
+        let contextual = try MockAI.fields()
+        let sent = try JSONSerialization.jsonObject(with: Data(contextual.text.utf8)) as? [String: String]
+        precondition(contextualPolish == MockAI.reply && MockAI.temperature == 0.2 && sent?["text"] == "这个功能以经完成"
+                     && sent?["before"]?.hasSuffix("\n关于 AIME 的发布：") == true && sent?["after"]?.hasPrefix("下周上线，详见 ⟦P") == true
+                     && contextual.instruction.contains("before 与 after"), "润色应携带前后文")
+        precondition(!contextual.text.contains(contextSecret) && !contextual.text.contains("ctxSig987") && !contextual.text.contains("example.test"),
+                     "润色前后文必须脱敏")
         do {
             try restored.save(initial, replacing: saved, keys: [:])
             preconditionFailure("旧窗口覆盖了新设置")
@@ -743,6 +804,38 @@ private enum AICheck {
             try settings.save(next, replacing: current, keys: [.compatible: ""])
             _ = try await service.convert(spelling: spelling, before: "", after: "", candidates: candidates)
             try MockAI.checkThinking(deepSeekDisabled: deepSeek, openAIDisabled: openAI)
+            // OpenAI reasoning models reject sampling parameters; every other route converts deterministically.
+            precondition(MockAI.temperature == (model == "gpt-6.2-astra" ? nil : 0) && MockAI.jsonMode, "转换应使用低 temperature 与 JSON 模式")
+        }
+        do {
+            let current = try settings.configuration()
+            var next = current
+            next.compatible = AIEndpoint(baseURL: "https://generic.invalid/v1", model: "fixed-temperature")
+            try settings.save(next, replacing: current, keys: [.compatible: ""])
+            MockAI.rejectedParameters = ["temperature", "response_format"]
+            defer { MockAI.rejectedParameters = [] }
+            let calls = MockAI.callCount
+            let converted = try await service.convert(spelling: spelling, before: "", after: "", candidates: candidates)
+            precondition(converted == "而且还需要添加智能纠错" && MockAI.callCount == calls + 3 && MockAI.temperature == nil && !MockAI.jsonMode,
+                         "拒绝 temperature 或 JSON 模式的模型应逐个去掉参数后重试")
+            _ = try await service.convert(spelling: spelling, before: "重试后", after: "", candidates: candidates)
+            precondition(MockAI.callCount == calls + 4, "已知不支持的参数不应重复试探")
+        }
+        do {
+            let current = try settings.configuration()
+            var next = current
+            next.compatible = AIEndpoint(baseURL: "https://generic.invalid/v1", model: "empty-json")
+            try settings.save(next, replacing: current, keys: [.compatible: ""])
+            MockAI.emptyJSONReplies = 1
+            defer { MockAI.emptyJSONReplies = 0 }
+            let calls = MockAI.callCount
+            let converted = try await service.convert(spelling: spelling, before: "", after: "", candidates: candidates)
+            precondition(converted == "而且还需要添加智能纠错" && MockAI.callCount == calls + 2 && !MockAI.jsonMode && MockAI.temperature == 0,
+                         "JSON 模式返回空内容时应改用普通模式重试")
+            MockAI.reply = "这是解释。"
+            _ = try await service.explain("LGTM", before: "", after: "")
+            precondition(MockAI.parameter("response_format") == nil && MockAI.temperature == 0.2, "纯文本回复不应启用 JSON 模式")
+            MockAI.reply = valid
         }
 
         MockAI.status = 200

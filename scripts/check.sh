@@ -27,7 +27,7 @@ check AICheck Sources/AISettings.swift Sources/AIService.swift Sources/AITextPro
 speech=(Sources/AISettings.swift Sources/AIHTTP.swift Sources/CloudASR.swift Sources/UsageStatistics.swift)
 check CloudASRCheck "${speech[@]}"
 check DictationCheck "${speech[@]}" Sources/DictationSession.swift
-check PinyinEngineCheck Sources/PinyinEngine.swift Sources/NeuralReranker.swift Sources/InputExpansions.swift "${conversion[@]}"
+check PinyinEngineCheck Sources/PinyinEngine.swift Sources/PinyinCorrectionHints.swift Sources/NeuralReranker.swift Sources/InputExpansions.swift "${conversion[@]}"
 check MCPCheck Sources/MCPServer.swift "${conversion[@]}"
 check AppInputModeCheck "${sources[@]}"
 check BrowserFocusCheck Sources/BrowserFocus.swift

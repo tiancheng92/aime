@@ -24,9 +24,32 @@ final class AITextProtection: Sendable {
     private static let url = try! NSRegularExpression(pattern: #"(?i)(?<![A-Za-z0-9_])(?:https?|ftps?|sftp|ssh|postgres(?:ql)?|mysql|redis(?:s)?|mongodb(?:\+srv)?)://[^\s<>`"'，。！？；：、（）【】《》「」]+"#)
     private static let email = try! NSRegularExpression(pattern: #"(?i)[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}"#)
     private static let quotedPath = try! NSRegularExpression(pattern: #"(?:"(?:[A-Za-z]:[\\/]|\\\\|~?/|\.\.?/)[^"\r\n]*"|'(?:[A-Za-z]:[\\/]|\\\\|~?/|\.\.?/)[^'\r\n]*')"#)
-    private static let absolutePath = try! NSRegularExpression(pattern: #"(?<![a-zA-Z0-9])(?:[a-zA-Z]:[\\/]|\\\\|~?/|\.\.?/)(?:[^\s/\\:*?"<>|\x{0060}，。；、！？（）]+[/\\])*[^\s/\\:*?"<>|\x{0060}，。；、！？（）]*"#)
-    private static let relativePath = try! NSRegularExpression(pattern: #"(?<![\w./-])[a-zA-Z0-9_.-]+/(?:[a-zA-Z0-9_.-]+/)*[a-zA-Z0-9_.-]+"#)
-    private static let command = try! NSRegularExpression(pattern: #"(?<![a-zA-Z0-9_])(?:kubectl|git|docker(?:-compose)?|yarn|npm|pnpm|brew|swift|python3?|curl|ssh|sudo|ls|cat|grep|rg|cd|chmod|mkdir|terraform|helm)[ \t]+(?:[A-Za-z0-9_./~:@=+*-]+|'[^'\r\n]*'|"[^"\r\n]*")(?:[ \t]+(?:[A-Za-z0-9_./~:@=+*-]+|'[^'\r\n]*'|"[^"\r\n]*"))*"#)
+    // A bare leading "/" is also Chinese "or" (是/否, 前端/后端, qianduan/houduan): it only starts a path
+    // when followed by ASCII, and right after a word it needs a second segment (打开/Users/test).
+    private static let absolutePath: NSRegularExpression = {
+        let segment = #"[^\s/\\:*?"<>|\x{0060}，。；、！？（）]"#
+        let rest = #"(?:\#(segment)+[/\\])*\#(segment)*"#
+        let explicit = #"(?:[a-zA-Z]:[\\/]|\\\\|~/|\.\.?/)"#
+        let root = #"/(?=[A-Za-z0-9._~-])"#
+        let standalone = #"(?<![^\s"'(\[{<=,:（【「《“‘，：；])"#
+        return try! NSRegularExpression(pattern: #"(?<![a-zA-Z0-9])(?:\#(explicit)\#(rest)|\#(standalone)\#(root)\#(rest)|\#(root)\#(segment)+[/\\]\#(rest))"#)
+    }()
+    // Plain lowercase word pairs (qianduan/houduan, a/b) are prose; require a technical trait.
+    private static let relativePath = try! NSRegularExpression(pattern: #"(?<![\w./-])(?=[a-zA-Z0-9_./-]*?(?:[0-9._A-Z-]|/[a-zA-Z0-9_.-]+/))[a-zA-Z0-9_.-]+/(?:[a-zA-Z0-9_.-]+/)*[a-zA-Z0-9_.-]+"#)
+    // Pinyin typed after a command is a run of plain lowercase words, so plain words only extend the
+    // command when a technical argument (flag, path, digits, quotes…) follows within three words.
+    // A single value right after a flag (`-n staging`) is kept too.
+    private static let command: NSRegularExpression = {
+        let name = #"(?<![a-zA-Z0-9_])(?:kubectl|git|docker(?:-compose)?|yarn|npm|pnpm|brew|swift|python3?|curl|ssh|sudo|ls|cat|grep|rg|cd|chmod|mkdir|terraform|helm)"#
+        let symbol = #"[A-Za-z0-9_./~:@=+*-]"#
+        let technical = #"(?:\#(symbol)*[0-9_./~:@=+*-]\#(symbol)*|'[^'\r\n]*'|"[^"\r\n]*")"#
+        let word = #"[A-Za-z]+(?!\#(symbol))"#
+        let afterFlag = #"(?<=[ \t]-{1,2}[A-Za-z][A-Za-z0-9-]{0,30})"#
+        // Without a technical argument only a well-known subcommand counts (git push, npm install);
+        // `cd jinqu`, `sudo anzhuang` and `curl qingqiu` stay convertible pinyin.
+        let subcommand = #"(?:clone|push|pull|commit|checkout|switch|status|log|diff|add|rebase|merge|fetch|branch|stash|reset|restore|tag|remote|show|init|run|build|test|install|uninstall|upgrade|update|exec|ps|images|logs|get|describe|apply|delete|create|edit|rollout|plan|destroy|publish|start|stop|restart|list|info|search|compose|up|down)(?!\#(symbol))"#
+        return try! NSRegularExpression(pattern: "\(name)(?:(?:[ \\t]+\(word)){0,2}[ \\t]+\(technical))+(?:\(afterFlag)[ \\t]+\(word))?|\(name)[ \\t]+(?:\(technical)|\(subcommand))")
+    }()
     private static let identifierWithUnderscore = try! NSRegularExpression(pattern: #"\b[a-zA-Z][a-zA-Z0-9]*(?:_[a-zA-Z0-9]+)+\b"#)
     private static let patterns = [fencedCode, inlineCode, url, email, quotedPath, absolutePath, relativePath, command, identifierWithUnderscore]
 
@@ -37,8 +60,10 @@ final class AITextProtection: Sendable {
             var offset = 0
             let boundaries = adjacent.dropLast().map { part in offset += part.utf16.count; return offset }
             // A selection may start halfway through a URL, a quoted value or a private key.
-            // Avoid sending disconnected fragments of a token whose extent crosses fields.
-            for rule in [Self.keyBlock, Self.keyBoundary] + Self.credentials + Self.patterns {
+            // Avoid sending disconnected fragments of a token whose extent crosses fields. Commands are
+            // exempt: they hold no secrets, each field still masks its own part, and pinyin typed right
+            // after `git clone ` would otherwise be refused.
+            for rule in [Self.keyBlock, Self.keyBoundary] + Self.credentials + Self.patterns where rule !== Self.command {
                 if rule.matches(in: combined, range: all).contains(where: { match in
                     boundaries.contains { $0 > match.range.location && $0 < NSMaxRange(match.range) }
                 }) { throw AIError("受保护内容跨越选区边界，请选中完整片段后重试。") }

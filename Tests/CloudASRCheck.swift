@@ -125,7 +125,9 @@ enum CloudASRCheck {
         for (address, expected, key) in [
             (gateway + "/", gateway + "/models", "compatible-test"),
             (gateway + "/chat/completions", gateway + "/models", "rotated-test"),
-            ("https://api.deepseek.com", "https://api.deepseek.com/models", "deepseek-test")
+            ("https://api.deepseek.com", "https://api.deepseek.com/models", "deepseek-test"),
+            ("https://openrouter.ai/api/v1", "https://openrouter.ai/api/v1/models/user", "openrouter-test"),
+            ("https://openrouter.ai/api/v1/chat/completions", "https://openrouter.ai/api/v1/models/user", "openrouter-chat-test")
         ] {
             MockASR.expectedURL = expected
             MockASR.reply = { mock in

@@ -4,7 +4,10 @@ extension AIEndpoint {
     func models(apiKey: String, session: URLSession = AIHTTP.defaultSession) async throws -> [String] {
         guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AIError("请先填写 API Key。") }
         guard apiKey.rangeOfCharacter(from: .controlCharacters) == nil else { throw AIError("API Key 中含有无效字符。") }
-        let url = try requestURL().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("models")
+        let base = try requestURL().deletingLastPathComponent().deletingLastPathComponent()
+        let url = changedOrigin(from: AIEndpoint(baseURL: "https://openrouter.ai"))
+            ? base.appendingPathComponent("models")
+            : base.appendingPathComponent("models").appendingPathComponent("user")
         return try await AIHTTP.models(at: url, key: apiKey, outputModality: "text", service: "文本模型目录", session: session)
     }
 }

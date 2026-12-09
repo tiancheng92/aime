@@ -57,7 +57,20 @@ cp -c "$cache/wanxiang-lts-zh-hans.gram" "$data/wanxiang-lts-zh-hans.gram" 2>/de
 for file in default.yaml key_bindings.yaml punctuation.yaml symbols.yaml; do
     cp "$schemas/$file" "$data/"
 done
-python3 -B "$root/scripts/prepare-wanxiang-dicts.py" "$cache/wanxiang-base-$wanxiang_version.zip" "$data/cn_dicts" "$data/syllables.txt"
+readings_key=$(shasum -a 256 "$cache/wanxiang-base-$wanxiang_version.zip" "$root/scripts/prepare-wanxiang-dicts.py" | shasum -a 256 | cut -d' ' -f1)
+readings_db="$cache/pinyin-readings-$readings_key.sqlite3"
+if [[ -s "$readings_db" ]]; then
+    python3 -B "$root/scripts/prepare-wanxiang-dicts.py" "$cache/wanxiang-base-$wanxiang_version.zip" "$data/cn_dicts" "$data/syllables.txt"
+else
+    # BSD mktemp only randomizes trailing X's; a fixed name would block every build after one failure.
+    readings_tmp=$(mktemp "$cache/pinyin-readings.XXXXXXXX")
+    if ! python3 -B "$root/scripts/prepare-wanxiang-dicts.py" "$cache/wanxiang-base-$wanxiang_version.zip" "$data/cn_dicts" "$data/syllables.txt" "$readings_tmp"; then
+        rm -f "$readings_tmp"
+        exit 1
+    fi
+    mv "$readings_tmp" "$readings_db"
+fi
+cp "$readings_db" "$data/pinyin-readings.sqlite3"
 cp -R "$root/Engine/Licenses" "$app/Contents/Resources/."
 cp "$root/Engine/"*.custom.yaml "$data/"
 cp "$root/Engine/ai_pinyin_wanxiang."{dict,schema}.yaml "$data/"
