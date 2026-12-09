@@ -286,6 +286,29 @@ enum TrialCheck {
         type(kVK_Space, " ")
         precondition(!editor.hasMarkedText() && editor.string == "你好", "本地候选未正常上屏，实际为 \(editor.string)")
         precondition(!panel.isVisible, "上屏后候选窗仍然可见")
+
+        // 微软双拼: `;` after a lone initial is the `ing` final; after a complete pair it is punctuation.
+        try lexicon.setScheme(.mspy)
+        editor.string = ""
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        letters("x"); type(kVK_ANSI_Semicolon, ";")
+        precondition(editor.hasMarkedText() && editor.string == "x;", "微软双拼 x; 应留在组合中：\(editor.string)")
+        type(kVK_Space, " ")
+        precondition(!editor.hasMarkedText() && editor.string.count == 1
+                     && editor.string.unicodeScalars.allSatisfy(\.properties.isIdeographic), "x; 应上屏汉字：\(editor.string)")
+        editor.string = ""
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        letters("nihk"); type(kVK_ANSI_Semicolon, ";")
+        precondition(!editor.hasMarkedText() && editor.string == "你好；", "完整双拼后的分号应是标点：\(editor.string)")
+        try lexicon.setScheme(.flypy)
+        editor.string = ""
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        letters("x"); type(kVK_ANSI_Semicolon, ";")
+        precondition(editor.string == "西；" || editor.string.hasSuffix("；"), "小鹤双拼中分号应是标点：\(editor.string)")
+        try lexicon.setScheme(.quanpin)
+        // Later checks continue from the 你好 committed above.
+        editor.string = "你好"
+        editor.setSelectedRange(NSRange(location: 2, length: 0))
         let external = NSRect(x: -1440, y: 36, width: 1440, height: 830)
         let outside = NSRect(x: -2, y: -300, width: 0, height: 17)
         let clamped = CandidateWindow.frame(for: NSSize(width: 480, height: 32), at: outside, in: external)

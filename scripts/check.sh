@@ -22,7 +22,7 @@ check SettingsCheck Sources/Settings.swift
 check ModeSwitchHotKeyCheck Sources/Settings.swift Sources/ModeSwitchHotKey.swift
 check GestureCheck Sources/Settings.swift Sources/ShortcutGestureRecognizer.swift Sources/CapsLockMapping.swift
 check LoginSelectionCheck Sources/InputSourceSetup.swift
-conversion=(Sources/AIConversion.swift Sources/PinyinLexicon.swift)
+conversion=(Sources/AIConversion.swift Sources/PinyinLexicon.swift Sources/Shuangpin.swift)
 check AICheck Sources/AISettings.swift Sources/AIService.swift Sources/AITextProtection.swift Sources/UsageStatistics.swift "${conversion[@]}"
 speech=(Sources/AISettings.swift Sources/AIHTTP.swift Sources/CloudASR.swift Sources/UsageStatistics.swift)
 check CloudASRCheck "${speech[@]}"

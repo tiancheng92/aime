@@ -19,6 +19,7 @@ struct PinyinDomain: Hashable {
 
 struct PinyinCandidateSettings: Hashable {
     var dictionary: PinyinDictionary = .wanxiang
+    var scheme: PinyinScheme = .quanpin
     var fuzzyMask = 0
     var fuzzyNaturalRank = false
     var domains: Set<PinyinDomain> = []
@@ -32,6 +33,7 @@ struct PinyinCandidateSettings: Hashable {
 
     func matchesConversionSettings(_ other: PinyinCandidateSettings) -> Bool {
         dictionary == other.dictionary
+            && scheme == other.scheme
             && fuzzyMask == other.fuzzyMask
             && fuzzyNaturalRank == other.fuzzyNaturalRank
             && domains == other.domains
@@ -372,13 +374,15 @@ final class PinyinLexicon {
         if let cachedCandidateSettings { return cachedCandidateSettings }
         var result = PinyinCandidateSettings()
         try run("""
-            SELECT name, value FROM pinyin_preferences WHERE name IN ('system_dictionary','candidate_page_size','emoji_enabled','fuzzy_natural_rank','neural_rerank_enabled','pinyin_correction_hint_enabled')
+            SELECT name, value FROM pinyin_preferences WHERE name IN ('system_dictionary','input_scheme','candidate_page_size','emoji_enabled','fuzzy_natural_rank','neural_rerank_enabled','pinyin_correction_hint_enabled')
             UNION ALL SELECT 'option', name FROM pinyin_options WHERE enabled=1
             """) { row in
             let key = String(cString: sqlite3_column_text(row, 0))
             let value = String(cString: sqlite3_column_text(row, 1))
             if key == "system_dictionary" {
                 result.dictionary = PinyinDictionary(rawValue: value) ?? .wanxiang
+            } else if key == "input_scheme" {
+                result.scheme = PinyinScheme(rawValue: value) ?? .quanpin
             } else if key == "candidate_page_size" {
                 if let count = Int(value), (1...9).contains(count) { result.pageSize = count }
             } else if key == "emoji_enabled" {
@@ -435,6 +439,11 @@ final class PinyinLexicon {
 
     func setDictionary(_ dictionary: PinyinDictionary) throws {
         try setPreference("system_dictionary", dictionary.rawValue)
+        notify(.pinyinCandidateSettingsChanged)
+    }
+
+    func setScheme(_ scheme: PinyinScheme) throws {
+        try setPreference("input_scheme", scheme.rawValue)
         notify(.pinyinCandidateSettingsChanged)
     }
 
@@ -1015,6 +1024,76 @@ final class PinyinLexicon {
             try? run("ROLLBACK")
             throw error
         }
+    }
+
+    /// One-time repair for entries learned before personal codes came from the entry itself: older builds
+    /// stored the keystrokes (`went` for 问题, `shuangping` for 双拼). `standardCode(code, term)` returns the
+    /// entry's code, or nil to keep the row. Colliding rows merge their counts; pending words that become
+    /// system words are dropped, and merged pending words reaching the learning threshold are promoted.
+    @discardableResult
+    func normalizePersonalCodes(_ standardCode: (_ code: String, _ term: String) -> String?) throws -> Int {
+        var done = false
+        try run("SELECT 1 FROM pinyin_preferences WHERE name='personal_codes_normalized' AND value='1'") { _ in done = true }
+        guard !done else { return 0 }
+        func rows(_ sql: String) throws -> [(code: String, term: String, count: Int)] {
+            var result = [(code: String, term: String, count: Int)]()
+            try run(sql) { row in
+                result.append((String(cString: sqlite3_column_text(row, 0)), String(cString: sqlite3_column_text(row, 1)),
+                               Int(sqlite3_column_int64(row, 2))))
+            }
+            return result
+        }
+        var changed = 0
+        try run("BEGIN IMMEDIATE")
+        do {
+            for row in try rows("SELECT code, term, uses FROM pinyin_words") where row.term.count >= 2 {
+                guard let code = standardCode(row.code, row.term), code != row.code else { continue }
+                try run("""
+                    INSERT INTO pinyin_words(code, term, uses) VALUES(?, ?, ?)
+                    ON CONFLICT(code, term) DO UPDATE SET uses=uses+excluded.uses
+                    """, [code, row.term, String(row.count)])
+                try run("DELETE FROM pinyin_words WHERE code=? AND term=?", [row.code, row.term])
+                changed += 1
+            }
+            for row in try rows("SELECT code, term, confirmations FROM pinyin_word_confirmations") {
+                guard row.term.count >= 2 else {
+                    try run("DELETE FROM pinyin_word_confirmations WHERE code=? AND term=?", [row.code, row.term])
+                    changed += 1
+                    continue
+                }
+                guard let code = standardCode(row.code, row.term), code != row.code else { continue }
+                try run("""
+                    INSERT INTO pinyin_word_confirmations(code, term, confirmations) VALUES(?, ?, ?)
+                    ON CONFLICT(code, term) DO UPDATE SET confirmations=confirmations+excluded.confirmations
+                    """, [code, row.term, String(row.count)])
+                try run("DELETE FROM pinyin_word_confirmations WHERE code=? AND term=?", [row.code, row.term])
+                changed += 1
+            }
+            for row in try rows("SELECT code, term, confirmations FROM pinyin_word_confirmations") {
+                var known = false
+                try run("SELECT 1 FROM pinyin_words WHERE code=? AND term=?", [row.code, row.term]) { _ in known = true }
+                if !known, let systemWords {
+                    try run("SELECT 1 FROM system_words WHERE code=? AND term=? AND (dictionaries & 2) != 0 LIMIT 1",
+                            [row.code, row.term], on: systemWords) { _ in known = true }
+                }
+                if !known, row.count >= (try learningThreshold()) {
+                    try run("INSERT INTO pinyin_words(code, term) VALUES(?, ?) ON CONFLICT(code, term) DO NOTHING",
+                            [row.code, row.term])
+                    known = true
+                }
+                if known {
+                    try run("DELETE FROM pinyin_word_confirmations WHERE code=? AND term=?", [row.code, row.term])
+                    changed += 1
+                }
+            }
+            try setPreference("personal_codes_normalized", "1")
+            try run("COMMIT")
+        } catch {
+            try? run("ROLLBACK")
+            throw error
+        }
+        if changed > 0 { notify(.pinyinCandidateSettingsChanged) }
+        return changed
     }
 
     func recordAICorrection(candidate: AITextCandidate, edited: String) throws {

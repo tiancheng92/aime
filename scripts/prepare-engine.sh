@@ -71,6 +71,8 @@ else
     mv "$readings_tmp" "$readings_db"
 fi
 cp "$readings_db" "$data/pinyin-readings.sqlite3"
+# Shuangpin layouts reuse Wanxiang's own spelling algebra over the same dictionary and user dictionary.
+python3 -B "$root/scripts/prepare-shuangpin.py" "$cache/wanxiang-base-$wanxiang_version.zip" "$data/syllables.txt" "$data"
 cp -R "$root/Engine/Licenses" "$app/Contents/Resources/."
 cp "$root/Engine/"*.custom.yaml "$data/"
 cp "$root/Engine/ai_pinyin_wanxiang."{dict,schema}.yaml "$data/"
@@ -93,6 +95,10 @@ test -s "$data/build/melt_eng.prism.bin"
 test -s "$data/build/radical_pinyin.schema.yaml"
 test -s "$data/build/radical_pinyin.table.bin"
 test -s "$data/build/radical_pinyin.prism.bin"
+for layout in flypy mspy sogou; do
+    test -s "$data/build/ai_shuangpin_$layout.schema.yaml"
+    test -s "$data/build/ai_shuangpin_$layout.prism.bin"
+done
 # Index all compiled system words for auto-learning deduplication.
 word_key=$(cd "$data" && shasum -a 256 ai_pinyin_wanxiang.dict.yaml cn_dicts/*.dict.yaml \
     "$root/Engine/index-system-words.c" "$cache/librime.tar.bz2" | shasum -a 256 | cut -d' ' -f1)
@@ -107,7 +113,7 @@ if [[ ! -s "$word_index" ]]; then
 fi
 cp "$word_index" "$data/system-words.sqlite3"
 # Shared tables and source schemas determine which user-compiled fuzzy prisms are reusable.
-(cd "$data" && shasum -a 256 ai_pinyin_wanxiang.*.yaml cn_dicts/*.dict.yaml build/ai_pinyin_wanxiang.table.bin build/ai_pinyin_wanxiang.prism.bin wanxiang-lts-zh-hans.gram) \
+(cd "$data" && shasum -a 256 ai_pinyin_wanxiang.*.yaml ai_shuangpin_*.schema.yaml shuangpin-*.algebra cn_dicts/*.dict.yaml build/ai_pinyin_wanxiang.table.bin build/ai_pinyin_wanxiang.prism.bin wanxiang-lts-zh-hans.gram) \
     | shasum -a 256 | cut -c1-20 >"$data/fuzzy-version-wanxiang"
 # Bundle Zhiyi zhen-feather-1127 word-choice CoreML reranker (Apache-2.0, runs on Apple Silicon ANE/GPU).
 zhiyi_commit=bdc47101727eb486fec256b5d9b95a1be4134c32

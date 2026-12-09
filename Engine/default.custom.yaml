@@ -1,4 +1,7 @@
 patch:
   schema_list:
     - schema: ai_pinyin_wanxiang
+    - schema: ai_shuangpin_flypy
+    - schema: ai_shuangpin_mspy
+    - schema: ai_shuangpin_sogou
     - schema: radical_pinyin

@@ -21,6 +21,8 @@ final class PinyinSettingsPane: NSObject {
     private lazy var openAccessSettings = NSButton(title: "打开系统设置", target: self, action: #selector(openAccessibilitySettings))
     private let message = NSTextField(wrappingLabelWithString: "")
     private let dictionaryMenu = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let schemeMenu = NSPopUpButton(frame: .zero, pullsDown: false)
+    private var savedScheme = PinyinScheme.quanpin
     private let pageSizeMenu = NSPopUpButton(frame: .zero, pullsDown: false)
     private lazy var emojiToggle = NSButton(checkboxWithTitle: "Emoji 词库", target: self, action: #selector(changeEmoji))
     private lazy var correctionHintToggle = NSButton(checkboxWithTitle: "拼错时提示正确拼音", target: self, action: #selector(changeCorrectionHint))
@@ -148,6 +150,15 @@ final class PinyinSettingsPane: NSObject {
         dictionaryMenu.target = self
         dictionaryMenu.action = #selector(changeDictionary)
         let dictRow = SettingsLayout.row(title: "系统词库", control: dictionaryMenu)
+        schemeMenu.setAccessibilityLabel("输入方案")
+        for scheme in PinyinScheme.allCases {
+            schemeMenu.addItem(withTitle: scheme.title)
+            schemeMenu.lastItem?.representedObject = scheme.rawValue
+        }
+        schemeMenu.target = self
+        schemeMenu.action = #selector(changeScheme)
+        schemeMenu.toolTip = "双拼与全拼共用系统词库、用户词频和个人词库。双拼下 V/U 快捷输入与日期缩写自动关闭，按键顺序打反（如小鹤 inhc）会自动纠正。"
+        let schemeRow = SettingsLayout.row(title: "输入方案", subtitle: "双拼与全拼共用词库和个人词库。", control: schemeMenu)
 
         let domainTitle = NSTextField(labelWithString: "专业词库")
         domainTitle.font = .systemFont(ofSize: NSFont.systemFontSize)
@@ -179,7 +190,7 @@ final class PinyinSettingsPane: NSObject {
         let correctionRow = NSStackView(views: [correctionHintToggle, correctionHintCaption])
         correctionRow.alignment = .firstBaseline
         correctionRow.spacing = 8
-        SettingsLayout.group("词库", symbol: "book.closed", in: content, rows: [dictRow, emojiRow, correctionRow, domainsBlock],
+        SettingsLayout.group("词库", symbol: "book.closed", in: content, rows: [schemeRow, dictRow, emojiRow, correctionRow, domainsBlock],
                              trailing: neuralRerankToggle, rowSpacing: 6, paddingV: 7, spacingAfter: 8)
 
         let options = NSGridView()
@@ -368,6 +379,8 @@ final class PinyinSettingsPane: NSObject {
             store = connection
             savedDictionary = settings.dictionary
             dictionaryMenu.selectItem(withTitle: savedDictionary.title)
+            savedScheme = settings.scheme
+            schemeMenu.selectItem(withTitle: savedScheme.title)
             loadDomainList(connection.availableDomains)
             for (domain, box) in zip(displayedDomains, domainBoxes) {
                 box.state = settings.domains.contains(domain) ? .on : .off
@@ -381,6 +394,7 @@ final class PinyinSettingsPane: NSObject {
         }
         (boxes + domainBoxes).forEach { $0.isEnabled = store != nil }
         dictionaryMenu.isEnabled = store != nil
+        schemeMenu.isEnabled = store != nil
         pairToggle.isEnabled = store != nil
         inputStatus.stringValue = store == nil ? message.stringValue : ""
         pageSizeMenu.isEnabled = store != nil
@@ -468,7 +482,7 @@ final class PinyinSettingsPane: NSObject {
 
     private func prepareSavedSettings(in store: PinyinLexicon, message saved: String) {
         let ready = (try? store.candidateSettings()).map {
-            PinyinEngine.prepareFuzzy(mask: $0.fuzzyMask, dictionary: $0.dictionary)
+            PinyinEngine.prepareFuzzy(mask: $0.fuzzyMask, dictionary: $0.dictionary, scheme: $0.scheme)
         } ?? false
         if !busy && pendingPreview == nil {
             message.stringValue = ready ? saved + "。" : saved + "，将在输入时重试加载。"
@@ -484,6 +498,19 @@ final class PinyinSettingsPane: NSObject {
             prepareSavedSettings(in: store, message: "已保存系统词库设置")
         } catch {
             dictionaryMenu.selectItem(withTitle: savedDictionary.title)
+            message.stringValue = error.localizedDescription
+        }
+    }
+
+    @objc private func changeScheme() {
+        guard let store, let rawValue = schemeMenu.selectedItem?.representedObject as? String,
+              let scheme = PinyinScheme(rawValue: rawValue) else { return }
+        do {
+            try store.setScheme(scheme)
+            savedScheme = scheme
+            prepareSavedSettings(in: store, message: "已切换为\(scheme.title)")
+        } catch {
+            schemeMenu.selectItem(withTitle: savedScheme.title)
             message.stringValue = error.localizedDescription
         }
     }

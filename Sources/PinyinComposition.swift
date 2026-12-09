@@ -24,7 +24,8 @@ final class PinyinComposition {
     private var page = 0
     private var selectedSlot = 0
     private var expanded = false
-    private var inVMode: Bool { segments.isEmpty && InputExpansions.isVModeInput(spelling) }
+    /// In shuangpin `v` is an initial (小鹤 zh), so the full-pinyin V calculator mode is off.
+    private var inVMode: Bool { segments.isEmpty && !engine.scheme.isShuangpin && InputExpansions.isVModeInput(spelling) }
     private var pageWords: ArraySlice<String> {
         expanded ? words[...] : words.dropFirst(page).prefix(engine.candidateSettings.pageSize)
     }
@@ -147,7 +148,7 @@ final class PinyinComposition {
                 $0.properties.generalCategory != .control && $0.properties.generalCategory != .privateUse
             }
         let noModifiers = event.modifierFlags.intersection([.control, .command, .option, .shift]).isEmpty
-        if !english, !recording, !actionMenu.isVisible, segments.isEmpty, caret > 0,
+        if !english, !recording, !actionMenu.isVisible, segments.isEmpty, caret > 0, !engine.scheme.isShuangpin,
            event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
            InputExpansions.acceptsVModeCharacter(keyText, currentSpelling: spelling) {
             spelling.insert(contentsOf: keyText, at: spelling.index(spelling.startIndex, offsetBy: caret))
@@ -267,7 +268,7 @@ final class PinyinComposition {
             return false
         }
         let text = event.characters ?? ""
-        if isLetter(text) || (text == "'" && !spelling.isEmpty) {
+        if isLetter(text) || (text == "'" && !spelling.isEmpty) || completesShuangpinPair(text) {
             if spelling.isEmpty, target.allowsAssistance { compositionOrigin = target.selection.location }
             // Some IMK clients expose the insertion point only before the first marked text.
             if spelling.isEmpty, target.allowsAssistance {
@@ -367,6 +368,14 @@ final class PinyinComposition {
         if punctuationTail != nil, plainText { finish(keyText, target); return true }
         if punctuationTail != nil { flushTail(in: target, preserveSelection: true) }
         return false
+    }
+
+    /// 微软/搜狗双拼 put the `ing` final on `;`: after a lone initial key it is a letter, otherwise punctuation.
+    private func completesShuangpinPair(_ text: String) -> Bool {
+        guard text == ";", engine.scheme.usesSemicolon, caret > 0 else { return false }
+        let head = spelling.prefix(caret)
+        let pending = head.reversed().prefix { $0 != "'" }
+        return pending.allSatisfy({ $0.isLowercase || $0 == ";" }) && pending.count % 2 == 1
     }
 
     private func isLetter(_ text: String) -> Bool {
@@ -839,7 +848,8 @@ private extension PinyinComposition {
             do {
                 let initial = self.initialContext?.anchor
                 self.contextLog.debug("initialSelection=\(initial?.selection.location ?? -1),\(initial?.selection.length ?? -1) initialMark=\(initial?.marked.location ?? -1),\(initial?.marked.length ?? -1) initialBefore=\(initial?.before.utf16.count ?? -1) initialAfter=\(initial?.after.utf16.count ?? -1) selection=\(snapshot.selection.location),\(snapshot.selection.length) mark=\(snapshot.marked.location),\(snapshot.marked.length) before=\(snapshot.before.utf16.count) after=\(snapshot.after.utf16.count)")
-                let selected = try await self.service.convert(spelling: self.spelling,
+                // AI only understands full pinyin; shuangpin keys are decoded first.
+                let selected = try await self.service.convert(spelling: self.engine.fullPinyin(for: self.spelling),
                                                               before: snapshot.before + self.converted,
                                                               after: snapshot.after, candidates: candidates,
                                                               fuzzyGroups: self.engine.candidateFuzzyGroups)

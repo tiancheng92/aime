@@ -57,6 +57,109 @@ final class PinyinCorrectionHints {
         return isCompletion(Array(coveredInput.utf8), chars: Array(word), fuzzyMask: 0) ? nil : hint
     }
 
+    /// Toneless full-pinyin syllables for `word`, one per Han character, taken from the entry itself rather
+    /// than from keystrokes. Dictionary phrases are matched longest-first (重排模型 → 重排 chóng pái + 模型);
+    /// the database omits phrases equal to their per-character composition, so the rest compose each
+    /// character's most common reading. `typedCode` (letters the user spelled) only settles polyphonic
+    /// characters outside known phrases, and only when the whole code is a valid reading of the word.
+    func standardSyllables(for word: String, typedCode: String? = nil) -> [String]? {
+        let chars = Array(word.filter { $0 != "·" })
+        guard !chars.isEmpty, chars.allSatisfy({ $0.unicodeScalars.allSatisfy(\.properties.isIdeographic) }),
+              openIfNeeded() else { return nil }
+        let perChar = chars.map { charReadings(for: $0) }
+        guard perChar.allSatisfy({ !$0.isEmpty }) else { return nil }
+        var result = perChar.map { $0[0].codes[0] }
+        var inPhrase = Array(repeating: false, count: chars.count)
+        var start = 0
+        while start < chars.count {
+            var end = min(chars.count, start + Self.maxWordLength)
+            while end >= start + 2 {
+                if let best = wordReadings(for: String(chars[start..<end])).first(where: { $0.codes.count == end - start }) {
+                    result.replaceSubrange(start..<end, with: best.codes)
+                    for index in start..<end { inPhrase[index] = true }
+                    break
+                }
+                end -= 1
+            }
+            start = end >= start + 2 ? end : start + 1
+        }
+        guard let typedCode, let typed = Self.align(Array(typedCode.utf8), readings: perChar) else { return result }
+        // Outside phrases any valid reading the user typed stands. Inside, it stands only when some dictionary
+        // phrase around that character lists it: 卡住了 typed `ka zhu le` keeps kǎ (卡住 has kǎ zhù), while
+        // 重做 typed `zhong zuo` becomes chóng zuò.
+        for index in chars.indices where typed[index] != result[index] {
+            guard inPhrase[index] else {
+                result[index] = typed[index]
+                continue
+            }
+            outer: for lower in max(0, index - Self.maxWordLength + 1)...index {
+                for upper in max(lower + 2, index + 1)...min(chars.count, lower + Self.maxWordLength) where upper > index {
+                    let span = Array(typed[lower..<upper])
+                    if wordReadings(for: String(chars[lower..<upper])).contains(where: { $0.codes == span }) {
+                        result[index] = typed[index]
+                        break outer
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    /// Full-pinyin code for a personal entry: Han runs use `standardSyllables`, ASCII letter runs are
+    /// lowercased (iPhone手机 → iphoneshouji). Nil when the entry holds anything else (digits, punctuation).
+    func standardCode(for word: String, typedCode: String? = nil) -> String? {
+        if let syllables = standardSyllables(for: word, typedCode: typedCode) { return syllables.joined() }
+        var code = "", han = ""
+        for ch in word {
+            if ch == "·" || ch.unicodeScalars.allSatisfy(\.properties.isIdeographic) {
+                han.append(ch)
+                continue
+            }
+            guard ch.isASCII, ch.isLetter else { return nil }
+            if !han.isEmpty {
+                guard let syllables = standardSyllables(for: han) else { return nil }
+                code += syllables.joined()
+                han = ""
+            }
+            code += ch.lowercased()
+        }
+        if !han.isEmpty {
+            guard let syllables = standardSyllables(for: han) else { return nil }
+            code += syllables.joined()
+        }
+        return code.isEmpty || code == word.lowercased() ? nil : code
+    }
+
+    /// Splits `input` into one reading per character, or nil when no split uses only valid readings.
+    private static func align(_ input: [UInt8], readings: [[Reading]]) -> [String]? {
+        var chosen = [String]()
+        func search(_ position: Int, _ index: Int) -> Bool {
+            if index == readings.count { return position == input.count }
+            for reading in readings[index] {
+                let code = Array(reading.codes[0].utf8)
+                guard position + code.count <= input.count, Array(input[position..<position + code.count]) == code else { continue }
+                chosen.append(reading.codes[0])
+                if search(position + code.count, index + 1) { return true }
+                chosen.removeLast()
+            }
+            return false
+        }
+        return search(0, 0) ? chosen : nil
+    }
+
+    /// The tone-marked reading of `word` that best fits `coveredInput`, whether or not the input matches it.
+    /// Used when the keystrokes were already corrected upstream (a shuangpin key-order slip).
+    func standardReading(for word: String, coveredInput: String, fuzzyMask: Int) -> String? {
+        let chars = Array(word)
+        guard !chars.isEmpty, chars.count <= Self.maxWordLength,
+              word.unicodeScalars.allSatisfy(\.properties.isIdeographic), openIfNeeded() else { return nil }
+        if chars.count == 1 { return bestReading(from: charReadings(for: chars[0]), for: coveredInput, fuzzyMask: fuzzyMask)?.toned }
+        let direct = wordReadings(for: word)
+        if !direct.isEmpty { return bestReading(from: direct, for: coveredInput, fuzzyMask: fuzzyMask)?.toned }
+        let segments = segmentReadings(for: chars)
+        return segments.isEmpty ? nil : bestComposedToned(from: segments, for: coveredInput, fuzzyMask: fuzzyMask)
+    }
+
     private func mismatchHint(for word: String, coveredInput: String, fuzzyMask: Int) -> String? {
         guard !coveredInput.isEmpty,
               coveredInput.utf8.allSatisfy({ (97...122).contains($0) }) else { return nil }
@@ -160,6 +263,9 @@ final class PinyinCorrectionHints {
     }
 
     // MARK: - Database Access
+
+    /// Whether the readings database could be opened.
+    var isAvailable: Bool { openIfNeeded() }
 
     private func openIfNeeded() -> Bool {
         if opened { return db != nil }

@@ -16,6 +16,11 @@ private extension PinyinDictionary {
     }
 }
 
+private extension PinyinCandidateSettings {
+    /// The compiled Rime schema for this dictionary and keyboard scheme (before fuzzy rules).
+    var baseSchema: String { scheme.shuangpinSchema ?? dictionary.schema }
+}
+
 /// One instance per input session. All calls run on the input method's main thread.
 final class PinyinEngine {
     private enum Candidate {
@@ -36,38 +41,86 @@ final class PinyinEngine {
     private var displayed = [Candidate]()
     private(set) var candidateAnnotations = [String?]()
     private var activeDictionary: PinyinDictionary?
+    private var activeBaseSchema = ""
     private var activeSchema = ""
     private(set) var maxLocalCandidateLength = 0
     private(set) var candidateSettings = PinyinCandidateSettings()
     var currentSettings: PinyinCandidateSettings? { try? lexicon?.candidateSettings() }
     var settingsDatabaseURL: URL? { lexicon?.databaseURL }
     var candidateFuzzyGroups: [String] { candidateSettings.fuzzyGroups }
+    /// The keyboard scheme in effect, read fresh so key handling follows the settings window at once.
+    var scheme: PinyinScheme { currentSettings?.scheme ?? candidateSettings.scheme }
+    /// Decoder for the scheme of the current candidate pass; nil in full pinyin.
+    private var decoder: ShuangpinDecoder? { ShuangpinDecoder.shared(candidateSettings.scheme, resources: Self.resourceRoot) }
 
-    /// Called once after a host commit. Keep original spelling boundaries out of the personal lookup key.
+    /// Full-pinyin code for personal and professional word lookups: the input without separators, or in
+    /// shuangpin its decoded reading. Empty while a shuangpin syllable is half typed or the keys are invalid.
+    private func lookupCode(for input: String) -> String {
+        guard candidateSettings.scheme.isShuangpin else { return input.lowercased().replacingOccurrences(of: "'", with: "") }
+        guard let decoded = decoder?.decode(input), decoded.isComplete else { return "" }
+        return decoded.pinyin
+    }
+
+    /// Full-pinyin spelling of raw keystrokes for consumers that only read full pinyin (the AI model,
+    /// the reranker, personal words). Full-pinyin input is returned unchanged.
+    func fullPinyin(for input: String) -> String {
+        guard scheme.isShuangpin else { return input }
+        return ShuangpinDecoder.shared(scheme, resources: Self.resourceRoot)?.pinyin(for: input) ?? input
+    }
+
+    /// Called once after a host commit. The personal code comes from the entry's own reading, not from the
+    /// keystrokes: half-typed (`nih`), abbreviated, key-order-slipped or shuangpin input all store the same
+    /// full-pinyin code, so a word learned in one keyboard scheme is typed the same way in every other.
     func recordConfirmedWord(spelling: String, text: String) {
-        let code = spelling.lowercased().replacingOccurrences(of: "'", with: "")
         guard text.count >= 2,
-              !code.isEmpty, code.utf8.allSatisfy({ (97...122).contains($0) }),
               text.unicodeScalars.contains(where: { $0.properties.isIdeographic }),
               text.unicodeScalars.allSatisfy({
                   CharacterSet.alphanumerics.contains($0) || $0 == "·" || $0 == "-"
               }) else { return }
 
+        // What the user spelled, as full pinyin. Only used to settle polyphonic characters and for mixed words.
+        var typed = spelling
+        if scheme.isShuangpin {
+            let decoded = ShuangpinDecoder.shared(scheme, resources: Self.resourceRoot)?.decode(spelling)
+            typed = decoded?.isComplete == true ? decoded!.pinyin : ""
+        }
+        let typedCode = typed.lowercased().replacingOccurrences(of: "'", with: "")
+        let typedIsPinyin = !typedCode.isEmpty && typedCode.utf8.allSatisfy({ (97...122).contains($0) })
+
         let fuzzyMask = currentSettings?.fuzzyMask ?? candidateSettings.fuzzyMask
         var alternateCodes = [String]()
+        let code: String
         let pureHan = text.unicodeScalars.allSatisfy { $0.properties.isIdeographic || $0 == "·" }
         if pureHan {
             let hanCount = text.unicodeScalars.filter(\.properties.isIdeographic).count
             guard hanCount >= 2 else { return }
-            let fuzzyMap = fuzzyMask != 0 ? Self.fuzzySyllableMap(mask: fuzzyMask) : [:]
-            guard let segmented = Self.segmentCompleteSyllables(code, expectedCount: hanCount, fuzzyMap: fuzzyMap, mask: fuzzyMask) else {
-                return
-            }
+            let typedSyllables = typedIsPinyin
+                ? Self.segmentCompleteSyllables(typedCode, expectedCount: hanCount, fuzzyMap: [:], mask: 0) : nil
+            // Without the readings database, fall back to a complete typed spelling.
+            guard let syllables = correctionHints?.standardSyllables(for: text, typedCode: typedIsPinyin ? typedCode : nil)
+                    ?? typedSyllables else { return }
+            code = syllables.joined()
             if fuzzyMask != 0 {
-                alternateCodes = Self.fuzzyAlternateCodes(for: segmented, fuzzyMap: fuzzyMap, mask: fuzzyMask, limit: 64)
+                alternateCodes = Self.fuzzyAlternateCodes(for: syllables, fuzzyMap: Self.fuzzySyllableMap(mask: fuzzyMask),
+                                                          mask: fuzzyMask, limit: 64)
+            }
+        } else {
+            // Mixed words such as iPhone手机: Han runs from readings, Latin runs as written.
+            if let standard = correctionHints?.standardCode(for: text) {
+                code = standard
+            } else {
+                guard typedIsPinyin else { return }
+                code = typedCode
             }
         }
         try? lexicon?.recordNewWord(PinyinWord(text: text, code: code), alternateCodes: alternateCodes)
+    }
+
+    /// Full-pinyin personal code for `term`; `typedCode` only settles polyphonic characters.
+    static func entryCode(for term: String, typedCode: String?, hints: PinyinCorrectionHints) -> String? {
+        guard term.unicodeScalars.contains(where: { $0.properties.isIdeographic }) else { return nil }
+        if let syllables = hints.standardSyllables(for: term, typedCode: typedCode) { return syllables.joined() }
+        return hints.standardCode(for: term)
     }
 
     private static let fuzzySyllableMaps = OSAllocatedUnfairLock<[Int: [String: [String]]]>(initialState: [:])
@@ -151,6 +204,7 @@ final class PinyinEngine {
         var syllables = Set<Substring>()
         var missingLetter = Set<String>()
         var emojiFile: URL?
+        var resourceRoot: URL?
         var fuzzyRoot: URL?
         var resourceVersions = [PinyinDictionary: String]()
         var compiledSchemas = [PinyinCandidateSettings: String]()
@@ -172,6 +226,10 @@ final class PinyinEngine {
     private static var emojiFile: URL? {
         get { processState.withLock { $0.emojiFile } }
         set { processState.withLock { $0.emojiFile = newValue } }
+    }
+    private static var resourceRoot: URL? {
+        get { processState.withLock { $0.resourceRoot } }
+        set { processState.withLock { $0.resourceRoot = newValue } }
     }
     private struct RerankerState: Sendable {
         var resources: URL?
@@ -212,18 +270,28 @@ final class PinyinEngine {
         lexicon = try? PinyinLexicon(url: databaseURL ?? userDirectory.appendingPathComponent("settings.sqlite3"),
                                      domainDatabaseURL: resources?.appendingPathComponent("domain-lexicons.sqlite3"))
         correctionHints = resources.map { PinyinCorrectionHints(databaseURL: $0.appendingPathComponent("pinyin-readings.sqlite3")) }
+        if let lexicon, let hints = correctionHints, hints.isAvailable {
+            _ = try? lexicon.normalizePersonalCodes { code, term in Self.entryCode(for: term, typedCode: code, hints: hints) }
+        }
         Self.initialize(resources: resources, userDirectory: userDirectory)
         guard Self.initialized else { return }
         candidateSettings = currentSettings ?? PinyinCandidateSettings()
         if candidateSettings.fuzzyMask != 0 { _ = Self.fuzzySchema(candidateSettings) }
         session = api.create_session()
-        selectDictionary(candidateSettings.dictionary)
+        selectDictionary(candidateSettings)
     }
 
-    private func selectDictionary(_ dictionary: PinyinDictionary) {
-        guard activeDictionary != dictionary, session != 0 else { return }
+    private func selectDictionary(_ settings: PinyinCandidateSettings) {
+        let schema = settings.baseSchema
+        guard activeDictionary != settings.dictionary || activeBaseSchema != schema, session != 0 else { return }
         api.clear_composition(session)
-        activeDictionary = api.select_schema(session, dictionary.schema) != 0 ? dictionary : nil
+        if api.select_schema(session, schema) != 0 {
+            activeDictionary = settings.dictionary
+            activeBaseSchema = schema
+        } else {
+            activeDictionary = nil
+            activeBaseSchema = ""
+        }
         guard activeDictionary == .wanxiang, englishSession == 0 else { return }
         let english = api.create_session()
         guard english != 0 else { return }
@@ -261,6 +329,7 @@ final class PinyinEngine {
         }
         ai_rime_initialize(resources.path, userDirectory.path, built.path, staging.path)
         emojiFile = resources.appendingPathComponent("opencc/emoji.txt")
+        resourceRoot = resources
         fuzzyRoot = userDirectory
         for dictionary in PinyinDictionary.allCases {
             resourceVersions[dictionary] = try? String(contentsOf: resources.appendingPathComponent(dictionary.fingerprintFile),
@@ -291,10 +360,10 @@ final class PinyinEngine {
             let inside = input.index(input.startIndex, offsetBy: movingLeft ? caret - 1 : caret)
             while !run.isEmpty {
                 let latin = run.first!.isUppercase
-                var boundary = latin ? Self.latinEnd(in: run) : run.firstIndex(where: { $0.isUppercase }) ?? run.endIndex
+                var boundary = latin ? Self.latinEnd(in: run, shuangpin: decoder) : run.firstIndex(where: { $0.isUppercase }) ?? run.endIndex
                 // Keep a mixed-case name such as OpenAI together.
                 while latin && boundary < run.endIndex && run[boundary].isUppercase {
-                    boundary = Self.latinEnd(in: run[boundary...])
+                    boundary = Self.latinEnd(in: run[boundary...], shuangpin: decoder)
                 }
                 if inside < boundary {
                     if latin { return input.distance(from: input.startIndex, to: movingLeft ? run.startIndex : boundary) }
@@ -311,7 +380,7 @@ final class PinyinEngine {
         // Navigation recomposes the input. Keep candidate indices in their original live sessions.
         if navigationSession == 0 { navigationSession = api.create_session() }
         guard navigationSession != 0 else { return fallback }
-        let schema = Self.fuzzySchema(candidateSettings) ?? candidateSettings.dictionary.schema
+        let schema = Self.fuzzySchema(candidateSettings) ?? candidateSettings.baseSchema
         if schema != navigationSchema {
             guard api.select_schema(navigationSession, schema) != 0 else { return fallback }
             navigationSchema = schema
@@ -329,15 +398,19 @@ final class PinyinEngine {
     func candidates(for input: String, limit: Int, context: String = "") -> [String] {
         candidateAnnotations.removeAll(keepingCapacity: true)
         candidateSettings = currentSettings ?? candidateSettings
-        selectDictionary(candidateSettings.dictionary)
+        selectDictionary(candidateSettings)
         guard limit > 0, !input.isEmpty else {
             displayed.removeAll(keepingCapacity: true)
             maxLocalCandidateLength = 0
             return []
         }
 
+        // In shuangpin v/u are the zh/sh initials and rq/sj/xq are ordinary codes, so the full-pinyin
+        // shortcuts (v calculator, u radical lookup, date words) switch off.
+        let fullPinyinShortcuts = !candidateSettings.scheme.isShuangpin
+
         // V-mode: Chinese numerals, RMB financial uppercase & math calculator.
-        if InputExpansions.isVModeInput(input) {
+        if fullPinyinShortcuts, InputExpansions.isVModeInput(input) {
             let items = Array(InputExpansions.vModeCandidates(for: input).prefix(limit))
             displayed = Array(repeating: .expansion, count: items.count)
             candidateAnnotations = items.map(\.annotation)
@@ -346,7 +419,7 @@ final class PinyinEngine {
         }
 
         // U-mode: Rime radical_pinyin decomposition lookup with Mandarin pinyin annotations.
-        if let radical = radicalCandidates(for: input, limit: limit) {
+        if fullPinyinShortcuts, let radical = radicalCandidates(for: input, limit: limit) {
             return radical
         }
 
@@ -357,7 +430,7 @@ final class PinyinEngine {
         applyCorrectionHints(input: input, words: words, annotations: &annotations)
 
         // Date / time / weekday quick expansions (rq/date, sj/time, xq/week).
-        if let expansion = InputExpansions.dateTimeCandidates(for: input) {
+        if fullPinyinShortcuts, let expansion = InputExpansions.dateTimeCandidates(for: input) {
             var mergedWords = [String]()
             var mergedActions = [Candidate]()
             var mergedAnnotations = [String?]()
@@ -475,11 +548,14 @@ final class PinyinEngine {
               !input.contains(where: \.isUppercase),
               let reranker = Self.neuralReranker() else { return }
 
+        // Zhiyi reads full pinyin; shuangpin keystrokes are decoded first.
+        let spelling = candidateSettings.scheme.isShuangpin ? (decoder?.pinyin(for: input) ?? "") : input
+        guard !spelling.isEmpty else { return }
         let trimmedContext = context.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasContext = !trimmedContext.isEmpty
         // Without preceding context, Wanxiang + Rime userdb already hold exact word frequency and user adaptation;
         // only intervene on longer phrases/sentences where a strong margin exists.
-        if !hasContext && input.count < 10 { return }
+        if !hasContext && spelling.count < 10 { return }
 
         // Only rerank Rime candidates that cover the ENTIRE input (never mix prefixes, personal/domain words, or literals).
         // When fuzzyNaturalRank is off, never let fuzzySession candidates leapfrog exact-pinyin candidates.
@@ -498,7 +574,7 @@ final class PinyinEngine {
             eligibleWords.append(words[index])
         }
         guard eligibleIndices.count >= 2,
-              let logits = reranker.score(context: hasContext ? context : "", spelling: input,
+              let logits = reranker.score(context: hasContext ? context : "", spelling: spelling,
                                           syllables: Self.syllables, candidates: eligibleWords),
               logits.count == eligibleIndices.count else { return }
 
@@ -530,13 +606,14 @@ final class PinyinEngine {
     }
 
     private func applyCorrectionHints(input: String, words: [String], annotations: inout [String?]) {
+        let scheme = candidateSettings.scheme
+        let shuangpin = scheme.isShuangpin ? decoder : nil
         guard candidateSettings.pinyinCorrectionHintEnabled,
               let hints = correctionHints,
-              !words.isEmpty,
-              input.utf8.allSatisfy({ (97...122).contains($0) || $0 == 39 }) else { return }
+              !words.isEmpty, !scheme.isShuangpin || shuangpin != nil,
+              input.utf8.allSatisfy({ (97...122).contains($0) || $0 == 39 || (scheme.usesSemicolon && $0 == 59) }) else { return }
 
-        let cleanInput = input.replacingOccurrences(of: "'", with: "")
-        guard !cleanInput.isEmpty else { return }
+        guard !input.replacingOccurrences(of: "'", with: "").isEmpty else { return }
         let fuzzyMask = candidateSettings.fuzzyMask
 
         for index in words.indices {
@@ -545,31 +622,44 @@ final class PinyinEngine {
             guard !word.isEmpty, word.count <= 8,
                   word.unicodeScalars.allSatisfy(\.properties.isIdeographic) else { continue }
 
-            let covered: String
+            // The keystrokes this candidate converts; separators are kept so shuangpin pairs stay aligned.
+            let coveredRaw: String
             switch displayed[index] {
             case .literal, .emoji, .radical, .expansion:
                 continue
             case .imported:
-                covered = cleanInput
+                coveredRaw = input
             case .segment(let rest):
                 if rest.isEmpty {
-                    covered = cleanInput
+                    coveredRaw = input
                 } else if input.hasSuffix(rest), input.count > rest.count {
-                    covered = String(input.dropLast(rest.count)).replacingOccurrences(of: "'", with: "")
+                    coveredRaw = String(input.dropLast(rest.count))
                 } else {
                     continue
                 }
             case .rime:
                 guard let rest = remainder(after: index) else { continue }
                 if rest.isEmpty {
-                    covered = cleanInput
+                    coveredRaw = input
                 } else if input.hasSuffix(rest), input.count > rest.count {
-                    covered = String(input.dropLast(rest.count)).replacingOccurrences(of: "'", with: "")
+                    coveredRaw = String(input.dropLast(rest.count))
                 } else {
                     continue
                 }
             }
-            annotations[index] = hints.annotation(for: word, coveredInput: covered, fuzzyMask: fuzzyMask)
+            guard let shuangpin else {
+                annotations[index] = hints.annotation(for: word, coveredInput: coveredRaw.replacingOccurrences(of: "'", with: ""),
+                                                      fuzzyMask: fuzzyMask)
+                continue
+            }
+            // Shuangpin is judged on its full-pinyin reading. A pending zero-initial key has no reading yet.
+            guard let decoded = shuangpin.decode(coveredRaw), !decoded.pinyin.isEmpty,
+                  decoded.syllables.last.map({ !$0.partial || !$0.pinyin.isEmpty }) ?? false else { continue }
+            if decoded.hasSwap, decoded.isComplete {
+                annotations[index] = hints.standardReading(for: word, coveredInput: decoded.pinyin, fuzzyMask: fuzzyMask)
+            } else {
+                annotations[index] = hints.annotation(for: word, coveredInput: decoded.pinyin, fuzzyMask: fuzzyMask)
+            }
         }
     }
 
@@ -592,7 +682,9 @@ final class PinyinEngine {
             if case .rime = $0 { return false }
             return true
         }.count
-        let chineseSlots = input.utf8.count <= 2 || Self.syllables.contains(lower[...]) ? candidateSettings.pageSize : 1
+        let oneSyllable = candidateSettings.scheme.isShuangpin ? input.utf8.count <= 2
+            : input.utf8.count <= 2 || Self.syllables.contains(lower[...])
+        let chineseSlots = oneSyllable ? candidateSettings.pageSize : 1
         let split = min(local.count, max(pinned, chineseSlots))
         var words = Array(local.prefix(split)), actions = Array(displayed.prefix(split))
         var seen = Set(words)
@@ -630,13 +722,16 @@ final class PinyinEngine {
 
     private func localCandidates(for input: String, limit: Int) -> [String] {
         let domains = candidateSettings.domains
-        let matches = (try? lexicon?.mixedMatches(in: input, enabled: domains, syllables: Self.syllables)) ?? []
+        // Mixed professional-term matching aligns full-pinyin readings with keystrokes; not in shuangpin.
+        let matches = candidateSettings.scheme.isShuangpin ? []
+            : (try? lexicon?.mixedMatches(in: input, enabled: domains, syllables: Self.syllables)) ?? []
         let mixed = mixedCandidates(for: input, matches: matches, limit: limit)
         // Restore the full composition last. Rime candidate actions refer to its live session.
         let base = baseCandidates(for: input, limit: limit)
         let baseActions = displayed
         guard limit > 0 else { return [] }
-        let terms = (try? lexicon?.domainWords(for: input, enabled: domains, limit: limit)) ?? []
+        let termCode = candidateSettings.scheme.isShuangpin ? lookupCode(for: input) : input
+        let terms = termCode.isEmpty ? [] : (try? lexicon?.domainWords(for: termCode, enabled: domains, limit: limit)) ?? []
         let code = input.lowercased().replacingOccurrences(of: "'", with: "")
         let explicitImports = input.contains(where: { $0.isUppercase })
             ? (try? lexicon?.words(for: code, limit: limit)) ?? [] : []
@@ -726,7 +821,7 @@ final class PinyinEngine {
         var tail = ""
         while !rest.isEmpty {
             if rest.first!.isUppercase {
-                let end = Self.latinEnd(in: rest)
+                let end = Self.latinEnd(in: rest, shuangpin: decoder)
                 prefix += rest[..<end]
                 rest = rest[end...]
             } else {
@@ -771,7 +866,7 @@ final class PinyinEngine {
         return combined
     }
 
-    private static func latinEnd(in text: Substring) -> String.Index {
+    private static func latinEnd(in text: Substring, shuangpin: ShuangpinDecoder? = nil) -> String.Index {
         let capitals = text.prefix(while: { $0.isUppercase })
         let lower = text[capitals.endIndex...].prefix(while: { !$0.isUppercase })
         let word = text[..<lower.endIndex]
@@ -779,20 +874,23 @@ final class PinyinEngine {
 
         // Prefer full syllables, then accept one unambiguous omitted letter within the entire tail.
         // Rime gets the original keystrokes so its partial selections retain exact source offsets.
+        // In shuangpin a syllable is a two-key code and the "omission" is a lone trailing key.
         var omissions = [lower.endIndex: 0]
         for start in lower.indices.reversed() {
             if lower[start] == "'" {
                 omissions[start] = omissions[lower.index(after: start)]
                 continue
             }
-            for last in lower[start...].prefix(6).indices {
+            for last in lower[start...].prefix(shuangpin == nil ? 6 : 2).indices {
                 let end = lower.index(after: last)
                 guard let rest = omissions[end] else { continue }
                 let fragment = lower[start..<end]
-                if syllables.contains(fragment) {
+                let complete = shuangpin.map { $0.isCode(fragment) } ?? syllables.contains(fragment)
+                if complete {
                     omissions[start] = min(omissions[start] ?? 1, rest)
                     if rest == 0 { break }
-                } else if rest == 0 && missingLetter.contains(String(fragment)) {
+                } else if rest == 0, shuangpin == nil ? missingLetter.contains(String(fragment))
+                            : fragment.count == 1 && end == lower.endIndex {
                     omissions[start] = 1
                 }
             }
@@ -826,8 +924,10 @@ final class PinyinEngine {
         maxLocalCandidateLength = 0
         if session != 0 { api.clear_composition(session) }
         guard !input.isEmpty, limit > 0 else { return [] }
-        let code = input.replacingOccurrences(of: "'", with: "")
-        let personalMatches = (try? lexicon?.matchingPersonalWords(for: code, fuzzyMask: candidateSettings.fuzzyMask, limit: limit)) ?? []
+        let shuangpin = decoder
+        let code = shuangpin == nil ? input.replacingOccurrences(of: "'", with: "") : lookupCode(for: input)
+        let personalMatches = code.isEmpty ? []
+            : (try? lexicon?.matchingPersonalWords(for: code, fuzzyMask: candidateSettings.fuzzyMask, limit: limit)) ?? []
         let exactPersonal = personalMatches.filter { $0.code == code }
         let fuzzyPersonal = personalMatches.filter { $0.code != code }
         var words = exactPersonal.map(\.text)
@@ -838,8 +938,11 @@ final class PinyinEngine {
         if words.count < limit, code.count >= 5,
            let prefixes = try? lexicon?.personalPrefixMatches(for: code, fuzzyMask: candidateSettings.fuzzyMask, limit: 3),
            !prefixes.isEmpty {
-            for (word, rest) in prefixes {
+            for (word, pinyinRest) in prefixes {
                 guard words.count < limit else { break }
+                // Rime continues from keystrokes, so a shuangpin rest maps back to the keys at a syllable boundary.
+                guard let rest = shuangpin.map({ $0.rawSuffix(of: input, pinyinSuffix: pinyinRest) }) ?? pinyinRest,
+                      !rest.isEmpty else { continue }
                 guard activeDictionary == candidateSettings.dictionary, api.set_input(session, rest) != 0,
                       let tail = preview(session: session, index: 0), tail.word != rest else { continue }
                 if tail.suffix.isEmpty {
@@ -1005,19 +1108,19 @@ extension PinyinEngine {
 
     /// Prewarm the saved combination on the main thread, even if settings opened before the first editor.
     @discardableResult
-    static func prepareFuzzy(mask: Int, dictionary: PinyinDictionary) -> Bool {
+    static func prepareFuzzy(mask: Int, dictionary: PinyinDictionary, scheme: PinyinScheme = .quanpin) -> Bool {
         if mask == 0 { return true }
         if !initialized {
             initialize(resources: Bundle.main.resourceURL?.appendingPathComponent("Rime"),
                        userDirectory: PinyinLexicon.settingsURL.deletingLastPathComponent().appendingPathComponent("Rime"))
         }
-        let settings = PinyinCandidateSettings(dictionary: dictionary, fuzzyMask: mask)
+        let settings = PinyinCandidateSettings(dictionary: dictionary, scheme: scheme, fuzzyMask: mask)
         retryAfter[settings] = nil
         return fuzzySchema(settings) != nil
     }
 
     private static func fuzzySchema(_ current: PinyinCandidateSettings) -> String? {
-        let settings = PinyinCandidateSettings(dictionary: current.dictionary, fuzzyMask: current.fuzzyMask)
+        let settings = PinyinCandidateSettings(dictionary: current.dictionary, scheme: current.scheme, fuzzyMask: current.fuzzyMask)
         let mask = settings.fuzzyMask
         if let cached = compiledSchemas[settings] { return cached }
         guard let root = fuzzyRoot, let version = resourceVersions[settings.dictionary], !version.isEmpty,
@@ -1025,8 +1128,18 @@ extension PinyinEngine {
               (retryAfter[settings] ?? 0) <= ProcessInfo.processInfo.systemUptime else { return nil }
         let rules = PinyinLexicon.groups.enumerated().filter { mask & (1 << $0.offset) != 0 }
             .flatMap { fuzzyRules[$0.element] ?? [] }
+        var speller = "  algebra/+:\n" + rules.map { "    - fuzz/" + $0 + "/" }.joined(separator: "\n") + "\n"
+        if settings.scheme.isShuangpin {
+            // Fuzzy rules rewrite full pinyin, so they must run before the layout turns it into key pairs:
+            // replace the whole list instead of appending.
+            guard let url = resourceRoot?.appendingPathComponent("shuangpin-\(settings.scheme.rawValue).algebra"),
+                  let algebra = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+            let quoted = algebra.split(separator: "\n").map { "    - '" + $0.replacingOccurrences(of: "'", with: "''") + "'" }
+            speller = "  algebra:\n" + (rules.map { "    - fuzz/" + $0 + "/" } + quoted).joined(separator: "\n") + "\n"
+        }
+        let base = settings.scheme.shuangpinSchema ?? settings.dictionary.schema
         let template = """
-            __include: \(settings.dictionary.schema).schema:/
+            __include: \(base).schema:/
             schema:
               schema_id: FUZZY_ID
               name: AIME
@@ -1036,8 +1149,7 @@ extension PinyinEngine {
             translator:
               prism: FUZZY_ID
             speller:
-              algebra/+:
-            """ + "\n" + rules.map { "    - fuzz/" + $0 + "/" }.joined(separator: "\n") + "\n"
+            """ + "\n" + speller
         let digest = SHA256.hash(data: Data((version + "\n" + template).utf8)).prefix(10)
         let id = "ai_fuzzy_" + digest.map { String(format: "%02x", $0) }.joined()
         do {

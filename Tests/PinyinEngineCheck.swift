@@ -14,6 +14,8 @@ struct PinyinEngineCheck {
         try checkSyllableCaret(resources: resources, directory: temporary)
         try checkCorrectionHints(resources: resources, directory: temporary)
         try checkWordLearning(resources: resources, directory: temporary)
+        try checkEntryCodes(resources: resources, directory: temporary)
+        try checkShuangpin(resources: resources, directory: temporary)
         try checkEmoji(resources: resources, directory: temporary)
         for (input, expected) in [("nihao", "你好"), ("zhongguo", "中国"), ("xi'an", "西安"), ("mingtian", "明天")] {
             let words = engine.candidates(for: input, limit: 36)
@@ -194,6 +196,106 @@ struct PinyinEngineCheck {
             precondition(engine.candidates(for: "weixiao", limit: 0).isEmpty)
         }
         print("Emoji 词库通过：两套系统词库、完整匹配、候选位置、上屏和候选数量限制。")
+    }
+
+    private static func checkShuangpin(resources: URL, directory: URL) throws {
+        let path = directory.appendingPathComponent("shuangpin.sqlite3")
+        let engine = PinyinEngine(resources: resources, userDirectory: directory, databaseURL: path)
+        let store = engine.lexicon!
+        func expect(_ input: String, _ word: String, first: Bool = true, _ note: String) {
+            let words = engine.candidates(for: input, limit: 36)
+            precondition(first ? words.first == word : words.contains(word), "\(note)：\(input) 候选 \(words.prefix(8))")
+        }
+        let quanpin = engine.candidates(for: "nihc", limit: 9)
+        precondition(quanpin.first != "你好", "全拼下 nihc 不应是你好：\(quanpin)")
+
+        try store.setScheme(.flypy)
+        precondition(engine.scheme == .flypy)
+        expect("nihc", "你好", "小鹤双拼")
+        expect("vsgo", "中国", "小鹤 v 是 zh，不进入 V 模式")
+        expect("inhc", "你好", first: false, "小鹤按键顺序打反")
+        precondition(engine.fullPinyin(for: "nihc") == "nihao" && engine.fullPinyin(for: "nih") == "nih")
+        let date = engine.candidates(for: "rq", limit: 9)
+        precondition(!date.contains { $0.first?.isNumber == true }, "双拼下 rq 不应出日期：\(date)")
+
+        // The personal dictionary stores full pinyin and is shared by every scheme.
+        try store.upsertPersonalWord(code: "xingquexuan", term: "星阙轩")
+        expect("xkqtxr", "星阙轩", "小鹤个人词")
+        engine.recordConfirmedWord(spelling: "ytx", text: "月弦星")
+        engine.recordConfirmedWord(spelling: "ytxmxk", text: "月弦星")
+        let pending = try store.pendingWords().map { "\($0.code) \($0.confirmations)" }
+        precondition(pending.contains("yuexianxing 2"), "双拼半拼和全码都应记成同一全拼编码：\(pending)")
+
+        try store.setFuzzy("z/zh", enabled: true)
+        expect("zsgo", "中国", first: false, "小鹤模糊音 z/zh")
+        try store.setFuzzy("z/zh", enabled: false)
+
+        for scheme in [PinyinScheme.mspy, .sogou] {
+            try store.setScheme(scheme)
+            expect("nihk", "你好", "\(scheme.title)")
+            expect("x;", "行", first: false, "\(scheme.title) 分号是 ing")
+            expect("x;qtxr", "星阙轩", "\(scheme.title) 个人词")
+        }
+        try store.setScheme(.quanpin)
+        expect("xingquexuan", "星阙轩", "全拼共用个人词")
+        expect("nihao", "你好", "切回全拼")
+        print("小鹤/微软/搜狗双拼通过：候选、键序纠错、分号 ing、模糊音、快捷输入关闭、个人词共享与全拼收词编码。")
+    }
+
+    /// Personal codes come from the entry, not the keystrokes, and older keystroke codes are repaired once.
+    private static func checkEntryCodes(resources: URL, directory: URL) throws {
+        let hints = PinyinCorrectionHints(databaseURL: resources.appendingPathComponent("pinyin-readings.sqlite3"))
+        func code(_ term: String, _ typed: String? = nil) -> String? { PinyinEngine.entryCode(for: term, typedCode: typed, hints: hints) }
+        for (term, typed, expected) in [
+            ("蓝色大肥鱼", "lansdfy", "lansedafeiyu"), ("双拼音", "shuangpingying", "shuangpinyin"),
+            ("重排模型", "chongpaimoxin", "chongpaimoxing"), ("重排模型", nil, "chongpaimoxing"),
+            ("重做", "zhongzuo", "chongzuo"), ("卡住了吗", "kazhulema", "kazhulema"), ("卡住了吗", nil, "qiazhulema"),
+            ("单按", "danan", "danan"), ("雾凇", "wushong", "wusong"), ("塔·拉夏", "talaxia", "talaxia"),
+            ("上传git", "shangcgit", "shangchuangit"), ("测试一下AI的功能", nil, "ceshiyixiaaidegongneng"),
+        ] as [(String, String?, String)] {
+            precondition(code(term, typed) == expected, "\(term) 编码 \(code(term, typed) ?? "nil")，应为 \(expected)")
+        }
+        precondition(code("艾尔度因，正义之剑") == nil && code("Latin") == nil, "含标点或无汉字的词条不应改码")
+
+        let path = directory.appendingPathComponent("entry-codes.sqlite3")
+        let engine = PinyinEngine(resources: resources, userDirectory: directory, databaseURL: path)
+        let store = engine.lexicon!
+        try store.setLearningThreshold(3)
+        engine.recordConfirmedWord(spelling: "lansdfy", text: "蓝色大肥鱼")
+        engine.recordConfirmedWord(spelling: "lanseda'feiyu", text: "蓝色大肥鱼")
+        let pending = try store.pendingWords()
+        precondition(pending.map(\.code) == ["lansedafeiyu"] && pending[0].confirmations == 2, "半拼与全拼未记成同一编码：\(pending)")
+
+        // Rows written by older builds with keystroke codes, then one repair pass.
+        let legacy = directory.appendingPathComponent("legacy-codes.sqlite3")
+        do {
+            let old = try PinyinLexicon(url: legacy, domainDatabaseURL: resources.appendingPathComponent("domain-lexicons.sqlite3"))
+            try old.upsertPersonalWord(code: "wushong", term: "雾凇", uses: 2)
+            try old.upsertPersonalWord(code: "wusong", term: "雾凇", uses: 3)
+            try old.upsertPersonalWord(code: "kazhulema", term: "卡住了吗")
+            try old.upsertPersonalWord(code: "zf", term: "祖", uses: 1)
+            try old.upsertPersonalWord(code: "aierduyin", term: "艾尔度因，正义之剑")
+            try old.setLearningThreshold(2)
+        }
+        var handle: OpaquePointer?
+        precondition(sqlite3_open(legacy.path, &handle) == SQLITE_OK)
+        precondition(sqlite3_exec(handle, """
+            DELETE FROM pinyin_preferences WHERE name='personal_codes_normalized';
+            INSERT INTO pinyin_word_confirmations VALUES('shangpingmu','上屏幕',1),('shanpingmu','上屏幕',1),
+                ('went','问题',2),('b','吧',1),('chongpaimoxin','重排模型',1);
+            """, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(handle)
+        let repaired = PinyinEngine(resources: resources, userDirectory: directory, databaseURL: legacy).lexicon!
+        let personal = Dictionary(try repaired.personalWords().map { ("\($0.code) \($0.term)", $0.uses) }, uniquingKeysWith: +)
+        precondition(personal == ["wusong 雾凇": 5, "kazhulema 卡住了吗": 0, "zf 祖": 1, "aierduyin 艾尔度因，正义之剑": 0,
+                                  "shangpingmu 上屏幕": 0], "个人词库修复结果不对：\(personal)")
+        let left = try repaired.pendingWords().map { "\($0.code) \($0.term) \($0.confirmations)" }
+        precondition(left == ["chongpaimoxing 重排模型 1"], "待确认词修复结果不对：\(left)")
+        try repaired.upsertPersonalWord(code: "wushong", term: "雾凇")
+        _ = PinyinEngine(resources: resources, userDirectory: directory, databaseURL: legacy)
+        let edited = try repaired.personalWords().contains { $0.code == "wushong" }
+        precondition(edited, "修复应只执行一次，不应改动之后手动编辑的编码")
+        print("个人词编码取自词条：半拼/简拼/错拼统一为标准全拼，多音字按词组读音，旧词库一次性修复通过。")
     }
 
     private static func checkWordLearning(resources: URL, directory: URL) throws {

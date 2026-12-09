@@ -1,0 +1,138 @@
+import Foundation
+import os
+
+/// How keystrokes spell pinyin. Shuangpin layouts reuse Wanxiang's algebra over the same
+/// dictionary and user dictionary, so learned weights are shared with full pinyin.
+enum PinyinScheme: String, CaseIterable, Hashable, Sendable {
+    case quanpin, flypy, mspy, sogou
+
+    var title: String {
+        switch self {
+        case .quanpin: return "全拼"
+        case .flypy: return "小鹤双拼"
+        case .mspy: return "微软双拼"
+        case .sogou: return "搜狗双拼"
+        }
+    }
+
+    var isShuangpin: Bool { self != .quanpin }
+
+    /// Rime schema compiled at build time from scripts/prepare-shuangpin.py.
+    var shuangpinSchema: String? { isShuangpin ? "ai_shuangpin_" + rawValue : nil }
+
+    /// Microsoft and Sogou put the `ing` final on the semicolon key.
+    var usesSemicolon: Bool { self == .mspy || self == .sogou }
+}
+
+/// One decoded syllable: the full-pinyin reading and the keystrokes (character offsets) it came from.
+struct ShuangpinSyllable: Equatable {
+    let pinyin: String
+    let range: Range<Int>
+    /// The input typed the final before the initial; `pinyin` is the intended reading.
+    let swapped: Bool
+    /// A lone trailing key: `pinyin` is only the reading's common prefix (`zh` for 小鹤 `v`).
+    let partial: Bool
+}
+
+struct ShuangpinDecoding: Equatable {
+    let syllables: [ShuangpinSyllable]
+    var pinyin: String { syllables.map(\.pinyin).joined() }
+    var isComplete: Bool { !syllables.contains(where: \.partial) }
+    var hasSwap: Bool { syllables.contains(where: \.swapped) }
+}
+
+final class ShuangpinDecoder: Sendable {
+    let scheme: PinyinScheme
+    private let standard: [String: String]
+    private let swaps: [String: String]
+    private let prefixes: [Character: String]
+
+    private static let cache = OSAllocatedUnfairLock<[PinyinScheme: ShuangpinDecoder]>(initialState: [:])
+
+    static func shared(_ scheme: PinyinScheme, resources: URL?) -> ShuangpinDecoder? {
+        guard scheme.isShuangpin else { return nil }
+        if let cached = cache.withLock({ $0[scheme] }) { return cached }
+        guard let resources,
+              let text = try? String(contentsOf: resources.appendingPathComponent("shuangpin-\(scheme.rawValue).tsv"),
+                                     encoding: .utf8),
+              let decoder = ShuangpinDecoder(scheme: scheme, table: text) else { return nil }
+        cache.withLock { $0[scheme] = decoder }
+        return decoder
+    }
+
+    /// `table` rows: code, syllable, kind ("std" | "swap").
+    init?(scheme: PinyinScheme, table: String) {
+        var standard = [String: String](), swaps = [String: String]()
+        var byKey = [Character: [String]]()
+        for line in table.split(separator: "\n") {
+            let fields = line.split(separator: "\t")
+            guard fields.count == 3, fields[0].count == 2 else { continue }
+            let code = String(fields[0]), syllable = String(fields[1])
+            if fields[2] == "swap" {
+                swaps[code] = swaps[code] ?? syllable
+            } else {
+                // A code shared by alternates (微软 lv/lve) keeps the first, shortest reading.
+                if let existing = standard[code], existing.count <= syllable.count {} else { standard[code] = syllable }
+                byKey[code.first!, default: []].append(syllable)
+            }
+        }
+        guard standard.count > 300 else { return nil }
+        self.scheme = scheme
+        self.standard = standard
+        self.swaps = swaps
+        // A lone key stands for the common start of every reading whose code begins with it.
+        prefixes = byKey.mapValues { readings in
+            readings.dropFirst().reduce(readings[0]) { String($0.commonPrefix(with: $1)) }
+        }
+    }
+
+    func isCode(_ pair: Substring) -> Bool { pair.count == 2 && standard[String(pair)] != nil }
+
+    /// Decodes raw keystrokes. `'` separates syllables; a lone key before a separator or at the end
+    /// is a partial syllable. Returns nil when a complete pair is neither a code nor a known key-order slip.
+    func decode(_ input: String) -> ShuangpinDecoding? {
+        var syllables = [ShuangpinSyllable]()
+        let chars = Array(input.lowercased())
+        var i = 0
+        while i < chars.count {
+            if chars[i] == "'" { i += 1; continue }
+            let pairEnd = i + 1 < chars.count && chars[i + 1] != "'" ? i + 2 : i + 1
+            if pairEnd == i + 2 {
+                let code = String(chars[i..<pairEnd])
+                if let pinyin = standard[code] {
+                    syllables.append(ShuangpinSyllable(pinyin: pinyin, range: i..<pairEnd, swapped: false, partial: false))
+                } else if let pinyin = swaps[code] {
+                    syllables.append(ShuangpinSyllable(pinyin: pinyin, range: i..<pairEnd, swapped: true, partial: false))
+                } else {
+                    return nil
+                }
+            } else {
+                guard let prefix = prefixes[chars[i]] else { return nil }
+                syllables.append(ShuangpinSyllable(pinyin: prefix, range: i..<pairEnd, swapped: false, partial: true))
+            }
+            i = pairEnd
+        }
+        return ShuangpinDecoding(syllables: syllables)
+    }
+
+    /// Full-pinyin spelling for consumers that only understand full pinyin (AI, reranker, personal words).
+    /// Syllables are joined without separators, like ordinary full-pinyin input.
+    func pinyin(for input: String) -> String? { decode(input)?.pinyin }
+
+    /// Maps a suffix of decoded full pinyin (`rest`) back to the raw keystrokes that produced it.
+    /// Only whole-syllable suffixes have a raw counterpart.
+    func rawSuffix(of input: String, pinyinSuffix rest: String) -> String? {
+        guard let decoding = decode(input) else { return nil }
+        if rest.isEmpty { return "" }
+        var tail = ""
+        for syllable in decoding.syllables.reversed() {
+            tail = syllable.pinyin + tail
+            if tail == rest {
+                let chars = Array(input)
+                return String(chars[syllable.range.lowerBound...]).drop(while: { $0 == "'" }).description
+            }
+            if tail.count >= rest.count { return nil }
+        }
+        return nil
+    }
+}
