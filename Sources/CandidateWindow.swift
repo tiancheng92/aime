@@ -436,7 +436,7 @@ private final class CandidateButton: NSButton {
     var annotation: String?
     var onPointer: ((CandidateButton, NSEvent) -> Void)?
     private var tracking: NSTrackingArea?
-    private var isHovered = false
+    @objc private(set) var isHovered = false
     private var wordText = ""
     private var regularTitle = NSAttributedString()
     private var selectedTitle = NSAttributedString()
@@ -571,13 +571,10 @@ private final class CandidateButton: NSButton {
         tracking = area
     }
 
-    override func mouseEntered(with event: NSEvent) {
-        if !isHovered {
-            isHovered = true
-            needsDisplay = true
-        }
-        onPointer?(self, event)
-    }
+    // A panel that opens under a resting pointer receives mouseEntered without any movement. Like
+    // hover selection, the hover tint waits for real motion, so an untouched candidate never looks
+    // half-selected beside the current one.
+    override func mouseEntered(with event: NSEvent) { onPointer?(self, event) }
 
     override func mouseExited(with event: NSEvent) {
         if isHovered {
@@ -586,7 +583,13 @@ private final class CandidateButton: NSButton {
         }
     }
 
-    override func mouseMoved(with event: NSEvent) { onPointer?(self, event) }
+    override func mouseMoved(with event: NSEvent) {
+        if !isHovered, bounds.contains(convert(event.locationInWindow, from: nil)) {
+            isHovered = true
+            needsDisplay = true
+        }
+        onPointer?(self, event)
+    }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     private var leadingKeycapSize: NSSize {

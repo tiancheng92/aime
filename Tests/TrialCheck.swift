@@ -320,6 +320,12 @@ enum TrialCheck {
         precondition(middle.isAccessibilitySelected() && !third.isAccessibilitySelected())
         third.updateTrackingAreas()
         precondition(third.trackingAreas.contains { $0.owner as? NSButton === third && $0.options.contains(.activeAlways) })
+        // A panel opening under a resting pointer only receives mouseEntered: no hover tint, no selection change.
+        let resting = NSEvent.enterExitEvent(with: .mouseEntered, location: panel.convertPoint(fromScreen: NSEvent.mouseLocation),
+                                             modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                             windowNumber: panel.windowNumber, context: nil, eventNumber: 1, trackingNumber: 0, userData: nil)!
+        third.mouseEntered(with: resting)
+        precondition(third.value(forKey: "isHovered") as? Bool == false && panel.selectedSlot == 1, "静止的鼠标不应让候选显示灰色悬停底")
         let oldMotion = movement(at: third)
         panel.sendEvent(oldMotion)
         precondition(panel.selectedSlot == 2 && third.isAccessibilitySelected() && hoveredSlots == [2])
@@ -328,6 +334,7 @@ enum TrialCheck {
         panel.highlight(slot: 0)
         third.mouseMoved(with: oldMotion)
         precondition(panel.selectedSlot == 0 && hoveredSlots == [2], "过期鼠标事件覆盖了键盘选择")
+        precondition(third.value(forKey: "isHovered") as? Bool == true, "真实移动后应显示悬停底")
         click(middle)
         precondition(panel.selectedSlot == 1 && pickedSlots == [1], "点击应选中指向的词")
         showTestPage(["丁", "戊"], selected: 0)
