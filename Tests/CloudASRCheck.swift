@@ -1,10 +1,26 @@
 import Foundation
 import AVFoundation
+import os
 
-private final class MockASR: URLProtocol {
-    static var reply: (MockASR) -> Void = { _ in preconditionFailure("意外的网络请求") }
-    static var requests = 0
-    static var expectedURL = "https://api.deepseek.com/v1/tools/asr"
+private final class MockASR: URLProtocol, @unchecked Sendable {
+    private struct State: Sendable {
+        var reply: @Sendable (MockASR) -> Void = { _ in preconditionFailure("意外的网络请求") }
+        var requests = 0
+        var expectedURL = "https://api.deepseek.com/v1/tools/asr"
+    }
+    private static let state = OSAllocatedUnfairLock(initialState: State())
+    static var reply: @Sendable (MockASR) -> Void {
+        get { state.withLock { $0.reply } }
+        set { state.withLock { $0.reply = newValue } }
+    }
+    static var requests: Int {
+        get { state.withLock { $0.requests } }
+        set { state.withLock { $0.requests = newValue } }
+    }
+    static var expectedURL: String {
+        get { state.withLock { $0.expectedURL } }
+        set { state.withLock { $0.expectedURL = newValue } }
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -170,7 +186,7 @@ enum CloudASRCheck {
             catch is AIError {}
         }
         precondition(MockASR.requests == 0)
-        func checkUpload(_ mock: MockASR, key: String, model: String? = nil) {
+        @Sendable func checkUpload(_ mock: MockASR, key: String, model: String? = nil) {
             let request = mock.request
             precondition(request.httpMethod == "POST")
             precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(key)")

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 struct ExpandedCandidate: Equatable {
     let text: String
@@ -6,19 +7,19 @@ struct ExpandedCandidate: Equatable {
 }
 
 enum InputExpansions {
-    private static var readingCache: [String: String] = [:]
+    private static let readingCache = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
 
     /// Returns a tone-marked Mandarin pinyin reading for a single CJK character (e.g. "森" -> "sēn").
     static func pinyinReading(for text: String) -> String? {
         guard text.count == 1,
               text.unicodeScalars.allSatisfy({ $0.properties.isIdeographic }) else { return nil }
-        if let cached = readingCache[text] {
+        if let cached = readingCache.withLock({ $0[text] }) {
             return cached.isEmpty ? nil : cached
         }
         let latin = text.applyingTransform(.mandarinToLatin, reverse: false)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let valid = !latin.isEmpty && latin != text && !latin.unicodeScalars.contains(where: { $0.properties.isIdeographic })
-        readingCache[text] = valid ? latin : ""
+        readingCache.withLock { $0[text] = valid ? latin : "" }
         return valid ? latin : nil
     }
 

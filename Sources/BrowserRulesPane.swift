@@ -139,7 +139,7 @@ final class BrowserRulesPane: NSView, NSTableViewDataSource, NSTableViewDelegate
         authButton.isHidden = trusted
     }
     @objc private func authorize() {
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
         refreshAccess()
     }

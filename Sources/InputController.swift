@@ -21,6 +21,7 @@ enum AppInputHost: Equatable {
 }
 
 /// IMK can create separate controllers for two fields in the same application.
+@MainActor
 final class AppInputModeSession {
     static let shared: AppInputModeSession = {
         let focus = BrowserFocus.shared
@@ -34,11 +35,6 @@ final class AppInputModeSession {
             guard !IsSecureEventInputEnabled(), AppInputModeSession.isInputSourceSelected() else { return }
             InputController.toggleModeFromHotKey(in: .resolve(clientID: nil, foregroundID: front.bundleIdentifier,
                                                               foregroundPID: front.processIdentifier, client: front))
-        })
-        session.menuHotKey = ModeSwitchHotKey(onPress: { front in
-            guard !IsSecureEventInputEnabled(), AppInputModeSession.isInputSourceSelected() else { return }
-            InputController.openMenuFromHotKey(in: .resolve(clientID: nil, foregroundID: front.bundleIdentifier,
-                                                             foregroundPID: front.processIdentifier, client: front))
         })
         ShortcutSettings.shared.onBindingsChanged = { [weak session] in
             session?.updateModeHotKey()
@@ -59,14 +55,13 @@ final class AppInputModeSession {
     private var sourceObserver: NSObjectProtocol?
     private var sourceSelected = true
     private var modeHotKey: ModeSwitchHotKey?
-    private var menuHotKey: ModeSwitchHotKey?
     private(set) static var gestureRegistrationError: String?
     private let globeMonitor = GlobeKeyMonitor { input, time in
         InputController.observeGlobe(input, at: time)
     }
     fileprivate func discardPendingGlobeEvents() { globeMonitor.discardPending() }
     private var gestureHotKeys: [String: ModeSwitchHotKey] = [:]
-    private var gestureBindings: [GestureAction: GestureBinding] = [:]
+    private var gestureBindings: [GestureAction: [GestureBinding]] = [:]
     private var gesturePID: pid_t?
     private var managesGestures = false
     private let readBrowserContext: ((String?, Bool) -> BrowserInputContext)?
@@ -81,16 +76,21 @@ final class AppInputModeSession {
             ruleObserver = DistributedNotificationCenter.default().addObserver(
                 forName: .pinyinAppRulesChanged, object: store.databaseURL.path, queue: .main
             ) { [weak self] _ in
-                self?.rulesChanged = true
-                self?.prepareBrowser(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+                MainActor.assumeIsolated {
+                    self?.rulesChanged = true
+                    self?.prepareBrowser(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+                }
             }
         }
         focusObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] note in
-            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-            self?.foregroundChanged(to: .resolve(clientID: nil, foregroundID: app.bundleIdentifier,
-                                                  foregroundPID: app.processIdentifier, client: app))
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            MainActor.assumeIsolated {
+                guard let app else { return }
+                self?.foregroundChanged(to: .resolve(clientID: nil, foregroundID: app.bundleIdentifier,
+                                                      foregroundPID: app.processIdentifier, client: app))
+            }
         }
     }
 
@@ -107,19 +107,18 @@ final class AppInputModeSession {
         let ownWindow = front?.processIdentifier == getpid() || (front?.bundleIdentifier != nil && front?.bundleIdentifier == Bundle.main.bundleIdentifier)
         let foreground = sourceSelected && !ownWindow ? front?.processIdentifier : nil
         modeHotKey?.update(pid: foreground, binding: ShortcutSettings.shared.modeToggleKey)
-        menuHotKey?.update(pid: foreground, binding: ShortcutSettings.shared.actionMenuKey)
         guard managesGestures else { return }
         let settings = ShortcutSettings.shared
-        if gesturePID != foreground || gestureBindings != settings.gestures {
+        if gesturePID != foreground || gestureBindings != settings.gestureSlots {
             globeMonitor.update(enabled: false)
             InputController.cancelActiveGestures()
         }
         gesturePID = foreground
-        gestureBindings = settings.gestures
+        gestureBindings = settings.gestureSlots
         let globe = ShortcutKey.globeKey.chord
-        let usesGlobe = gestureBindings.values.contains { $0.key.chord == globe }
+        let usesGlobe = settings.usesGlobeGesture
         globeMonitor.update(enabled: foreground != nil && usesGlobe)
-        let keys = Dictionary(gestureBindings.values.filter { !$0.key.chord.isEmpty && $0.key.chord != globe }.map { ($0.key.chord, $0.key) },
+        let keys = Dictionary(settings.allGestureKeys.filter { $0.chord != globe }.map { ($0.chord, $0) },
                               uniquingKeysWith: { first, _ in first })
         gestureHotKeys = gestureHotKeys.filter { keys[$0.key] != nil }
         var registeredCaps = false
@@ -142,7 +141,7 @@ final class AppInputModeSession {
     }
 
     private func observeInputSource() {
-        let changed = { [weak self] in
+        let changed: @MainActor @Sendable () -> Void = { [weak self] in
             guard let self else { return }
             self.sourceSelected = Self.isInputSourceSelected()
             let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
@@ -150,11 +149,13 @@ final class AppInputModeSession {
             self.prepareBrowser(id)
         }
         let name = Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String)
-        sourceObserver = DistributedNotificationCenter.default().addObserver(forName: name, object: nil, queue: .main) { _ in changed() }
+        sourceObserver = DistributedNotificationCenter.default().addObserver(forName: name, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { changed() }
+        }
         changed()
     }
 
-    deinit {
+    isolated deinit {
         if let ruleObserver { DistributedNotificationCenter.default().removeObserver(ruleObserver) }
         if let sourceObserver { DistributedNotificationCenter.default().removeObserver(sourceObserver) }
         if let focusObserver { NSWorkspace.shared.notificationCenter.removeObserver(focusObserver) }
@@ -232,15 +233,22 @@ final class AppInputModeSession {
     }
 }
 
-@objc(AIMEInputController)
-final class InputController: IMKInputController {
+private struct IMKCallbackBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
+@MainActor
+private final class InputControllerCore {
     private(set) static var lastInputAt: TimeInterval = 0
+    private static weak var active: InputControllerCore?
     private let composition = PinyinComposition()
-    private static weak var active: InputController?
     private var target: CompositionTarget?
     private var targetHost: AppInputHost?
+    private var globe = GlobeKeyState()
 
-    fileprivate static func toggleModeFromHotKey(in host: AppInputHost) {
+    var usesGlobeGesture: Bool { composition.usesGlobeGesture }
+
+    static func toggleModeFromHotKey(in host: AppInputHost) {
         let session = AppInputModeSession.shared
         let mode = session.enter(host, refresh: false)
         if let controller = active, controller.targetHost == host, let target = controller.target,
@@ -255,24 +263,32 @@ final class InputController: IMKInputController {
         }
     }
 
-    private var globe = GlobeKeyState()
-
-    fileprivate static func cancelActiveGestures() {
+    static func cancelActiveGestures() {
         active?.globe = GlobeKeyState()
         active?.composition.cancelGestures()
     }
 
-    fileprivate static func observeGlobe(_ input: GlobeKeyState.Input?, at time: TimeInterval) {
+    static func observeGlobe(_ input: GlobeKeyState.Input?, at time: TimeInterval) {
         guard let controller = active, let target = controller.target, case .system(let host) = target else { return }
+        let activeApp = FocusedInputSourceSelection.keyboardFocusApplication() ?? NSWorkspace.shared.frontmostApplication
         guard let input, AppInputModeSession.isInputSourceSelected(), target.allowsAssistance,
               controller.targetHost == controller.inputHost(host),
-              let front = NSWorkspace.shared.frontmostApplication,
+              let front = activeApp,
               AppInputHost.resolve(clientID: nil, foregroundID: front.bundleIdentifier,
                                    foregroundPID: front.processIdentifier, client: front) == controller.targetHost else {
             if controller.globe.isDown { cancelActiveGestures() }
             return
         }
         controller.routeGlobe(input, at: time, target: target)
+    }
+
+    static func sendGesture(_ chord: String, pressed: Bool, from front: NSRunningApplication) {
+        let host = AppInputHost.resolve(clientID: nil, foregroundID: front.bundleIdentifier,
+                                        foregroundPID: front.processIdentifier, client: front)
+        guard AppInputModeSession.isInputSourceSelected(), !IsSecureEventInputEnabled(),
+              let controller = active, controller.targetHost == host, let target = controller.target,
+              case .system(let client) = target, controller.inputHost(client) == host else { return }
+        controller.composition.gestureKey(chord, pressed: pressed, target: target)
     }
 
     private func routeGlobe(_ input: GlobeKeyState.Input, at time: TimeInterval, target: CompositionTarget) {
@@ -284,29 +300,6 @@ final class InputController: IMKInputController {
         }
     }
 
-
-    override func recognizedEvents(_ sender: Any!) -> Int {
-        let base = super.recognizedEvents(sender)
-        guard composition.usesGlobeGesture else { return base }
-        // IMK no longer supplies default mouse handling when a modifier mask is requested.
-        return base | Int(NSEvent.EventTypeMask([.flagsChanged, .keyUp, .leftMouseDown]).rawValue)
-    }
-
-    fileprivate static func sendGesture(_ chord: String, pressed: Bool, from front: NSRunningApplication) {
-        let host = AppInputHost.resolve(clientID: nil, foregroundID: front.bundleIdentifier,
-                                        foregroundPID: front.processIdentifier, client: front)
-        guard AppInputModeSession.isInputSourceSelected(), !IsSecureEventInputEnabled(),
-              let controller = active, controller.targetHost == host, let target = controller.target,
-              case .system(let client) = target, controller.inputHost(client) == host else { return }
-        controller.composition.gestureKey(chord, pressed: pressed, target: target)
-    }
-
-    fileprivate static func openMenuFromHotKey(in host: AppInputHost) {
-        guard let controller = active, controller.targetHost == host, let target = controller.target,
-              case .system(let client) = target, controller.inputHost(client) == host else { return }
-        _ = controller.composition.openActionMenu(target)
-    }
-
     private func inputHost(_ client: IMKTextInput) -> AppInputHost {
         let clientID = client.bundleIdentifier()
         let front = clientID?.isEmpty == false ? nil : NSWorkspace.shared.frontmostApplication
@@ -314,7 +307,7 @@ final class InputController: IMKInputController {
                         foregroundPID: front?.processIdentifier, client: client as AnyObject)
     }
 
-    private func attach(_ host: IMKTextInput, refresh: Bool) {
+    func attach(_ host: IMKTextInput, refresh: Bool) {
         let client = CompositionTarget.system(host)
         let sameClient = target?.isSameClient(as: client) == true
         let currentHost = inputHost(host)
@@ -334,7 +327,7 @@ final class InputController: IMKInputController {
         composition.applyInputMode(mode, client: client, whenIdle: sameClient && BrowserFocus.supports(currentHost.bundleID))
     }
 
-    private func detach() {
+    func detach() {
         AppInputModeSession.shared.discardPendingGlobeEvents()
         globe = GlobeKeyState()
         composition.cancelGestures()
@@ -345,13 +338,7 @@ final class InputController: IMKInputController {
         targetHost = nil
     }
 
-    override func activateServer(_ sender: Any!) {
-        super.activateServer(sender)
-        if let host = sender as? IMKTextInput ?? client() { attach(host, refresh: true) }
-    }
-
-    override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
-        guard let event, let host = sender as? IMKTextInput else { return false }
+    func handle(_ event: NSEvent, host: IMKTextInput) -> Bool {
         if event.type == .keyDown { Self.lastInputAt = ProcessInfo.processInfo.systemUptime }
         attach(host, refresh: false)
         let client = CompositionTarget.system(host)
@@ -382,32 +369,119 @@ final class InputController: IMKInputController {
         return handled
     }
 
-    override func commitComposition(_ sender: Any!) {
-        guard let target, let host = sender as? IMKTextInput, target.isSameClient(as: .system(host)),
+    func commitComposition(_ host: IMKTextInput) {
+        guard let target, target.isSameClient(as: .system(host)),
               inputHost(host) == targetHost else { return }
         composition.end(client: target, commit: true)
     }
 
-    override func deactivateServer(_ sender: Any!) {
-        if let host = sender as? IMKTextInput, let target, !target.isSameClient(as: .system(host)) {
-            super.deactivateServer(sender)
-            return
-        }
+    func deactivateServer(_ host: IMKTextInput?) {
+        if let host, let target, !target.isSameClient(as: .system(host)) { return }
         detach()
+    }
+
+    func willClose() {
+        composition.cancelGestures()
+        composition.reset()
+        target = nil
+    }
+}
+
+@objc(AIMEInputController)
+final class InputController: IMKInputController {
+    @MainActor static var lastInputAt: TimeInterval { InputControllerCore.lastInputAt }
+    private let core: InputControllerCore = MainActor.assumeIsolated { InputControllerCore() }
+
+    @MainActor fileprivate static func toggleModeFromHotKey(in host: AppInputHost) {
+        InputControllerCore.toggleModeFromHotKey(in: host)
+    }
+
+    @MainActor fileprivate static func cancelActiveGestures() {
+        InputControllerCore.cancelActiveGestures()
+    }
+
+    @MainActor fileprivate static func observeGlobe(_ input: GlobeKeyState.Input?, at time: TimeInterval) {
+        InputControllerCore.observeGlobe(input, at: time)
+    }
+
+    @MainActor fileprivate static func sendGesture(_ chord: String, pressed: Bool, from front: NSRunningApplication) {
+        InputControllerCore.sendGesture(chord, pressed: pressed, from: front)
+    }
+
+    override func recognizedEvents(_ sender: Any!) -> Int {
+        let base = super.recognizedEvents(sender)
+        let core = self.core
+        return MainActor.assumeIsolated {
+            guard core.usesGlobeGesture else { return base }
+            // IMK no longer supplies default mouse handling when a modifier mask is requested.
+            return base | Int(NSEvent.EventTypeMask([.flagsChanged, .keyUp, .leftMouseDown]).rawValue)
+        }
+    }
+
+    override func activateServer(_ sender: Any!) {
+        super.activateServer(sender)
+        let host = IMKCallbackBox(value: sender as? IMKTextInput ?? client())
+        let core = self.core
+        MainActor.assumeIsolated {
+            if let host = host.value { core.attach(host, refresh: true) }
+        }
+    }
+
+    override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
+        guard let event, let host = sender as? IMKTextInput else { return false }
+        let payload = IMKCallbackBox(value: (event, host))
+        let core = self.core
+        return MainActor.assumeIsolated {
+            core.handle(payload.value.0, host: payload.value.1)
+        }
+    }
+
+    override func commitComposition(_ sender: Any!) {
+        guard let host = sender as? IMKTextInput else { return }
+        let payload = IMKCallbackBox(value: host)
+        let core = self.core
+        MainActor.assumeIsolated {
+            core.commitComposition(payload.value)
+        }
+    }
+
+    override func deactivateServer(_ sender: Any!) {
+        let payload = IMKCallbackBox(value: sender as? IMKTextInput)
+        let core = self.core
+        MainActor.assumeIsolated {
+            core.deactivateServer(payload.value)
+        }
         super.deactivateServer(sender)
     }
 
     override func inputControllerWillClose() {
-        composition.cancelGestures()
-        composition.reset()
-        target = nil
+        let core = self.core
+        MainActor.assumeIsolated {
+            core.willClose()
+        }
         super.inputControllerWillClose()
     }
 
     override func menu() -> NSMenu! {
         let menu = NSMenu()
         menu.addItem(withTitle: "设置…", action: #selector(openSettings(_:)), keyEquivalent: "")
+        let version = NSMenuItem(title: Self.versionMenuTitle(), action: nil, keyEquivalent: "")
+        version.isEnabled = false
+        menu.addItem(version)
         return menu
+    }
+
+    static func versionMenuTitle(bundle: Bundle = .main) -> String {
+        let short = (bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let build = (bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        switch (short?.isEmpty == false ? short : nil, build?.isEmpty == false ? build : nil) {
+        case let (s?, b?) where s != b: return "版本 \(s) (\(b))"
+        case let (s?, _): return "版本 \(s)"
+        case let (_, b?): return "版本 \(b)"
+        default: return "版本 dev"
+        }
     }
 
     @MainActor @objc private func openSettings(_ sender: Any?) {

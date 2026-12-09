@@ -1,0 +1,210 @@
+import Foundation
+
+@main
+enum MCPCheck {
+    static func decodeJSON(_ text: String) -> [String: Any] {
+        (try! JSONSerialization.jsonObject(with: Data(text.utf8))) as! [String: Any]
+    }
+
+    static func toolPayload(_ responseText: String) -> (isError: Bool, text: String, json: [String: Any]?) {
+        let root = decodeJSON(responseText)
+        let result = root["result"] as! [String: Any]
+        let isError = result["isError"] as? Bool ?? false
+        let content = result["content"] as! [[String: Any]]
+        let text = content[0]["text"] as! String
+        let parsed = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
+        return (isError, text, parsed)
+    }
+
+    static func encode(_ object: [String: Any]) -> String {
+        String(decoding: try! JSONSerialization.data(withJSONObject: object), as: UTF8.self)
+    }
+
+    static func main() throws {
+        // 1. Pinyin normalization & auto-generation
+        precondition(MCPServer.normalizePinyinCode("xie jiao zhi guan") == "xiejiaozhiguan")
+        precondition(MCPServer.normalizePinyinCode("lǜ sè") == "lvse")
+        precondition(MCPServer.normalizePinyinCode("chong'zhu") == "chongzhu")
+        precondition(MCPServer.normalizePinyinCode("abc123") == nil)
+
+        precondition(MCPServer.generatePinyinCode(for: "谐角之冠") == "xiejiaozhiguan")
+        precondition(MCPServer.generatePinyinCode(for: "无星夜空之戒") == "wuxingyekongzhijie")
+        precondition(MCPServer.generatePinyinCode(for: "安达莉尔的仪容") == "andalierdeyirong")
+        precondition(MCPServer.generatePinyinCode(for: "泰瑞尔之力") == "tairuierzhili")
+        precondition(MCPServer.generatePinyinCode(for: "暗黑4") == "anhei")
+        precondition(MCPServer.generatePinyinCode(for: "绿色") == "lvse")
+        precondition(MCPServer.generatePinyinCode(for: "女巫") == "nvwu")
+
+        let resources = CommandLine.arguments.count > 1 ? URL(fileURLWithPath: CommandLine.arguments[1]) : nil
+        let domainDB = resources?.appendingPathComponent("domain-lexicons.sqlite3")
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("aime-mcp-check-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let dbURL = temp.appendingPathComponent("settings.sqlite3")
+
+        let server = MCPServer(databaseURL: dbURL, domainDatabaseURL: domainDB, version: "0.4.0 (37)")
+
+        // 2. Protocol handshake & metadata
+        let initResp = decodeJSON(server.handleRequestLine(encode([
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": ["protocolVersion": "2025-06-18", "capabilities": [:], "clientInfo": ["name": "test", "version": "1"]]
+        ]))!)
+        let initResult = initResp["result"] as! [String: Any]
+        precondition(initResult["protocolVersion"] as? String == "2025-06-18")
+        precondition((initResult["serverInfo"] as? [String: Any])?["name"] as? String == "aime")
+
+        precondition(server.handleRequestLine(encode(["jsonrpc": "2.0", "method": "notifications/initialized"])) == nil)
+        let pingResp = decodeJSON(server.handleRequestLine(encode(["jsonrpc": "2.0", "id": 2, "method": "ping"]))!)
+        precondition(pingResp["result"] != nil)
+
+        let toolsResp = decodeJSON(server.handleRequestLine(encode(["jsonrpc": "2.0", "id": 3, "method": "tools/list"]))!)
+        let tools = ((toolsResp["result"] as! [String: Any])["tools"] as! [[String: Any]]).compactMap { $0["name"] as? String }
+        precondition(tools == ["get_lexicon_info", "list_personal_words", "import_words", "remove_words", "list_domain_lexicons", "set_domain_lexicon"])
+
+        let promptResp = decodeJSON(server.handleRequestLine(encode([
+            "jsonrpc": "2.0", "id": 4, "method": "prompts/get",
+            "params": ["name": "build_domain_lexicon", "arguments": ["topic": "暗黑破坏神4"]]
+        ]))!)
+        let promptMsgs = (promptResp["result"] as! [String: Any])["messages"] as! [[String: Any]]
+        let promptText = (promptMsgs[0]["content"] as! [String: Any])["text"] as! String
+        precondition(promptText.contains("暗黑破坏神4") && promptText.contains("import_words"))
+
+        let parseErr = decodeJSON(server.handleRequestLine("{not valid json")!)
+        precondition((parseErr["error"] as! [String: Any])["code"] as? Int == -32700)
+        let methodErr = decodeJSON(server.handleRequestLine(encode(["jsonrpc": "2.0", "id": 5, "method": "no/such"]))!)
+        precondition((methodErr["error"] as! [String: Any])["code"] as? Int == -32601)
+
+        // 3. Dry-run & real batch import (explicit pinyin + auto pinyin + TSV + weight overwrite)
+        let dryRun = toolPayload(server.handleRequestLine(encode([
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": [
+                "name": "import_words",
+                "arguments": [
+                    "dry_run": true,
+                    "words": [
+                        ["text": "谐角之冠"],
+                        ["text": "军帽", "code": "jun mao", "weight": 20]
+                    ]
+                ]
+            ]
+        ]))!)
+        precondition(!dryRun.isError && dryRun.json?["imported"] as? Int == 2 && dryRun.json?["total_personal_words"] as? Int == 0)
+
+        let realImport = toolPayload(server.handleRequestLine(encode([
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": [
+                "name": "import_words",
+                "arguments": [
+                    "words": [
+                        ["text": "谐角之冠", "weight": 50],
+                        ["text": "无星夜空之戒"],
+                        ["text": "祖父", "code": "zu fu", "weight": 30],
+                        ["text": "坏词", "code": "12345"]
+                    ],
+                    "tsv": "# 暗黑4词库\n安达莉尔的仪容\n泰瑞尔之力\ttai rui er zhi li\t40\n祖父\tzufu\t10\n"
+                ]
+            ]
+        ]))!)
+        precondition(!realImport.isError)
+        precondition(realImport.json?["imported"] as? Int == 5)
+        precondition(realImport.json?["skipped"] as? Int == 1)
+        precondition(realImport.json?["failed_count"] as? Int == 1)
+        precondition(realImport.json?["total_personal_words"] as? Int == 5)
+
+        // Verify live SQLite lookup works immediately
+        let lexicon = try PinyinLexicon(url: dbURL, domainDatabaseURL: domainDB)
+        let w1 = try lexicon.words(for: "xiejiaozhiguan", limit: 5)
+        let w2 = try lexicon.words(for: "wuxingyekongzhijie", limit: 5)
+        let w3 = try lexicon.words(for: "andalierdeyirong", limit: 5)
+        let w4 = try lexicon.words(for: "tairuierzhili", limit: 5)
+        precondition(w1 == ["谐角之冠"] && w2 == ["无星夜空之戒"] && w3 == ["安达莉尔的仪容"] && w4 == ["泰瑞尔之力"])
+
+        // Overwrite weight test
+        let updateWeight = toolPayload(server.handleRequestLine(encode([
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": [
+                "name": "import_words",
+                "arguments": [
+                    "overwrite_weight": true,
+                    "words": [["text": "祖父", "code": "zufu", "weight": 99]]
+                ]
+            ]
+        ]))!)
+        precondition(!updateWeight.isError && updateWeight.json?["updated"] as? Int == 1)
+
+        // List & query
+        let list = toolPayload(server.handleRequestLine(encode([
+            "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+            "params": ["name": "list_personal_words", "arguments": ["query": "祖父"]]
+        ]))!)
+        precondition(!list.isError && list.json?["total_matched"] as? Int == 1)
+        let matchedWords = list.json?["words"] as! [[String: Any]]
+        precondition(matchedWords[0]["weight"] as? Int == 99)
+
+        // Remove words
+        let removed = toolPayload(server.handleRequestLine(encode([
+            "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+            "params": [
+                "name": "remove_words",
+                "arguments": ["words": [["text": "祖父"], ["text": "泰瑞尔之力", "code": "tairuierzhili"]]]
+            ]
+        ]))!)
+        precondition(!removed.isError && removed.json?["removed"] as? Int == 2 && removed.json?["total_personal_words"] as? Int == 3)
+
+        // Domain lexicons (when bundled domain DB is provided)
+        if let domainDB, FileManager.default.fileExists(atPath: domainDB.path) {
+            let domainsResp = toolPayload(server.handleRequestLine(encode([
+                "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+                "params": ["name": "list_domain_lexicons", "arguments": [:]]
+            ]))!)
+            let domains = domainsResp.json?["domains"] as! [[String: Any]]
+            precondition(!domains.isEmpty)
+            let firstID = domains[0]["id"] as! String
+            let setResp = toolPayload(server.handleRequestLine(encode([
+                "jsonrpc": "2.0", "id": 16, "method": "tools/call",
+                "params": ["name": "set_domain_lexicon", "arguments": ["id": firstID, "enabled": true]]
+            ]))!)
+            precondition(!setResp.isError && setResp.json?["enabled"] as? Bool == true)
+            let savedDomains = try lexicon.candidateSettings().domains
+            precondition(savedDomains.contains { $0.rawValue == firstID })
+        }
+
+        // 4. End-to-end stdio subprocess check against dist/AIME.app binary if present
+        let binary = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("dist/AIME.app/Contents/MacOS/AIME")
+        if FileManager.default.isExecutableFile(atPath: binary.path) {
+            let subDB = temp.appendingPathComponent("sub-mcp.sqlite3")
+            let proc = Process()
+            proc.executableURL = binary
+            proc.arguments = ["--mcp", "--db", subDB.path]
+            let inPipe = Pipe()
+            let outPipe = Pipe()
+            proc.standardInput = inPipe
+            proc.standardOutput = outPipe
+            proc.standardError = FileHandle.nullDevice
+            try proc.run()
+            let script = [
+                encode(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": "2025-03-26", "capabilities": [:], "clientInfo": ["name": "cli-test", "version": "1"]]]),
+                encode(["jsonrpc": "2.0", "method": "notifications/initialized"]),
+                encode(["jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": ["name": "import_words", "arguments": ["words": [["text": "末日使者", "weight": 88]]]]]),
+                encode(["jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": ["name": "get_lexicon_info", "arguments": [:]]])
+            ].joined(separator: "\n") + "\n"
+            inPipe.fileHandleForWriting.write(Data(script.utf8))
+            inPipe.fileHandleForWriting.closeFile()
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            precondition(proc.terminationStatus == 0, "AIME --mcp 进程异常退出：\(proc.terminationStatus)")
+            let lines = String(decoding: outData, as: UTF8.self)
+                .split(separator: "\n")
+                .map(String.init)
+            precondition(lines.count == 3, "stdout 应只包含 3 条纯净 JSON-RPC 响应，实际 \(lines.count) 条")
+            let info = toolPayload(lines[2])
+            precondition(!info.isError && info.json?["personal_word_count"] as? Int == 1)
+            let subLexicon = try PinyinLexicon(url: subDB, domainDatabaseURL: nil)
+            let subWords = try subLexicon.words(for: "morishizhe", limit: 5)
+            precondition(subWords == ["末日使者"])
+        }
+
+        print("MCP 服务检查通过：协议握手、自动注音、批量导入/去重/改权/删词、领域词库控制及 stdio 子进程端到端验收。")
+    }
+}

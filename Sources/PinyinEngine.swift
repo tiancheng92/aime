@@ -1,16 +1,17 @@
 import AppKit
 import CRime
 import CryptoKit
+import os
 
 private extension PinyinDictionary {
     var schema: String {
         switch self {
-        case .ice: return "ai_pinyin_ice"
+        case .wanxiang: return "ai_pinyin_wanxiang"
         }
     }
     var fingerprintFile: String {
         switch self {
-        case .ice: return "fuzzy-version-ice"
+        case .wanxiang: return "fuzzy-version-wanxiang"
         }
     }
 }
@@ -68,17 +69,21 @@ final class PinyinEngine {
         try? lexicon?.recordNewWord(PinyinWord(text: text, code: code), alternateCodes: alternateCodes)
     }
 
-    private static var fuzzySyllableMaps = [Int: [String: [String]]]()
+    private static let fuzzySyllableMaps = OSAllocatedUnfairLock<[Int: [String: [String]]]>(initialState: [:])
 
     private static func fuzzySyllableMap(mask: Int) -> [String: [String]] {
-        if let cached = fuzzySyllableMaps[mask] { return cached }
+        if let cached = fuzzySyllableMaps.withLock({ $0[mask] }) { return cached }
         var map = [String: [String]]()
-        for syl in Self.syllables {
+        let syls = Self.syllables
+        for syl in syls {
             let text = String(syl)
             let canonical = PinyinLexicon.fuzzyCanonical(text, mask: mask)
             map[canonical, default: []].append(text)
         }
-        if !Self.syllables.isEmpty { fuzzySyllableMaps[mask] = map }
+        if !syls.isEmpty {
+            let frozen = map
+            fuzzySyllableMaps.withLock { $0[mask] = frozen }
+        }
         return map
     }
 
@@ -139,12 +144,51 @@ final class PinyinEngine {
         return combinations
     }
 
-    // librime is process-wide; each focused client has its own composition session.
-    private static var initialized = false
-    private static var syllables = Set<Substring>()
-    private static var missingLetter = Set<String>()
+    // librime is process-wide; lock-protected shared state keeps static caches data-race free.
+    private struct ProcessState: Sendable {
+        var initialized = false
+        var syllables = Set<Substring>()
+        var missingLetter = Set<String>()
+        var emojiFile: URL?
+        var fuzzyRoot: URL?
+        var resourceVersions = [PinyinDictionary: String]()
+        var compiledSchemas = [PinyinCandidateSettings: String]()
+        var retryAfter = [PinyinCandidateSettings: TimeInterval]()
+    }
+    private static let processState = OSAllocatedUnfairLock<ProcessState>(initialState: ProcessState())
+    private static var initialized: Bool {
+        get { processState.withLock { $0.initialized } }
+        set { processState.withLock { $0.initialized = newValue } }
+    }
+    private static var syllables: Set<Substring> {
+        get { processState.withLock { $0.syllables } }
+        set { processState.withLock { $0.syllables = newValue } }
+    }
+    private static var missingLetter: Set<String> {
+        get { processState.withLock { $0.missingLetter } }
+        set { processState.withLock { $0.missingLetter = newValue } }
+    }
+    private static var emojiFile: URL? {
+        get { processState.withLock { $0.emojiFile } }
+        set { processState.withLock { $0.emojiFile = newValue } }
+    }
+    private struct RerankerState: Sendable {
+        var resources: URL?
+        var instance: NeuralReranker?
+    }
+    private static let rerankerState = OSAllocatedUnfairLock<RerankerState>(initialState: RerankerState())
+    private static let rerankerQueue = DispatchQueue(label: "io.github.tiancheng92.aime.reranker-init", qos: .userInitiated)
 
-    private static var emojiFile: URL?
+    private static func neuralReranker() -> NeuralReranker? {
+        let (existing, res) = rerankerState.withLock { ($0.instance, $0.resources) }
+        if let existing { return existing }
+        guard let res, let loaded = NeuralReranker.shared(resources: res) else { return nil }
+        return rerankerState.withLock { state in
+            if let already = state.instance { return already }
+            state.instance = loaded
+            return loaded
+        }
+    }
     private static let emojiByWord: [String: [String]] = {
         guard let emojiFile, let data = try? String(contentsOf: emojiFile, encoding: .utf8) else { return [:] }
         var words: [String: [String]] = [:]
@@ -178,7 +222,7 @@ final class PinyinEngine {
         guard activeDictionary != dictionary, session != 0 else { return }
         api.clear_composition(session)
         activeDictionary = api.select_schema(session, dictionary.schema) != 0 ? dictionary : nil
-        guard activeDictionary == .ice, englishSession == 0 else { return }
+        guard activeDictionary == .wanxiang, englishSession == 0 else { return }
         let english = api.create_session()
         guard english != 0 else { return }
         if api.select_schema(english, "melt_eng") != 0 {
@@ -192,7 +236,7 @@ final class PinyinEngine {
         guard !initialized else { return }
         guard let resources else { return }
         let built = resources.appendingPathComponent("build")
-        guard FileManager.default.fileExists(atPath: built.appendingPathComponent("ai_pinyin_ice.table.bin").path) else { return }
+        guard FileManager.default.fileExists(atPath: built.appendingPathComponent("ai_pinyin_wanxiang.table.bin").path) else { return }
         if let data = try? String(contentsOf: resources.appendingPathComponent("syllables.txt"), encoding: .utf8) {
             Self.syllables = Set(data.split(separator: "\n"))
             // Only admit omissions with a unique dictionary spelling, such as gon → gong.
@@ -219,6 +263,10 @@ final class PinyinEngine {
         for dictionary in PinyinDictionary.allCases {
             resourceVersions[dictionary] = try? String(contentsOf: resources.appendingPathComponent(dictionary.fingerprintFile),
                                                       encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        rerankerState.withLock { $0.resources = resources }
+        rerankerQueue.async {
+            _ = Self.neuralReranker()
         }
         initialized = true
     }
@@ -276,7 +324,7 @@ final class PinyinEngine {
         return (movingLeft ? position < caret : position > caret) ? position : fallback
     }
 
-    func candidates(for input: String, limit: Int) -> [String] {
+    func candidates(for input: String, limit: Int, context: String = "") -> [String] {
         candidateAnnotations.removeAll(keepingCapacity: true)
         candidateSettings = currentSettings ?? candidateSettings
         selectDictionary(candidateSettings.dictionary)
@@ -302,6 +350,8 @@ final class PinyinEngine {
 
         var words = textCandidates(for: input, limit: limit)
         var annotations = Array<String?>(repeating: nil, count: words.count)
+
+        applyNeuralRerank(input: input, context: context, words: &words, annotations: &annotations)
 
         // Date / time / weekday quick expansions (rq/date, sj/time, xq/week).
         if let expansion = InputExpansions.dateTimeCandidates(for: input) {
@@ -417,9 +467,68 @@ final class PinyinEngine {
         }
     }
 
+    private func applyNeuralRerank(input: String, context: String, words: inout [String], annotations: inout [String?]) {
+        guard candidateSettings.neuralRerankEnabled, Self.initialized,
+              !input.contains(where: \.isUppercase),
+              let reranker = Self.neuralReranker() else { return }
+
+        let trimmedContext = context.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasContext = !trimmedContext.isEmpty
+        // Without preceding context, Wanxiang + Rime userdb already hold exact word frequency and user adaptation;
+        // only intervene on longer phrases/sentences where a strong margin exists.
+        if !hasContext && input.count < 10 { return }
+
+        // Only rerank Rime candidates that cover the ENTIRE input (never mix prefixes, personal/domain words, or literals).
+        // When fuzzyNaturalRank is off, never let fuzzySession candidates leapfrog exact-pinyin candidates.
+        let allowFuzzyPromote = candidateSettings.fuzzyNaturalRank || candidateSettings.fuzzyMask == 0
+        var eligibleIndices = [Int]()
+        var eligibleWords = [String]()
+        eligibleIndices.reserveCapacity(NeuralReranker.maxCandidates)
+        eligibleWords.reserveCapacity(NeuralReranker.maxCandidates)
+        for index in words.indices {
+            guard eligibleIndices.count < NeuralReranker.maxCandidates else { break }
+            guard case .rime(let sid, _) = displayed[index],
+                  (allowFuzzyPromote || sid == session),
+                  remainder(after: index) == "",
+                  words[index].unicodeScalars.contains(where: \.properties.isIdeographic) else { continue }
+            eligibleIndices.append(index)
+            eligibleWords.append(words[index])
+        }
+        guard eligibleIndices.count >= 2,
+              let logits = reranker.score(context: hasContext ? context : "", spelling: input,
+                                          syllables: Self.syllables, candidates: eligibleWords),
+              logits.count == eligibleIndices.count else { return }
+
+        let combined: [Float]
+        if hasContext {
+            // Gentle Wanxiang rank prior preserves Wanxiang's order on near-ties while letting
+            // clear contextual disambiguation (typical logit margin +2..+9) promote cleanly.
+            combined = logits.enumerated().map { $0.element - 0.35 * Float($0.offset) }
+        } else {
+            guard let best = logits.max(), best - logits[0] >= 1.5 else { return }
+            combined = logits.enumerated().map { $0.element - 0.45 * Float($0.offset) }
+        }
+
+        let sortedOrder = eligibleIndices.indices.sorted { a, b in
+            if combined[a] != combined[b] { return combined[a] > combined[b] }
+            return a < b
+        }
+        guard sortedOrder != Array(eligibleIndices.indices) else { return }
+
+        let originalWords = eligibleIndices.map { words[$0] }
+        let originalDisplayed = eligibleIndices.map { displayed[$0] }
+        let originalAnnotations = eligibleIndices.map { annotations[$0] }
+        for (slot, source) in sortedOrder.enumerated() {
+            let dest = eligibleIndices[slot]
+            words[dest] = originalWords[source]
+            displayed[dest] = originalDisplayed[source]
+            annotations[dest] = originalAnnotations[source]
+        }
+    }
+
     private func textCandidates(for input: String, limit: Int) -> [String] {
         let local = localCandidates(for: input, limit: limit)
-        guard activeDictionary == .ice, englishSession != 0, limit > 0, !input.isEmpty,
+        guard activeDictionary == .wanxiang, englishSession != 0, limit > 0, !input.isEmpty,
               input.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || $0 == 39 }) else { return local }
 
         // The upstream prism generates uppercase aliases for short acronyms and lowercase aliases from four letters.
@@ -651,15 +760,17 @@ final class PinyinEngine {
         return capitals.count > 1 ? capitals.endIndex : word.endIndex
     }
 
-    private static var englishWordCache = [String: Bool]()
+    private static let englishWordCache = OSAllocatedUnfairLock<[String: Bool]>(initialState: [:])
 
     private static func isEnglishWord(_ text: Substring) -> Bool {
         let key = String(text)
-        if let cached = englishWordCache[key] { return cached }
+        if let cached = englishWordCache.withLock({ $0[key] }) { return cached }
         let valid = NSSpellChecker.shared.checkSpelling(of: key, startingAt: 0, language: "en_US", wrap: false,
                                                         inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
-        if englishWordCache.count >= 1024 { englishWordCache.removeAll(keepingCapacity: true) }
-        englishWordCache[key] = valid
+        englishWordCache.withLock { cache in
+            if cache.count >= 1024 { cache.removeAll(keepingCapacity: true) }
+            cache[key] = valid
+        }
         return valid
     }
 
@@ -814,10 +925,22 @@ final class PinyinEngine {
 }
 
 extension PinyinEngine {
-    private static var fuzzyRoot: URL?
-    private static var resourceVersions = [PinyinDictionary: String]()
-    private static var compiledSchemas = [PinyinCandidateSettings: String]()
-    private static var retryAfter = [PinyinCandidateSettings: TimeInterval]()
+    private static var fuzzyRoot: URL? {
+        get { processState.withLock { $0.fuzzyRoot } }
+        set { processState.withLock { $0.fuzzyRoot = newValue } }
+    }
+    private static var resourceVersions: [PinyinDictionary: String] {
+        get { processState.withLock { $0.resourceVersions } }
+        set { processState.withLock { $0.resourceVersions = newValue } }
+    }
+    private static var compiledSchemas: [PinyinCandidateSettings: String] {
+        get { processState.withLock { $0.compiledSchemas } }
+        set { processState.withLock { $0.compiledSchemas = newValue } }
+    }
+    private static var retryAfter: [PinyinCandidateSettings: TimeInterval] {
+        get { processState.withLock { $0.retryAfter } }
+        set { processState.withLock { $0.retryAfter = newValue } }
+    }
     private static let fuzzyRules: [String: [String]] = [
         "z/zh": ["^zh/z", "^z([^h])/zh$1"],
         "c/ch": ["^ch/c", "^c([^h])/ch$1"],

@@ -159,19 +159,26 @@ enum DictationInteractionCheck {
         mic.send?(.final("已切走"))
         precondition(editor.string == committed, "失去输入焦点后不得上屏")
 
-        let custom = GestureBinding(key: ShortcutKey(kVK_F15, "F15"), gesture: .single)
-        try settings.setGesture(custom, for: .dictate)
-        func tap() {
+        do {
+            try settings.setGesture(GestureBinding(key: ShortcutKey(kVK_F15, "F15"), gesture: .single), for: .dictate, slot: 1)
+            preconditionFailure("听写不应允许单按")
+        } catch is ShortcutSettingsError {}
+        let custom = GestureBinding(key: ShortcutKey(kVK_F15, "F15"), gesture: .hold)
+        try settings.setGesture(custom, for: .dictate, slot: 1)
+        func holdCustom(in target: CompositionTarget) {
             precondition(editor.composition.gestureKey(custom.key.chord, pressed: true, target: target))
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.45))
+        }
+        func releaseCustom(in target: CompositionTarget) {
             precondition(editor.composition.gestureKey(custom.key.chord, pressed: false, target: target))
         }
         let stops = mic.stops
-        tap()
+        holdCustom(in: target)
         mic.send?(.partial("自定义"))
-        tap()
+        releaseCustom(in: target)
         precondition(mic.stops == stops + 1)
         mic.send?(.final("自定义"))
-        precondition(editor.string == "自定义" + committed, "已有单按手势应再次触发停止并直接上屏")
+        precondition(editor.string == "自定义" + committed, "第二条听写长按快捷键应正常触发并松手直接上屏")
 
         let firstField = AXUIElementCreateApplication(1001)
         let otherField = AXUIElementCreateApplication(1002)
@@ -185,14 +192,12 @@ enum DictationInteractionCheck {
         hostClient.text = "前旧后"
         hostClient.selection = NSRange(location: 1, length: 1)
         let hostTarget = CompositionTarget.system(hostClient)
-        precondition(editor.composition.gestureKey(custom.key.chord, pressed: true, target: hostTarget))
-        precondition(editor.composition.gestureKey(custom.key.chord, pressed: false, target: hostTarget))
-        precondition(editor.composition.gestureKey(custom.key.chord, pressed: true, target: hostTarget))
-        precondition(editor.composition.gestureKey(custom.key.chord, pressed: false, target: hostTarget))
+        holdCustom(in: hostTarget)
+        releaseCustom(in: hostTarget)
         mic.send?(.final("语音上屏"))
         precondition(hostClient.lastReplacementRange == NSRange(location: NSNotFound, length: NSNotFound),
                      "听写上屏应使用 NSNotFound 替换当前选区，兼容不支持显式 replacementRange 的宿主")
         precondition(hostClient.text == "前语音上屏后", "系统宿主应正常替换选区并上屏")
-        print("听写交互通过：长按、松手直接上屏、提早或迟到的识别、统计、取消、换焦点、AX超时容错、IMK替换范围兼容、继续输入及原有手势。")
+        print("听写交互通过：长按、双槽位绑定、松手直接上屏、提早或迟到的识别、统计、取消、换焦点、AX超时容错、IMK替换范围兼容、继续输入及原有手势。")
     }
 }

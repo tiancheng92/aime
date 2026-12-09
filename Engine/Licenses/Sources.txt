@@ -10,17 +10,22 @@ Rime prelude: https://github.com/rime/rime-prelude (LGPL-3.0).
 librime-octagram: https://github.com/lotem/librime-octagram (GPL-3.0).
 
 The offline Simplified Chinese language model wanxiang-lts-zh-hans.gram comes
-from amzxyz/RIME-LMDG (LTS release):
-https://github.com/amzxyz/RIME-LMDG/releases/tag/LTS
+from amzxyz/rime-wanxiang-data (LTS release, CC BY 4.0; see CC-BY-4.0.txt):
+https://github.com/amzxyz/rime-wanxiang-data/releases/tag/LTS
 
-The rime-ice Chinese dictionary, radical_pinyin lookup schema/dictionary, emoji
-lookup table, and melt_eng English dictionary come from iDvel and the rime-ice
-contributors at revision fbcc4a40e88062ec5924df7b302dc4c0e9f45359:
+The Chinese dictionary tables (zi, jichu, cuoyin, duoyin, diming, mingren,
+yiren) are adapted from amzxyz/rime-wanxiang Base release v18.2.4 (CC BY 4.0;
+see CC-BY-4.0.txt):
+https://github.com/amzxyz/rime-wanxiang/releases/tag/v18.2.4
+Tone diacritics are normalized to toneless ASCII pinyin (preserving ü as v
+for lü/nü and mapping interjections n/ng/m to en/eng/me) and duplicate
+same-reading entries are merged by summing weights.
+
+The radical_pinyin lookup schema/dictionary, emoji lookup table, and melt_eng
+English dictionary come from iDvel and the rime-ice contributors at revision
+fbcc4a40e88062ec5924df7b302dc4c0e9f45359:
 https://github.com/iDvel/rime-ice/tree/fbcc4a40e88062ec5924df7b302dc4c0e9f45359
 The project declares GNU GPL version 3 only. See GPL-3.0.txt.
-The unmodified Chinese tables (8105, base, ext, tencent, others) are included in
-Contents/Resources/Rime/cn_dicts. Each source file retains its own attribution
-and notes.
 
 The unmodified emoji lookup table in Contents/Resources/Rime/opencc/emoji.txt
 comes from the same GPL-3.0-only rime-ice revision. See GPL-3.0.txt and
@@ -42,3 +47,10 @@ SHA-256 checksums, and attribution.
 
 The optional Chinese/English mixed terminology dictionary is adapted from
 dicts/mixed.dict.yaml in amzxyz/rime-wanxiang (CC BY 4.0; see CC-BY-4.0.txt).
+
+The offline neural context reranker (ZhiyiReranker.mlmodelc, zhiyi_ngram.bin,
+zhiyi_vocab.json) is converted from the word-choice branch of Zhiyi
+zhen-feather-1127 (zhiyi-ime/zhiyi-zhen-feather-E28M, commit
+bdc47101727eb486fec256b5d9b95a1be4134c32, Apache License 2.0):
+https://huggingface.co/zhiyi-ime/zhiyi-zhen-feather-E28M
+The 32k Unigram vocabulary is derived from jhu-clsp/mmBERT-small (MIT).

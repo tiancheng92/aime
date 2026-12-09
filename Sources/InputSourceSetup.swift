@@ -68,6 +68,7 @@ enum InputSourceSetup {
         return false
     }
 
+    @MainActor
     static func openSettings() {
         let app = Bundle.main
         var status = TISRegisterInputSource(app.bundleURL as CFURL)
@@ -131,15 +132,16 @@ struct UnlockSelection {
     }
 }
 
+@MainActor
 final class UnlockInputSourceMonitor: NSObject {
     private var state: UnlockSelection
     private var retry: Timer?
     private var unlockedAt: TimeInterval = 0
     private var sourceRevision = 0
-    private let lastInputAt: () -> TimeInterval
+    private let lastInputAt: @MainActor () -> TimeInterval
     private let notifications = DistributedNotificationCenter.default()
 
-    init?(modeID: String? = InputSourceSetup.modeID, lastInputAt: @escaping () -> TimeInterval) {
+    init?(modeID: String? = InputSourceSetup.modeID, lastInputAt: @escaping @MainActor () -> TimeInterval) {
         guard let mode = modeID else { return nil }
         state = UnlockSelection(modeID: mode)
         self.lastInputAt = lastInputAt
@@ -153,7 +155,7 @@ final class UnlockInputSourceMonitor: NSObject {
         observe()
     }
 
-    deinit {
+    isolated deinit {
         retry?.invalidate()
         notifications.removeObserver(self)
     }
@@ -170,11 +172,16 @@ final class UnlockInputSourceMonitor: NSObject {
         guard state.awaitingDesktop, retry?.isValid != true else { return }
         // loginwindow can still own focus when it posts the unlock notification.
         let deadline = unlockedAt + 3
-        retry = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
-            if ProcessInfo.processInfo.systemUptime >= deadline { self.state.expire() }
-            self.observe()
-            if !self.state.awaitingDesktop { timer.invalidate() }
+        retry = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if ProcessInfo.processInfo.systemUptime >= deadline { self.state.expire() }
+                self.observe()
+                if !self.state.awaitingDesktop {
+                    self.retry?.invalidate()
+                    self.retry = nil
+                }
+            }
         }
     }
 
@@ -195,7 +202,7 @@ final class UnlockInputSourceMonitor: NSObject {
               let source, let host, let target = InputSourceSetup.enabledSource(state.modeID) else { return }
         let unlock = unlockedAt
         let revision = sourceRevision
-        let stillValid = { [weak self] in
+        let stillValid: @MainActor @Sendable () -> Bool = { [weak self] in
             guard let self else { return false }
             return self.unlockedAt == unlock && self.sourceRevision == revision &&
                 (source != self.state.modeID || self.lastInputAt() < unlock)
@@ -228,13 +235,25 @@ enum FocusedInputSourceSelection {
     private static let remotePort = symbol("CFMessagePortCreatePerProcessRemote", as: RemotePort.self)
     private static let flatten = symbol("_CreateFlattenedInputSource", as: Flatten.self)
 
-    static func keyboardFocusMatches(_ pid: pid_t) -> Bool? {
+    static func keyboardFocusPID() -> pid_t? {
         guard let keyFocus, let processID else { return nil }
-        guard pid > 0, pid != getpid() else { return false }
         var serial = ProcessSerialNumber()
         var ignored = DarwinBoolean(false)
         var focusedPID: pid_t = 0
-        return keyFocus(&serial, &ignored) == noErr && processID(&serial, &focusedPID) == noErr && focusedPID == pid
+        guard keyFocus(&serial, &ignored) == noErr,
+              processID(&serial, &focusedPID) == noErr,
+              focusedPID > 0, focusedPID != getpid() else { return nil }
+        return focusedPID
+    }
+
+    static func keyboardFocusApplication() -> NSRunningApplication? {
+        keyboardFocusPID().flatMap { NSRunningApplication(processIdentifier: $0) }
+    }
+
+    static func keyboardFocusMatches(_ pid: pid_t) -> Bool? {
+        guard keyFocus != nil, processID != nil else { return nil }
+        guard pid > 0, pid != getpid() else { return false }
+        return keyboardFocusPID() == pid
     }
 
     private static func hasKeyboardFocus(_ pid: pid_t) -> Bool {
@@ -244,12 +263,9 @@ enum FocusedInputSourceSelection {
         return keyboardFocusMatches(pid) == true
     }
 
+    @MainActor
     static func select(_ source: TISInputSource, replacing expected: String, for pid: pid_t,
-                       whileValid: @escaping () -> Bool, completion: @escaping (Bool) -> Void) {
-        guard Thread.isMainThread else {
-            DispatchQueue.main.async { select(source, replacing: expected, for: pid, whileValid: whileValid, completion: completion) }
-            return
-        }
+                       whileValid: @escaping @MainActor @Sendable () -> Bool, completion: @escaping @MainActor @Sendable (Bool) -> Void) {
         guard whileValid(), InputSourceSetup.selectedID == expected, let flatten, let remotePort, hasKeyboardFocus(pid),
               let id = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else {
             DispatchQueue.main.async { completion(false) }
@@ -264,13 +280,14 @@ enum FocusedInputSourceSelection {
             DispatchQueue.main.async { completion(false) }
             return
         }
+        let payload = data as Data
         // The host can synchronously call back into our IMK server while processing this request.
         DispatchQueue.global(qos: .userInitiated).async {
             let result: Bool
             if let port = remotePort(nil, "com.apple.tsm.portname" as CFString, pid)?.takeRetainedValue(),
                DispatchQueue.main.sync(execute: { whileValid() && InputSourceSetup.selectedID == expected && hasKeyboardFocus(pid) }) {
                 var reply: Unmanaged<CFData>?
-                let status = CFMessagePortSendRequest(port, 7, data, 0.3, 0.3, CFRunLoopMode.defaultMode.rawValue, &reply)
+                let status = CFMessagePortSendRequest(port, 7, payload as CFData, 0.3, 0.3, CFRunLoopMode.defaultMode.rawValue, &reply)
                 let response = reply?.takeRetainedValue()
                 let fields = response.flatMap {
                     CFPropertyListCreateWithData(nil, $0, 0, nil, nil)?.takeRetainedValue() as? [String: Any]

@@ -8,8 +8,13 @@ enum BrowserInputContext: Equatable {
     case unknown
 }
 
+private struct AXObserverBox: @unchecked Sendable {
+    let value: AXObserver
+}
+
 /// Called on the input method's main thread. All cross-process AX reads and registrations
 /// are made on the worker: a browser may itself be waiting for a synchronous IMK reply.
+@MainActor
 final class BrowserFocus {
     static let shared = BrowserFocus()
     var onConfirmedContext: ((String, BrowserInputContext) -> Void)?
@@ -45,7 +50,9 @@ final class BrowserFocus {
             stop()
             pid = front.processIdentifier
             browser = bundleID
-            let poll = Timer(timeInterval: 0.45, repeats: true) { [weak self] _ in self?.sample() }
+            let poll = Timer(timeInterval: 0.45, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.sample() }
+            }
             poll.tolerance = 0.07
             RunLoop.main.add(poll, forMode: .common)
             timer = poll
@@ -107,16 +114,17 @@ final class BrowserFocus {
                 }
                 result = Self.read(app)
             }
-            DispatchQueue.main.async { [weak self, freshObserver, result] in
+            let createdObserver = freshObserver.map(AXObserverBox.init)
+            DispatchQueue.main.async { [weak self, createdObserver, result] in
                 guard let self, self.pid == pid, self.visit == requestedVisit else { return }
                 self.reading = false
                 guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, AXIsProcessTrusted() else {
                     self.stop()
                     return
                 }
-                if self.observer == nil, let freshObserver {
-                    self.observer = freshObserver
-                    CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(freshObserver), .commonModes)
+                if self.observer == nil, let createdObserver {
+                    self.observer = createdObserver.value
+                    CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(createdObserver.value), .commonModes)
                 }
                 guard requested == self.revision else { self.sample(); return }
                 self.cached = result
@@ -126,9 +134,12 @@ final class BrowserFocus {
         }
     }
 
-    private static func observe(_ app: AXUIElement, pid: pid_t) -> AXObserver? {
+    nonisolated private static func observe(_ app: AXUIElement, pid: pid_t) -> AXObserver? {
         var result: AXObserver?
-        guard AXObserverCreate(pid, { observer, _, _, _ in BrowserFocus.shared.observedChange(observer) }, &result) == .success,
+        guard AXObserverCreate(pid, { observer, _, _, _ in
+            let box = AXObserverBox(value: observer)
+            MainActor.assumeIsolated { BrowserFocus.shared.observedChange(box.value) }
+        }, &result) == .success,
               let result else { return nil }
         // Avoid value-changed notifications on arbitrary inline text while the user types.
         for name in [kAXFocusedUIElementChangedNotification, kAXFocusedWindowChangedNotification,
@@ -138,19 +149,19 @@ final class BrowserFocus {
         return result
     }
 
-    static func isAddressBar(identifier: String?, classes: [String], roles: [String]) -> Bool {
+    nonisolated static func isAddressBar(identifier: String?, classes: [String], roles: [String]) -> Bool {
         roles.contains("AXToolbar") && !roles.contains("AXWebArea") &&
             (identifier == "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD" || classes.contains("OmniboxViewViews"))
     }
 
-    static func pageContext(windowDocument: String?, reachedWindow: Bool, webAreaURL: @autoclosure () -> String?) -> BrowserInputContext {
+    nonisolated static func pageContext(windowDocument: String?, reachedWindow: Bool, webAreaURL: @autoclosure () -> String?) -> BrowserInputContext {
         let document = windowDocument ?? (reachedWindow ? webAreaURL() : nil)
         guard let document, let url = URL(string: document), let scheme = url.scheme?.lowercased(),
               scheme == "https" || scheme == "http", let host = url.host, !host.isEmpty else { return .unknown }
         return .page(host.lowercased())
     }
 
-    private static func read(_ app: AXUIElement) -> BrowserInputContext {
+    nonisolated private static func read(_ app: AXUIElement) -> BrowserInputContext {
         guard let window = element(app, kAXFocusedWindowAttribute),
               let focus = element(app, kAXFocusedUIElementAttribute) else { return .unknown }
         let deadline = ProcessInfo.processInfo.systemUptime + 0.30
@@ -179,19 +190,19 @@ final class BrowserFocus {
                            webAreaURL: urlAttribute(outerWebArea, kAXURLAttribute))
     }
 
-    private static func attribute(_ node: AXUIElement, _ name: String) -> CFTypeRef? {
+    nonisolated private static func attribute(_ node: AXUIElement, _ name: String) -> CFTypeRef? {
         AXUIElementSetMessagingTimeout(node, 0.12)
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(node, name as CFString, &value) == .success else { return nil }
         return value
     }
 
-    private static func element(_ node: AXUIElement, _ name: String) -> AXUIElement? {
+    nonisolated private static func element(_ node: AXUIElement, _ name: String) -> AXUIElement? {
         guard let value = attribute(node, name), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         return (value as! AXUIElement)
     }
 
-    private static func urlAttribute(_ node: AXUIElement, _ name: String) -> String? {
+    nonisolated private static func urlAttribute(_ node: AXUIElement, _ name: String) -> String? {
         let value = attribute(node, name)
         return (value as? URL)?.absoluteString ?? value as? String
     }

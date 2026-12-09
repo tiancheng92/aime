@@ -2,9 +2,9 @@
 # encoding: utf-8
 
 schema:
-  schema_id: ai_pinyin_ice
-  name: 雾凇拼音
-  version: "2"
+  schema_id: ai_pinyin_wanxiang
+  name: 万象拼音
+  version: "1"
   dependencies:
     - melt_eng
 
@@ -36,11 +36,11 @@ engine:
 
 grammar:
   language: wanxiang-lts-zh-hans
-  collocation_max_length: 5
+  collocation_max_length: 6
   collocation_min_length: 2
-  collocation_penalty: -12
-  non_collocation_penalty: -12
-  weak_collocation_penalty: -24
+  collocation_penalty: -14
+  non_collocation_penalty: -6
+  weak_collocation_penalty: -100
   rear_penalty: -18
 
 speller:
@@ -94,12 +94,13 @@ speller:
     - derive/([jqx])iong$/$1oign/correction
 
 translator:
-  dictionary: ai_pinyin_ice
-  user_dict: ai_pinyin_ice
-  prism: ai_pinyin_ice
+  dictionary: ai_pinyin_wanxiang
+  user_dict: ai_pinyin_wanxiang
+  prism: ai_pinyin_wanxiang
+  enable_completion: true
   enable_word_completion: true
   contextual_suggestions: false
-  max_homophones: 7
+  max_homophones: 8
   max_homographs: 7
   preedit_format:
     - xform/([nl])v/$1ü/

@@ -20,18 +20,15 @@ fetch() {
 }
 fetch librime.tar.bz2 https://github.com/rime/librime/releases/download/1.18.0/rime-1.18.0-macOS-universal.tar.bz2 e82c4986b4efae96887d25097cbf712b6f47ab1cb27a36d4222dff9ff597568e
 fetch Squirrel.pkg https://github.com/rime/squirrel/releases/download/1.1.2/Squirrel-1.1.2.pkg 614746013212937623d5bbab9901e9c43d1ec937aa32307d6b6092a05e308287
-fetch wanxiang-lts-zh-hans.gram https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/wanxiang-lts-zh-hans.gram 3fc15e6865b568fce55bee0347587bd3061faf10442f689debe598d6862eebdb
+fetch wanxiang-lts-zh-hans.gram https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/wanxiang-lts-zh-hans.gram 9dee9f9135e46dd953cfd4d233d566d839f2447738503d6047211b2313ef8bf6
+wanxiang_version=v18.2.4
+fetch "wanxiang-base-$wanxiang_version.zip" "https://github.com/amzxyz/rime-wanxiang/releases/download/$wanxiang_version/rime-wanxiang-base.zip" a62c2c580d343c679a0871c841fe7febae2caa612cdebe8efb553afe0dd0058d
 ice_revision=fbcc4a40e88062ec5924df7b302dc4c0e9f45359
 ice_file() {
     local relative=$1 digest=$2 filename=${1##*/}
     fetch "ice-$ice_revision-$filename" "https://raw.githubusercontent.com/iDvel/rime-ice/$ice_revision/$relative" "$digest"
     cp "$cache/ice-$ice_revision-$filename" "$data/$relative"
 }
-ice_file cn_dicts/8105.dict.yaml 1f9a42b91dea6982baee2551981780271aeffd78876662b9c9f324e56b37b120
-ice_file cn_dicts/base.dict.yaml 6b5dc3b0663526166bb11a558876b857bc5e29a3e461dd6c31907715e9428edc
-ice_file cn_dicts/ext.dict.yaml 08ae8f6c5a2c1a5a4413559aad22accc4abfe40a5079b94e79319e04a36dd094
-ice_file cn_dicts/tencent.dict.yaml af31db5df83239e50ee6da015ab5801953be544117fcf7419988ca315f55102b
-ice_file cn_dicts/others.dict.yaml c7475d773e619f61b88d47fa8ec789aba02aa0d1c98edaed309e53487b048b32
 ice_file opencc/emoji.txt 09e29b83ad367ea273e9ab438e572a7621649d93b36924ead28852762d2898b1
 ice_file melt_eng.schema.yaml 81d01938e2c06c6b8c1cef15fee21955e3d6878cfa78e46545fffc3f51769829
 ice_file melt_eng.dict.yaml e23bd4ea294d5e04e7b50fbd160fb253e489f44f28c2b8911af276d96db04973
@@ -60,10 +57,10 @@ cp -c "$cache/wanxiang-lts-zh-hans.gram" "$data/wanxiang-lts-zh-hans.gram" 2>/de
 for file in default.yaml key_bindings.yaml punctuation.yaml symbols.yaml; do
     cp "$schemas/$file" "$data/"
 done
-LC_ALL=C awk -F '\t' '$2 ~ /^[a-z]+$/ && $2 ~ /[aeiouv]/ {print $2}' "$data/cn_dicts/8105.dict.yaml" | LC_ALL=C sort -u >"$data/syllables.txt"
+python3 -B "$root/scripts/prepare-wanxiang-dicts.py" "$cache/wanxiang-base-$wanxiang_version.zip" "$data/cn_dicts" "$data/syllables.txt"
 cp -R "$root/Engine/Licenses" "$app/Contents/Resources/."
 cp "$root/Engine/"*.custom.yaml "$data/"
-cp "$root/Engine/ai_pinyin_ice."{dict,schema}.yaml "$data/"
+cp "$root/Engine/ai_pinyin_wanxiang."{dict,schema}.yaml "$data/"
 work=$(mktemp -d "$cache/deploy-XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 domains="$root/Engine/DomainLexicons"
@@ -75,8 +72,8 @@ python3 -B "$root/scripts/prepare-domain-lexicons.py" "$domains" "$cache" "$data
 cp -R "$domains" "$app/Contents/Resources/Licenses/"
 # Use the exact deployed dictionaries at runtime; the first keystroke must not compile them.
 RIME_PLUGINS_DIR="$frameworks/rime-plugins" DYLD_LIBRARY_PATH="$dist/lib" "$dist/bin/rime_deployer" --build "$work" "$data" "$data/build"
-test -s "$data/build/ai_pinyin_ice.table.bin"
-test -s "$data/build/ai_pinyin_ice.prism.bin"
+test -s "$data/build/ai_pinyin_wanxiang.table.bin"
+test -s "$data/build/ai_pinyin_wanxiang.prism.bin"
 test -s "$data/build/melt_eng.schema.yaml"
 test -s "$data/build/melt_eng.table.bin"
 test -s "$data/build/melt_eng.prism.bin"
@@ -84,18 +81,48 @@ test -s "$data/build/radical_pinyin.schema.yaml"
 test -s "$data/build/radical_pinyin.table.bin"
 test -s "$data/build/radical_pinyin.prism.bin"
 # Index all compiled system words for auto-learning deduplication.
-word_key=$(cd "$data" && shasum -a 256 ai_pinyin_ice.dict.yaml cn_dicts/*.dict.yaml \
+word_key=$(cd "$data" && shasum -a 256 ai_pinyin_wanxiang.dict.yaml cn_dicts/*.dict.yaml \
     "$root/Engine/index-system-words.c" "$cache/librime.tar.bz2" | shasum -a 256 | cut -d' ' -f1)
 word_index="$cache/system-words-$word_key.sqlite3"
 if [[ ! -s "$word_index" ]]; then
     lookup="$work/lookup"
     mkdir -p "$lookup"
-    DYLD_LIBRARY_PATH="$dist/lib" "$dist/bin/rime_table_decompiler" "$data/build/ai_pinyin_ice.table.bin" "$lookup/ai_pinyin_ice.tsv"
+    DYLD_LIBRARY_PATH="$dist/lib" "$dist/bin/rime_table_decompiler" "$data/build/ai_pinyin_wanxiang.table.bin" "$lookup/ai_pinyin_wanxiang.tsv"
     xcrun clang -O2 -lsqlite3 "$root/Engine/index-system-words.c" -o "$lookup/index"
-    "$lookup/index" "$lookup/words.sqlite3" "$lookup/ai_pinyin_ice.tsv"
+    "$lookup/index" "$lookup/words.sqlite3" "$lookup/ai_pinyin_wanxiang.tsv"
     mv "$lookup/words.sqlite3" "$word_index"
 fi
 cp "$word_index" "$data/system-words.sqlite3"
 # Shared tables and source schemas determine which user-compiled fuzzy prisms are reusable.
-(cd "$data" && shasum -a 256 ai_pinyin_ice.*.yaml cn_dicts/*.dict.yaml build/ai_pinyin_ice.table.bin build/ai_pinyin_ice.prism.bin wanxiang-lts-zh-hans.gram) \
-    | shasum -a 256 | cut -c1-20 >"$data/fuzzy-version-ice"
+(cd "$data" && shasum -a 256 ai_pinyin_wanxiang.*.yaml cn_dicts/*.dict.yaml build/ai_pinyin_wanxiang.table.bin build/ai_pinyin_wanxiang.prism.bin wanxiang-lts-zh-hans.gram) \
+    | shasum -a 256 | cut -c1-20 >"$data/fuzzy-version-wanxiang"
+# Bundle Zhiyi zhen-feather-1127 word-choice CoreML reranker (Apache-2.0, runs on Apple Silicon ANE/GPU).
+zhiyi_commit=bdc47101727eb486fec256b5d9b95a1be4134c32
+zhiyi_src="$cache/zhiyi-feather"
+mkdir -p "$zhiyi_src"
+zhiyi_file() {
+    local name=$1 digest=$2
+    fetch "zhiyi-feather/$name" "https://huggingface.co/zhiyi-ime/zhiyi-zhen-feather-E28M/resolve/$zhiyi_commit/$name" "$digest"
+}
+zhiyi_file model.safetensors 76a4da57d7328d77fb089c0b352e6587465492ec93748a2ba1f33c3256378f72
+zhiyi_file config.json d0c8e99479aa8524545fc0a66ea29ed91885304b064e3a93e0d18278134f83f7
+zhiyi_file tokenizer.json c15b29233af2d53707b61d999037bef16433b48a652651521f038220eb4cf814
+zhiyi_file unified_vocab.json 815f236a184359a1170cc962d186c4775d803f1390124916db8811de3e949af2
+zhiyi_file test_vectors.safetensors 716f69923eb451c1a885a69ca416f372b4e0cee727edab26b52c69c22542930b
+zhiyi_key=$(shasum -a 256 "$zhiyi_src/model.safetensors" "$zhiyi_src/tokenizer.json" "$zhiyi_src/unified_vocab.json" \
+    "$root/scripts/convert-zhiyi-coreml.py" | shasum -a 256 | cut -d' ' -f1)
+zhiyi_out="$cache/zhiyi-coreml-$zhiyi_key"
+if [[ ! -d "$zhiyi_out/ZhiyiReranker.mlmodelc" || ! -s "$zhiyi_out/zhiyi_ngram.bin" || ! -s "$zhiyi_out/zhiyi_vocab.json" ]]; then
+    ml_python="$root/.build/ml-venv/bin/python"
+    if [[ ! -x "$ml_python" ]]; then
+        uv venv "$root/.build/ml-venv" --python 3.12
+        uv pip install --python "$ml_python" torch coremltools safetensors numpy tokenizers
+    fi
+    zhiyi_tmp=$(mktemp -d "$cache/zhiyi-build-XXXXXXXX")
+    "$ml_python" "$root/scripts/convert-zhiyi-coreml.py" "$zhiyi_src" "$zhiyi_tmp"
+    rm -rf "$zhiyi_tmp/ZhiyiReranker.mlpackage" "$zhiyi_out"
+    mv "$zhiyi_tmp" "$zhiyi_out"
+fi
+cp -R "$zhiyi_out/ZhiyiReranker.mlmodelc" "$data/ZhiyiReranker.mlmodelc"
+cp -c "$zhiyi_out/zhiyi_ngram.bin" "$data/zhiyi_ngram.bin" 2>/dev/null || cp "$zhiyi_out/zhiyi_ngram.bin" "$data/zhiyi_ngram.bin"
+cp "$zhiyi_out/zhiyi_vocab.json" "$data/zhiyi_vocab.json"

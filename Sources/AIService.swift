@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import CryptoKit
+import os
 import OSLog
 
 struct AITranslation: Decodable {
@@ -90,24 +91,46 @@ struct AIResponseUsage {
     }
 }
 
-final class AIService {
+final class AIService: Sendable {
     static let shared = AIService(settings: .shared)
     private static let openAIModelsWithNoReasoningEffort: Set<String> = [
         "gpt-5.1", "gpt-5.2", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.5",
         "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra"
     ]
+    private struct ResultCache: Sendable {
+        var entries = [Data: String]()
+        var order = [Data]()
+        var totalBytes = 0
+        static let maxEntries = 512
+        static let maxBytes = 4_194_304
+
+        mutating func store(_ value: String, for key: Data) {
+            let cost = value.utf8.count
+            guard cost <= Self.maxBytes else { return }
+            if let old = entries.updateValue(value, forKey: key) {
+                totalBytes -= old.utf8.count
+            } else {
+                order.append(key)
+            }
+            totalBytes += cost
+            while entries.count > Self.maxEntries || totalBytes > Self.maxBytes, !order.isEmpty {
+                let evicted = order.removeFirst()
+                if let old = entries.removeValue(forKey: evicted) {
+                    totalBytes -= old.utf8.count
+                }
+            }
+        }
+    }
     private let settings: AISettings
     private let statistics: UsageStatistics
     private let session: URLSession
     private let redirectPolicy = AIRedirectPolicy()
-    private let results = NSCache<NSData, NSString>()
+    private let results = OSAllocatedUnfairLock<ResultCache>(initialState: ResultCache())
     private let cacheLog = Logger(subsystem: "io.github.tiancheng92.inputmethod.aime", category: "ai-cache")
 
     init(settings: AISettings, session: URLSession? = nil) {
         self.settings = settings
         self.statistics = UsageStatistics(databaseURL: settings.databaseURL)
-        results.countLimit = 512
-        results.totalCostLimit = 4_194_304
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpCookieStorage = nil
@@ -363,8 +386,9 @@ final class AIService {
             用户正在换一个候选。excluding 是已展示结果。排除这些词义，每批最多返回三个不同的新候选，依次将第一项放在 segments，其他项放在 alternatives（每项也是完整 segments 数组）。不要靠空格或标点凑数。如果没有新的合理读法，返回 {"segments":[],"alternatives":[]}。
             """
         }
-        var mismatchedSource = false
-        let validate: (String) throws -> [AITextCandidate] = { reply in
+        let mismatchedSource = OSAllocatedUnfairLock(initialState: false)
+        let validate: @Sendable (String) throws -> [AITextCandidate] = { reply in
+            mismatchedSource.withLock { $0 = false }
             let options = try Self.decodedOptions(reply, includeAlternatives: !excluding.isEmpty)
             var accepted = [AITextCandidate]()
             var valid = options.isEmpty
@@ -390,7 +414,9 @@ final class AIService {
                 } catch {
                     failure = error
                     if !option.isEmpty, !protection.hasMarker(input.text), input.origins.isEmpty,
-                       !option.map(\.source).joined().utf8.elementsEqual(input.text.utf8) { mismatchedSource = true }
+                       !option.map(\.source).joined().utf8.elementsEqual(input.text.utf8) {
+                        mismatchedSource.withLock { $0 = true }
+                    }
                 }
             }
             if accepted.isEmpty, let failure { throw failure }
@@ -399,7 +425,7 @@ final class AIService {
         }
         do {
             return try await request(instruction: instruction, user: user, validate: validate)
-        } catch where mismatchedSource {
+        } catch where mismatchedSource.withLock({ $0 }) {
             let retry = instruction + "\n上一份分段未覆盖输入原文。请重新逐段从原文直接复制 source，逐字核对拼接结果与输入 text 完全相同；区分英文标点与中文标点。"
             return try await request(instruction: retry, user: user, validate: validate)
         }
@@ -505,7 +531,7 @@ final class AIService {
         let choices: [Choice]
     }
 
-    private func request<Value>(instruction: String, user: String, validate: (String) throws -> Value) async throws -> Value {
+    private func request<Value>(instruction: String, user: String, validate: @Sendable (String) throws -> Value) async throws -> Value {
         let config = try settings.configuration()
         let endpoint = config[config.provider]
         guard config.isConfigured else { throw AIError("请在「AI 服务」中填写接口地址和 API Key，然后选择模型。") }
@@ -513,11 +539,11 @@ final class AIService {
         // Hash the scope and exact messages so cache keys do not retain surrounding editor text.
         let scope = [config.provider.rawValue, url.absoluteString, endpoint.model,
                      endpoint.sealedKey?.base64EncodedString() ?? "", instruction, user]
-        let cacheKey = Data(SHA256.hash(data: try JSONEncoder().encode(scope))) as NSData
+        let cacheKey = Data(SHA256.hash(data: try JSONEncoder().encode(scope)))
         try Task.checkCancellation()
-        if let cached = results.object(forKey: cacheKey) {
+        if let cached = results.withLock({ $0.entries[cacheKey] }) {
             guard config == (try settings.configuration()) else { throw CancellationError() }
-            let result = try validate(cached as String)
+            let result = try validate(cached)
             statistics.recordLocalHit()
             cacheLog.debug("本地结果缓存命中")
             return result
@@ -578,7 +604,7 @@ final class AIService {
             throw error
         }
         try Task.checkCancellation()
-        results.setObject(text as NSString, forKey: cacheKey, cost: text.utf8.count)
+        results.withLock { $0.store(text, for: cacheKey) }
         return result
     }
 }

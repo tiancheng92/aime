@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Carbon
 
+@MainActor
 enum PairedPunctuation {
     static let mates = ["(": ")", "[": "]", "{": "}", "（": "）", "［": "］", "｛": "｝",
                         "【": "】", "〔": "〕", "〖": "〗", "《": "》", "〈": "〉", "「": "」",
@@ -10,8 +11,8 @@ enum PairedPunctuation {
     static let fullWidthClosers = [")": "）", "]": "】", "}": "｝", ">": "》", "\"": "”", "'": "’"]
     private static let syntheticEventTag: Int64 = 0x4149_504C // AIPL
 
-    static var canPostKey: () -> Bool = { AXIsProcessTrusted() }
-    static var postKey: (Int, Int) -> Bool = defaultPostKey
+    static var canPostKey: @MainActor () -> Bool = { AXIsProcessTrusted() }
+    static var postKey: @MainActor (Int, Int) -> Bool = defaultPostKey
 
     static func isSyntheticNavigation(_ event: NSEvent) -> Bool {
         let code = Int(event.keyCode)
@@ -69,6 +70,7 @@ enum PairedPunctuation {
 }
 
 /// The right delimiters are the suffix of the active host mark, ordered from inner to outer.
+@MainActor
 struct PunctuationTail {
     let client: CompositionTarget
     let field: AXUIElement?

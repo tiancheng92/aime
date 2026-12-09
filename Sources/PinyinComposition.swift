@@ -2,6 +2,7 @@ import AppKit
 import Carbon
 import OSLog
 
+@MainActor
 final class PinyinComposition {
     private let contextLog = Logger(subsystem: "io.github.tiancheng92.inputmethod.aime", category: "ai-context")
     private var spelling = ""
@@ -83,20 +84,24 @@ final class PinyinComposition {
             pageObserver = DistributedNotificationCenter.default().addObserver(
                 forName: .pinyinCandidateSettingsChanged, object: path, queue: .main
             ) { [weak self] _ in
-                guard let self, let target = self.candidateTarget else { return }
-                _ = self.refreshCandidatesIfChanged(target)
+                MainActor.assumeIsolated {
+                    guard let self, let target = self.candidateTarget else { return }
+                    _ = self.refreshCandidatesIfChanged(target)
+                }
             }
         }
         observer = NotificationCenter.default.addObserver(forName: .aiConfigurationChanged,
                                                           object: nil, queue: .main) { [weak self] _ in
-            guard let self else { return }
-            self.actionMenu.close()
-            guard self.aiRound else { return }
-            self.clearAssistance(keepingCandidatesIn: self.activeTarget)
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.actionMenu.close()
+                guard self.aiRound else { return }
+                self.clearAssistance(keepingCandidatesIn: self.activeTarget)
+            }
         }
     }
 
-    deinit {
+    isolated deinit {
         if let pageObserver { DistributedNotificationCenter.default().removeObserver(pageObserver) }
         if let observer { NotificationCenter.default.removeObserver(observer) }
         work?.cancel()
@@ -124,7 +129,7 @@ final class PinyinComposition {
         // Carbon delivers both edges to the system IME, including in Command-consuming editors.
         if case .trial = target {
             if event.type == .keyUp { return gestureRecognizer.releaseKey(code: event.keyCode) }
-            if event.type == .keyDown, gestureKey(chord, pressed: true, target: target) { return true }
+            if event.type == .keyDown, !event.isARepeat, gestureKey(chord, pressed: true, target: target) { return true }
         }
         guard event.type == .keyDown else { return false }
         if PairedPunctuation.isSyntheticNavigation(event) { return false }
@@ -165,7 +170,6 @@ final class PinyinComposition {
             }
             flushTail(in: target, preserveSelection: true)
         }
-        if action == .actionMenu { return openActionMenu(target) }
         if actionMenu.handle(event, target: target) { return true }
         if expanded, action == .cancel || (aiRound && noModifiers && event.keyCode == kVK_Escape) {
             collapseCandidates(target)
@@ -266,9 +270,14 @@ final class PinyinComposition {
         if isLetter(text) || (text == "'" && !spelling.isEmpty) {
             if spelling.isEmpty, target.allowsAssistance { compositionOrigin = target.selection.location }
             // Some IMK clients expose the insertion point only before the first marked text.
-            if spelling.isEmpty, let policy = try? aiSettings.configuration(), policy.isConfigured,
-               policy.manualEnabled || policy.automaticEnabled, let start = target.anchor() {
-                initialContext = (target, start)
+            if spelling.isEmpty, target.allowsAssistance {
+                let needsAI = (try? aiSettings.configuration()).map {
+                    $0.isConfigured && ($0.manualEnabled || $0.automaticEnabled)
+                } ?? false
+                let needsNeural = engine.currentSettings?.neuralRerankEnabled ?? engine.candidateSettings.neuralRerankEnabled
+                if (needsAI || needsNeural), let start = target.anchor() {
+                    initialContext = (target, start)
+                }
             }
             spelling.insert(contentsOf: text, at: spelling.index(spelling.startIndex, offsetBy: caret))
             caret += 1
@@ -368,10 +377,9 @@ final class PinyinComposition {
     @discardableResult
     func gestureKey(_ chord: String, pressed: Bool, target: CompositionTarget) -> Bool {
         if !pressed { return gestureRecognizer.up(chord) }
-        let actions = settings.gestures.filter { $0.value.key.chord == chord && !chord.isEmpty }
-        guard !actions.isEmpty, target.allowsAssistance else { return false }
+        let byGesture = settings.gestureActions(for: chord)
+        guard !byGesture.isEmpty, target.allowsAssistance else { return false }
         let selection = target.selection, marked = target.marked
-        let byGesture = Dictionary(uniqueKeysWithValues: actions.map { ($0.value.gesture, $0.key) })
         var startedHeldRecording = false
         gestureRecognizer.down(chord, actions: byGesture, cancelHeldRecording: { [weak self] in
             if startedHeldRecording, self?.recording == true { self?.reset() }
@@ -390,7 +398,7 @@ final class PinyinComposition {
                     englishCounter.finish()
                     actionMenu.directConvert(in: target)
                 }
-            case .menu: _ = openActionMenu(target)
+            case .menu: _ = openActionMenu(target, triggerChord: chord)
             case .dictate:
                 let held = byGesture[.hold] == .dictate
                 if recording {
@@ -404,15 +412,15 @@ final class PinyinComposition {
         return true
     }
 
-    var usesGlobeGesture: Bool { settings.gestures.values.contains { $0.key.chord == ShortcutKey.globeKey.chord } }
+    var usesGlobeGesture: Bool { settings.usesGlobeGesture }
 
     func cancelGestures() {
         gestureRecognizer.cancel()
         if recording { reset() }
     }
 
-    func openActionMenu(_ target: CompositionTarget) -> Bool {
-        if let key = settings.actionMenuKey, actionMenu.handlePreviewShortcut(key.chord, in: target) { return true }
+    func openActionMenu(_ target: CompositionTarget, triggerChord: String? = nil) -> Bool {
+        if let triggerChord, actionMenu.handlePreviewShortcut(triggerChord, in: target) { return true }
         guard phase == .idle || phase == .english, target.allowsAssistance else { return false }
         englishCounter.finish()
         flushTail(in: target, preserveSelection: true)
@@ -470,7 +478,6 @@ final class PinyinComposition {
             guard let value = suggestion else { return true }
             if matchesAnchor(target) { finish(value, target, learning: value) }
             else { clearAssistance(keepingCandidatesIn: target) }
-        case .actionMenu: return openActionMenu(target)
         }
         return true
     }
@@ -488,13 +495,15 @@ final class PinyinComposition {
         page = 0
         selectedSlot = 0
         let limit = full ? Self.fullCandidateLimit : max(Self.initialCandidateLimit, engine.candidateSettings.pageSize * 2)
-        words = engine.candidates(for: candidateInput, limit: limit)
+        let context = (initialContext?.anchor.before ?? "") + converted
+        words = engine.candidates(for: candidateInput, limit: limit, context: context)
         loadedAllCandidates = full || words.count < limit
     }
 
     private func ensureAllCandidates() {
         guard !loadedAllCandidates else { return }
-        words = engine.candidates(for: candidateInput, limit: Self.fullCandidateLimit)
+        let context = (initialContext?.anchor.before ?? "") + converted
+        words = engine.candidates(for: candidateInput, limit: Self.fullCandidateLimit, context: context)
         loadedAllCandidates = true
     }
 
@@ -768,12 +777,14 @@ final class PinyinComposition {
         activeTarget = target
         watch?.invalidate()
         watch = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            let expected = self.anchor?.selection
-            if !target.allowsAssistance || (expected != nil && expected != target.selection)
-                || (self.aiRound && self.suggestion == nil && self.engine.currentSettings?.matchesConversionSettings(self.engine.candidateSettings) != true)
-                || ((self.suggestion != nil || self.recording) && !self.matchesAnchor(target)) {
-                self.clearAssistance(keepingCandidatesIn: target)
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let expected = self.anchor?.selection
+                if !target.allowsAssistance || (expected != nil && expected != target.selection)
+                    || (self.aiRound && self.suggestion == nil && self.engine.currentSettings?.matchesConversionSettings(self.engine.candidateSettings) != true)
+                    || ((self.suggestion != nil || self.recording) && !self.matchesAnchor(target)) {
+                    self.clearAssistance(keepingCandidatesIn: target)
+                }
             }
         }
     }

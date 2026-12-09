@@ -2,6 +2,7 @@ import AppKit
 import Carbon
 
 /// Ordinary English key events belong to the host. Count them only after confirming the edit.
+@MainActor
 final class EnglishInputCounter {
     private struct Pending {
         let target: CompositionTarget

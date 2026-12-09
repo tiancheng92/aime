@@ -6,7 +6,7 @@ resources="$app/Contents/Resources/Rime"
 frameworks="$app/Contents/Frameworks"
 [[ -f "$resources/syllables.txt" ]] || { echo '请先运行 scripts/build.sh。' >&2; exit 1; }
 mkdir -p .build/checks
-flags=(-swift-version 5 -target arm64-apple-macos14.0 -I Engine/CRime -L "$frameworks"
+flags=(-swift-version 6 -target arm64-apple-macos14.0 -I Engine/CRime -L "$frameworks"
        -lrime -Xlinker -rpath -Xlinker "$frameworks")
 sources=()
 for source in Sources/*.swift; do
@@ -27,10 +27,11 @@ check AICheck Sources/AISettings.swift Sources/AIService.swift Sources/AITextPro
 speech=(Sources/AISettings.swift Sources/AIHTTP.swift Sources/CloudASR.swift Sources/UsageStatistics.swift)
 check CloudASRCheck "${speech[@]}"
 check DictationCheck "${speech[@]}" Sources/DictationSession.swift
-check PinyinEngineCheck Sources/PinyinEngine.swift Sources/InputExpansions.swift "${conversion[@]}"
+check PinyinEngineCheck Sources/PinyinEngine.swift Sources/NeuralReranker.swift Sources/InputExpansions.swift "${conversion[@]}"
+check MCPCheck Sources/MCPServer.swift "${conversion[@]}"
 check AppInputModeCheck "${sources[@]}"
 check BrowserFocusCheck Sources/BrowserFocus.swift
-check UsageStatisticsCheck Sources/UsageStatistics.swift Sources/EnglishInputCounter.swift Sources/CompositionTarget.swift Sources/Settings.swift
+check UsageStatisticsCheck Sources/UsageStatistics.swift Sources/EnglishInputCounter.swift Sources/CompositionTarget.swift Sources/InputSourceSetup.swift Sources/Settings.swift
 check SettingsWindowCheck "${sources[@]}"
 check TrialCheck "${sources[@]}"
 check AIInteractionCheck "${sources[@]}"

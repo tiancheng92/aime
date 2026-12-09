@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import os
 
 private struct CheckFailure: LocalizedError {
     let errorDescription: String?
@@ -37,37 +38,39 @@ private final class SpokenFixture: Dictating {
 }
 
 // The mock records only the temporary editor's fixture text. Responses can outlive a selection change.
-private final class InteractionModel: URLProtocol {
-    struct Conversion: Decodable {
+private final class InteractionModel: URLProtocol, @unchecked Sendable {
+    struct Conversion: Decodable, Sendable {
         let before: String
         let after: String
         let spelling: String
         let candidates: [String]
         let fuzzyGroups: [String]
     }
-    struct Call {
+    struct Call: Sendable {
         let user: String
         let input: Conversion?
         let result: String?
         let host: String
         let time: TimeInterval
     }
-    private static let lock = NSLock()
-    private static var recorded: [Call] = []
-    static var calls: [Call] { lock.withLock { recorded } }
-    private static var nextResponse: String?
-    static func replyOnce(with text: String) { lock.withLock { nextResponse = text } }
-    private static var holdNext = false
-    private static var timeoutNext = false
-    static func timeOutOnce() { lock.withLock { timeoutNext = true } }
-    private static var held: DispatchWorkItem?
-    static func holdNextReply() { lock.withLock { holdNext = true } }
-    static var isReplyHeld: Bool { lock.withLock { held != nil } }
-    static func releaseReply() {
-        let work = lock.withLock { let result = held; held = nil; return result }
-        work?.perform()
+    private struct State: Sendable {
+        var recorded: [Call] = []
+        var nextResponse: String?
+        var holdNext = false
+        var timeoutNext = false
+        var held: (@Sendable () -> Void)?
     }
-    private var delivery: DispatchWorkItem?
+    private static let state = OSAllocatedUnfairLock(initialState: State())
+    static var calls: [Call] { state.withLock { $0.recorded } }
+    static func replyOnce(with text: String) { state.withLock { $0.nextResponse = text } }
+    static func timeOutOnce() { state.withLock { $0.timeoutNext = true } }
+    static func holdNextReply() { state.withLock { $0.holdNext = true } }
+    static var isReplyHeld: Bool { state.withLock { $0.held != nil } }
+    static func releaseReply() {
+        let work = state.withLock { s -> (@Sendable () -> Void)? in let result = s.held; s.held = nil; return result }
+        work?()
+    }
+    private let cancelled = OSAllocatedUnfairLock(initialState: false)
 
     private static func segments(for input: Conversion) -> [(String, String)] {
         switch input.spelling {
@@ -108,15 +111,15 @@ private final class InteractionModel: URLProtocol {
             client?.urlProtocol(self, didFailWithError: CheckFailure("模型请求格式错误")); return
         }
         let input = try? JSONDecoder().decode(Conversion.self, from: Data(user.utf8))
-        let reply = Self.lock.withLock {
-            var value = "回复\(Self.recorded.count + 1)"
+        let reply = Self.state.withLock { state in
+            var value = "回复\(state.recorded.count + 1)"
             if user == "嗯我们明天明天下午三点见" { value = "我们明天下午三点见。" }
             var result: String?
             if let input {
                 let segments = Self.segments(for: input)
-                if let override = Self.nextResponse {
+                if let override = state.nextResponse {
                     value = override
-                    Self.nextResponse = nil
+                    state.nextResponse = nil
                 } else {
                     let data = try! JSONSerialization.data(withJSONObject: [
                         "segments": segments.map { ["source": $0.0, "text": $0.1] }
@@ -146,13 +149,13 @@ private final class InteractionModel: URLProtocol {
                     value = "表示评审通过。"
                 }
             }
-            Self.recorded.append(Call(user: user, input: input, result: result, host: request.url!.host!,
-                                      time: ProcessInfo.processInfo.systemUptime))
+            state.recorded.append(Call(user: user, input: input, result: result, host: request.url!.host!,
+                                       time: ProcessInfo.processInfo.systemUptime))
             return value
         }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.delivery?.isCancelled == false else { return }
-            if Self.lock.withLock({ let fail = Self.timeoutNext; Self.timeoutNext = false; return fail }) {
+        let deliver: @Sendable () -> Void = { [weak self] in
+            guard let self, !self.cancelled.withLock({ $0 }) else { return }
+            if Self.state.withLock({ s -> Bool in let fail = s.timeoutNext; s.timeoutNext = false; return fail }) {
                 self.client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
                 return
             }
@@ -162,17 +165,16 @@ private final class InteractionModel: URLProtocol {
             self.client?.urlProtocol(self, didLoad: bytes)
             self.client?.urlProtocolDidFinishLoading(self)
         }
-        delivery = work
-        let paused = Self.lock.withLock {
-            guard Self.holdNext else { return false }
-            Self.holdNext = false
-            Self.held = work
+        let paused = Self.state.withLock { state in
+            guard state.holdNext else { return false }
+            state.holdNext = false
+            state.held = deliver
             return true
         }
-        if !paused { DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work) }
+        if !paused { DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: deliver) }
     }
 
-    override func stopLoading() { delivery?.cancel() }
+    override func stopLoading() { cancelled.withLock { $0 = true } }
 }
 
 @main
@@ -584,8 +586,11 @@ private enum AIInteractionCheck {
         pinyin("nihaoshijie")
         let phrase = try await freshConversion()
         try expect(phrase.input?.candidates.contains("你好") == false, "只覆盖一部分拼音的候选进入了整句请求")
-        guard let segment = panel?.contentView.flatMap({ descendants($0).compactMap { $0 as? NSButton }
-            .first { $0.toolTip == "你好" } }) else { throw CheckFailure("找不到可分段选择的“你好”") }
+        func findSegment(_ title: String) -> NSButton? {
+            panel?.contentView.flatMap { descendants($0).compactMap { $0 as? NSButton }.first { $0.toolTip == title } }
+        }
+        if findSegment("你好") == nil { key(kVK_ANSI_Equal, "=") }
+        guard let segment = findSegment("你好") else { throw CheckFailure("找不到可分段选择的“你好”") }
         segment.performClick(nil)
         try expect(editor.string == "你好shijie" && editor.hasMarkedText(), "未得到保留前缀的拼音组合")
         let segmentCall = try await freshConversion()

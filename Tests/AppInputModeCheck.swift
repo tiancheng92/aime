@@ -1,6 +1,7 @@
 import Foundation
 
 @main
+@MainActor
 struct AppInputModeCheck {
     static func main() throws {
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -47,8 +48,32 @@ struct AppInputModeCheck {
         precondition(session.enter(next, refresh: false) == .english)
         precondition(AppInputHost.resolve(clientID: "", foregroundID: id, foregroundPID: 1, client: first) == app)
         precondition(AppInputHost.resolve(clientID: nil, foregroundID: nil, foregroundPID: 1, client: first) == .process(1))
+        checkAccessoryFocusAssistance()
         try checkBrowser(store, reader)
-        print("默认中英文、应用规则优先级、临时切换、设置通知及未知宿主回退通过。")
+        print("默认中英文、应用规则优先级、临时切换、设置通知、浮窗焦点及未知宿主回退通过。")
+    }
+
+    static func checkAccessoryFocusAssistance() {
+        // Normal foreground app matches frontmostApplication.
+        precondition(CompositionTarget.allowsSystemAssistance(
+            hostBundleID: "com.apple.TextEdit", secureInput: false,
+            frontmostBundleID: "com.apple.TextEdit", keyFocusBundleID: nil
+        ))
+        // Accessory/floating panel (e.g. DeskPet / Raycast) holds keyboard focus while another regular app stays frontmost.
+        precondition(CompositionTarget.allowsSystemAssistance(
+            hostBundleID: "lab.deskpet.whale", secureInput: false,
+            frontmostBundleID: "com.google.antigravity", keyFocusBundleID: "lab.deskpet.whale"
+        ))
+        // Unrelated background app is still rejected.
+        precondition(!CompositionTarget.allowsSystemAssistance(
+            hostBundleID: "lab.deskpet.whale", secureInput: false,
+            frontmostBundleID: "com.google.antigravity", keyFocusBundleID: "com.google.antigravity"
+        ))
+        // Secure input always blocks assistance even when focused.
+        precondition(!CompositionTarget.allowsSystemAssistance(
+            hostBundleID: "lab.deskpet.whale", secureInput: true,
+            frontmostBundleID: "lab.deskpet.whale", keyFocusBundleID: "lab.deskpet.whale"
+        ))
     }
 
     static func checkBrowser(_ store: PinyinLexicon, _ reader: PinyinLexicon) throws {

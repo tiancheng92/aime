@@ -3,8 +3,9 @@
 dist/
 .swiftpm/
 
-# Local documentation & notes (excluded from Git)
-docs/
+# Local documentation & notes (excluded from Git; keep README media in docs/assets/)
+docs/*
+!docs/assets/
 todolist.md
 
 # Python bytecode caches

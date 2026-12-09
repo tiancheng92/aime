@@ -2,6 +2,7 @@ import AppKit
 import Carbon
 
 /// Actions on committed host text. Pinyin composition keeps its own marked-text lifecycle.
+@MainActor
 final class EditorActionMenu {
     private enum Action: Int, CaseIterable {
         case convert, polish, explain, translate
@@ -44,6 +45,7 @@ final class EditorActionMenu {
         var exhausted = false
     }
 
+    @MainActor
     private struct RecentInput {
         let client: CompositionTarget
         let start: Int
@@ -102,7 +104,7 @@ final class EditorActionMenu {
         self.engine = engine
     }
 
-    deinit { stopObservingHost(); watch?.invalidate(); work?.cancel(); pendingKeyPick?.cancel(); correctionCheck?.cancel() }
+    isolated deinit { stopObservingHost(); watch?.invalidate(); work?.cancel(); pendingKeyPick?.cancel(); correctionCheck?.cancel() }
 
     func forgetEdits(keepingCorrection: Bool = false) {
         recent = nil
@@ -182,8 +184,10 @@ final class EditorActionMenu {
     private func observeHost() {
         guard activationObserver == nil else { return }
         let changed: @Sendable (Notification) -> Void = { [weak self] _ in
-            guard let self, !hostIsCurrent else { return }
-            close()
+            MainActor.assumeIsolated {
+                guard let self, !self.hostIsCurrent else { return }
+                self.close()
+            }
         }
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main, using: changed)
@@ -193,10 +197,17 @@ final class EditorActionMenu {
 
     private func updateTransientKeys() {
         guard isVisible, let hostPID, hostIsCurrent else { transientKeys.removeAll(); return }
-        let existing = [settings.modeToggleKey, settings.actionMenuKey].compactMap { $0 }.filter {
-            ModeSwitchHotKey.Target(pid: hostPID, binding: $0, frontPID: hostPID) != nil
+        var existingChords = Set<String>()
+        if let mode = settings.modeToggleKey,
+           ModeSwitchHotKey.Target(pid: hostPID, binding: mode, frontPID: hostPID) != nil {
+            existingChords.insert(mode.chord)
         }
-        let keys = display.shortcuts(canRestore: canRestore).map(\.0).filter { key in !existing.contains { $0.chord == key.chord } }
+        for key in settings.allGestureKeys where key.chord != ShortcutKey.globeKey.chord {
+            if ModeSwitchHotKey.Target(pid: hostPID, binding: key, frontPID: hostPID, requiresCommand: false) != nil {
+                existingChords.insert(key.chord)
+            }
+        }
+        let keys = display.shortcuts(canRestore: canRestore).map(\.0).filter { !existingChords.contains($0.chord) }
         transientKeys = transientKeys.filter { chord, _ in keys.contains { $0.chord == chord } }
         for key in keys {
             let registration = transientKeys[key.chord] ?? ModeSwitchHotKey(requiresCommand: false) { [weak self] _ in
@@ -339,11 +350,13 @@ final class EditorActionMenu {
         sourceContext = nil
         if watch == nil {
             watch = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-                guard let self, pendingKeyPick == nil else { return }
-                // replace verifies the updated text and its field while the host publishes the edit.
-                if case .verifyingWrite = self.display { return }
-                guard self.stillCurrent(checkFocus: true, allowTransientTimeout: true) else { self.close(); return }
-                if self.hostPID != nil { self.updateTransientKeys() }
+                MainActor.assumeIsolated {
+                    guard let self, self.pendingKeyPick == nil else { return }
+                    // replace verifies the updated text and its field while the host publishes the edit.
+                    if case .verifyingWrite = self.display { return }
+                    guard self.stillCurrent(checkFocus: true, allowTransientTimeout: true) else { self.close(); return }
+                    if self.hostPID != nil { self.updateTransientKeys() }
+                }
             }
         }
         return true

@@ -27,6 +27,7 @@ private enum CandidateButtonStyle {
     case secondaryAction
 }
 
+@MainActor
 private enum CandidateMotion {
     static let easeOutCubic = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
     static let easeOutExpo = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)

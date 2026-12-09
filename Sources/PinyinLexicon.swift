@@ -2,11 +2,11 @@ import Foundation
 import SQLite3
 
 enum PinyinDictionary: String, CaseIterable, Hashable {
-    case ice
+    case wanxiang
 
     var title: String {
         switch self {
-        case .ice: return "雾凇拼音（中英文词库）"
+        case .wanxiang: return "万象拼音（中英文词库）"
         }
     }
 }
@@ -18,12 +18,13 @@ struct PinyinDomain: Hashable {
 }
 
 struct PinyinCandidateSettings: Hashable {
-    var dictionary: PinyinDictionary = .ice
+    var dictionary: PinyinDictionary = .wanxiang
     var fuzzyMask = 0
     var fuzzyNaturalRank = false
     var domains: Set<PinyinDomain> = []
     var pageSize = 5
     var emojiEnabled = false
+    var neuralRerankEnabled = true
     var fuzzyGroups: [String] {
         PinyinLexicon.groups.enumerated().compactMap { fuzzyMask & (1 << $0.offset) != 0 ? $0.element : nil }
     }
@@ -33,6 +34,7 @@ struct PinyinCandidateSettings: Hashable {
             && fuzzyMask == other.fuzzyMask
             && fuzzyNaturalRank == other.fuzzyNaturalRank
             && domains == other.domains
+            && neuralRerankEnabled == other.neuralRerankEnabled
     }
 }
 
@@ -102,7 +104,7 @@ struct BrowserRules {
             guard !literal.utf8.contains(0), inet_pton(AF_INET6, literal, &address) == 1 else { return nil }
             var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
             guard inet_ntop(AF_INET6, &address, &buffer, socklen_t(buffer.count)) != nil else { return nil }
-            return String(cString: buffer)
+            return String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
         }
         // URLComponents applies IDNA. Setting only the host keeps paths, ports and credentials out.
         var components = URLComponents()
@@ -369,19 +371,21 @@ final class PinyinLexicon {
         if let cachedCandidateSettings { return cachedCandidateSettings }
         var result = PinyinCandidateSettings()
         try run("""
-            SELECT name, value FROM pinyin_preferences WHERE name IN ('system_dictionary','candidate_page_size','emoji_enabled','fuzzy_natural_rank')
+            SELECT name, value FROM pinyin_preferences WHERE name IN ('system_dictionary','candidate_page_size','emoji_enabled','fuzzy_natural_rank','neural_rerank_enabled')
             UNION ALL SELECT 'option', name FROM pinyin_options WHERE enabled=1
             """) { row in
             let key = String(cString: sqlite3_column_text(row, 0))
             let value = String(cString: sqlite3_column_text(row, 1))
             if key == "system_dictionary" {
-                result.dictionary = PinyinDictionary(rawValue: value) ?? .ice
+                result.dictionary = PinyinDictionary(rawValue: value) ?? .wanxiang
             } else if key == "candidate_page_size" {
                 if let count = Int(value), (1...9).contains(count) { result.pageSize = count }
             } else if key == "emoji_enabled" {
                 result.emojiEnabled = value == "1"
             } else if key == "fuzzy_natural_rank" {
                 result.fuzzyNaturalRank = value == "1"
+            } else if key == "neural_rerank_enabled" {
+                result.neuralRerankEnabled = value != "0"
             } else if value.hasPrefix("domain."), let domain = domainsByID[String(value.dropFirst("domain.".count))] {
                 result.domains.insert(domain)
             } else if let index = Self.groups.firstIndex(of: value) {
@@ -444,6 +448,11 @@ final class PinyinLexicon {
 
     func setFuzzyNaturalRank(_ enabled: Bool) throws {
         try setPreference("fuzzy_natural_rank", enabled ? "1" : "0")
+        notify(.pinyinCandidateSettingsChanged)
+    }
+
+    func setNeuralRerankEnabled(_ enabled: Bool) throws {
+        try setPreference("neural_rerank_enabled", enabled ? "1" : "0")
         notify(.pinyinCandidateSettingsChanged)
     }
 
@@ -1022,7 +1031,7 @@ final class PinyinLexicon {
 
     func conversionHints(for text: String, isEnglish: (String) -> Bool) throws -> AIConversionHints {
         let threshold = String(try learningThreshold())
-        let dictionaryMask = try selectedDictionary() == .ice ? "2" : "1"
+        let dictionaryMask = try selectedDictionary() == .wanxiang ? "2" : "1"
         var result = AIConversionHints()
         var seen = Set<String>()
         for (_, raw) in AIConversionHints.tokens(in: text) {
@@ -1115,6 +1124,93 @@ final class PinyinLexicon {
         return reachable[count]
     }
 
+    struct BatchImportSummary: Sendable {
+        var imported = 0
+        var updated = 0
+        var skipped = 0
+    }
+
+    func batchImportPersonalWords(_ items: [(term: String, code: String, weight: Int)],
+                                  overwriteWeight: Bool = false,
+                                  dryRun: Bool = false) throws -> BatchImportSummary {
+        var summary = BatchImportSummary()
+        var existing = [PinyinWord: Int]()
+        try run("SELECT code, term, uses FROM pinyin_words") { row in
+            let code = String(cString: sqlite3_column_text(row, 0))
+            let term = String(cString: sqlite3_column_text(row, 1))
+            let uses = Int(sqlite3_column_int64(row, 2))
+            existing[PinyinWord(text: term, code: code)] = uses
+        }
+        var seen = Set<PinyinWord>()
+        var inserts = [(term: String, code: String, weight: Int)]()
+        var updates = [(term: String, code: String, weight: Int)]()
+        for item in items {
+            let key = PinyinWord(text: item.term, code: item.code)
+            guard seen.insert(key).inserted else {
+                summary.skipped += 1
+                continue
+            }
+            if let currentWeight = existing[key] {
+                if overwriteWeight && currentWeight != item.weight {
+                    updates.append(item)
+                    summary.updated += 1
+                } else {
+                    summary.skipped += 1
+                }
+            } else {
+                inserts.append(item)
+                summary.imported += 1
+            }
+        }
+        guard !dryRun, !inserts.isEmpty || !updates.isEmpty else { return summary }
+        try run("BEGIN IMMEDIATE")
+        do {
+            for item in inserts {
+                try run("""
+                    INSERT INTO pinyin_words(code, term, uses) VALUES(?, ?, ?)
+                    ON CONFLICT(code, term) DO NOTHING
+                    """, [item.code, item.term, String(item.weight)])
+                try run("DELETE FROM pinyin_word_confirmations WHERE code=? AND term=?", [item.code, item.term])
+            }
+            for item in updates {
+                try run("UPDATE pinyin_words SET uses=? WHERE code=? AND term=?",
+                        [String(item.weight), item.code, item.term])
+            }
+            try run("COMMIT")
+        } catch {
+            try? run("ROLLBACK")
+            throw error
+        }
+        invalidateCache()
+        notify(.pinyinCandidateSettingsChanged)
+        return summary
+    }
+
+    func batchRemovePersonalWords(_ items: [(term: String, code: String?)]) throws -> Int {
+        guard !items.isEmpty else { return 0 }
+        var removed = 0
+        try run("BEGIN IMMEDIATE")
+        do {
+            for item in items {
+                if let code = item.code, !code.isEmpty {
+                    try run("DELETE FROM pinyin_words WHERE code=? AND term=?", [code, item.term])
+                } else {
+                    try run("DELETE FROM pinyin_words WHERE term=?", [item.term])
+                }
+                removed += Int(sqlite3_changes(db))
+            }
+            try run("COMMIT")
+        } catch {
+            try? run("ROLLBACK")
+            throw error
+        }
+        if removed > 0 {
+            invalidateCache()
+            notify(.pinyinCandidateSettingsChanged)
+        }
+        return removed
+    }
+
     @discardableResult
     func save(_ preview: PinyinImportPreview) throws -> Int {
         guard preview.invalidLines.isEmpty else { throw PinyinDataError("词库含无效行，请修正后重新导入。") }
@@ -1127,7 +1223,10 @@ final class PinyinLexicon {
                 added += Int(sqlite3_changes(db))
             }
             try run("COMMIT")
-            if added > 0 { invalidateCache() }
+            if added > 0 {
+                invalidateCache()
+                notify(.pinyinCandidateSettingsChanged)
+            }
         } catch {
             try? run("ROLLBACK")
             throw error

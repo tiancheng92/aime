@@ -3,6 +3,7 @@ import Carbon
 
 /// Register the configured IME shortcut only while the caller enables it for the foreground client.
 /// Carbon delivers application-target hot-key events on the main event loop.
+@MainActor
 final class ModeSwitchHotKey {
     struct Target: Equatable {
         let pid: pid_t
@@ -64,7 +65,7 @@ final class ModeSwitchHotKey {
         self.onPress = onPress
     }
 
-    deinit {
+    isolated deinit {
         if let reference { UnregisterEventHotKey(reference) }
         if let handler { RemoveEventHandler(handler) }
     }
@@ -92,7 +93,9 @@ final class ModeSwitchHotKey {
             }
             lastStatus = InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
                 guard let event, let context else { return OSStatus(eventNotHandledErr) }
-                return Unmanaged<ModeSwitchHotKey>.fromOpaque(context).takeUnretainedValue().handle(event)
+                return MainActor.assumeIsolated {
+                    Unmanaged<ModeSwitchHotKey>.fromOpaque(context).takeUnretainedValue().handle(event)
+                }
             }, events.count, events, Unmanaged.passUnretained(self).toOpaque(), &handler)
             guard lastStatus == noErr else { return lastStatus }
         }
@@ -178,6 +181,7 @@ struct GlobeKeyState {
 }
 
 /// Some editors deliver ordinary IMK key events but handle the Globe modifier themselves.
+@MainActor
 final class GlobeKeyMonitor {
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
@@ -196,21 +200,23 @@ final class GlobeKeyMonitor {
         guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
                                          eventsOfInterest: mask, callback: { _, type, event, context in
             guard let context else { return Unmanaged.passUnretained(event) }
-            let monitor = Unmanaged<GlobeKeyMonitor>.fromOpaque(context).takeUnretainedValue()
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                monitor.generation &+= 1
-                monitor.tracking = false
-                monitor.deliver(nil, at: 0)
-                if let port = monitor.port { CGEvent.tapEnable(tap: port, enable: true) }
-            } else {
-                let keyboard = type == .flagsChanged || type == .keyDown || type == .keyUp
-                let globe = keyboard && event.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_Function)
-                if (globe || monitor.tracking), let native = NSEvent(cgEvent: event), let input = GlobeKeyState.Input(native) {
-                    switch input {
-                    case .down: monitor.tracking = true
-                    case .up, .chord: monitor.tracking = false
+            MainActor.assumeIsolated {
+                let monitor = Unmanaged<GlobeKeyMonitor>.fromOpaque(context).takeUnretainedValue()
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    monitor.generation &+= 1
+                    monitor.tracking = false
+                    monitor.deliver(nil, at: 0)
+                    if let port = monitor.port { CGEvent.tapEnable(tap: port, enable: true) }
+                } else {
+                    let keyboard = type == .flagsChanged || type == .keyDown || type == .keyUp
+                    let globe = keyboard && event.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_Function)
+                    if (globe || monitor.tracking), let native = NSEvent(cgEvent: event), let input = GlobeKeyState.Input(native) {
+                        switch input {
+                        case .down: monitor.tracking = true
+                        case .up, .chord: monitor.tracking = false
+                        }
+                        monitor.deliver(input, at: native.timestamp)
                     }
-                    monitor.deliver(input, at: native.timestamp)
                 }
             }
             return Unmanaged.passUnretained(event)
@@ -245,5 +251,5 @@ final class GlobeKeyMonitor {
         source = nil
     }
 
-    deinit { stop() }
+    isolated deinit { stop() }
 }

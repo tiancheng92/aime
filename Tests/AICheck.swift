@@ -1,16 +1,55 @@
 import Foundation
 import CryptoKit
+import os
 import SQLite3
 
 private final class MockAI: URLProtocol {
-    static var callCount = 0
-    static var last: URLRequest?
-    static var status = 200
-    static var hold = false
-    static var body = Data()
-    static var reply = ""
-    static var respond: ((String) -> String)?
-    static var usage: [String: Any]?
+    private struct State: Sendable {
+        var callCount = 0
+        var last: URLRequest?
+        var status = 200
+        var hold = false
+        var body = Data()
+        var reply = ""
+        var respond: (@Sendable (String) -> String)?
+        var usageJSON: Data?
+    }
+    private static let state = OSAllocatedUnfairLock(initialState: State())
+    static var callCount: Int {
+        get { state.withLock { $0.callCount } }
+        set { state.withLock { $0.callCount = newValue } }
+    }
+    static var last: URLRequest? {
+        get { state.withLock { $0.last } }
+        set { state.withLock { $0.last = newValue } }
+    }
+    static var status: Int {
+        get { state.withLock { $0.status } }
+        set { state.withLock { $0.status = newValue } }
+    }
+    static var hold: Bool {
+        get { state.withLock { $0.hold } }
+        set { state.withLock { $0.hold = newValue } }
+    }
+    static var body: Data {
+        get { state.withLock { $0.body } }
+        set { state.withLock { $0.body = newValue } }
+    }
+    static var reply: String {
+        get { state.withLock { $0.reply } }
+        set { state.withLock { $0.reply = newValue } }
+    }
+    static var respond: (@Sendable (String) -> String)? {
+        get { state.withLock { $0.respond } }
+        set { state.withLock { $0.respond = newValue } }
+    }
+    static var usage: [String: Any]? {
+        get { state.withLock { $0.usageJSON }.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } }
+        set {
+            let encoded = newValue.flatMap { try? JSONSerialization.data(withJSONObject: $0) }
+            state.withLock { $0.usageJSON = encoded }
+        }
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -214,10 +253,10 @@ private func checkMenuActions(_ service: AIService, settings: AISettings) async 
 @MainActor
 private func checkPersonalConversion(_ service: AIService, settings: AISettings) async throws {
     defer { MockAI.respond = nil }
-    func json(_ object: Any) -> String {
+    @Sendable func json(_ object: Any) -> String {
         String(decoding: try! JSONSerialization.data(withJSONObject: object), as: UTF8.self)
     }
-    func fields(_ user: String) -> [String: Any] {
+    @Sendable func fields(_ user: String) -> [String: Any] {
         (try! JSONSerialization.jsonObject(with: Data(user.utf8))) as! [String: Any]
     }
     // Run directly with the same bundled word and syllable indexes as the installed app.
@@ -262,7 +301,7 @@ private func checkPersonalConversion(_ service: AIService, settings: AISettings)
     let source = "qing `" + code + "`，执行 kubectl get pods -n staging，再看" + link + " 与 /tmp/example.txt。"
     let before = "api_key=" + secret + "。", history = ["上次的 " + secret + "，" + code]
     let marker = try NSRegularExpression(pattern: #"⟦P[A-Fa-f0-9-]+:[0-9]+⟧"#)
-    func pieces(_ text: String) -> [[String: String]] {
+    @Sendable func pieces(_ text: String) -> [[String: String]] {
         let s = text as NSString
         var result: [[String: String]] = [], end = 0
         func append(_ value: String) {
@@ -444,14 +483,16 @@ private func checkLegacyMigration(in directory: URL) throws {
         try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path + suffix)
     }
 
-    var attempts = 0
-    var allowed = false
+    let migrationState = OSAllocatedUnfairLock(initialState: (attempts: 0, allowed: false))
     let entered = DispatchSemaphore(value: 0)
     let resume = DispatchSemaphore(value: 0)
     let finished = DispatchSemaphore(value: 0)
     let settings = AISettings(databaseURL: file, legacyKey: {
-        attempts += 1
-        if attempts == 1 {
+        let (attempt, allowed) = migrationState.withLock { s -> (Int, Bool) in
+            s.attempts += 1
+            return (s.attempts, s.allowed)
+        }
+        if attempt == 1 {
             entered.signal()
             precondition(resume.wait(timeout: .now() + 5) == .success)
             throw AIError("测试拒绝授权")
@@ -484,14 +525,14 @@ private func checkLegacyMigration(in directory: URL) throws {
     mismatched.deepSeek.sealedKey = try AES.GCM.seal(Data("fixture".utf8), using: wrongKey,
                                                      authenticating: Data(AIProvider.deepSeek.rawValue.utf8)).combined!
     try store(mismatched)
-    allowed = true
+    migrationState.withLock { $0.allowed = true }
     do {
         _ = try settings.apiKey(for: .compatible, in: original)
         preconditionFailure("另一套服务无法解密时写入了密钥")
     } catch is AIError {}
     try store(legacy)
     let restored = try settings.apiKey(for: .compatible, in: original)
-    precondition(restored == plain + AIProvider.compatible.rawValue && attempts == 4)
+    precondition(restored == plain + AIProvider.compatible.rawValue && migrationState.withLock { $0.attempts } == 4)
     let cold = AISettings(databaseURL: file, legacyKey: { preconditionFailure("旧凭据迁移后再次请求钥匙串") })
     let coldConfig = try cold.configuration()
     precondition(coldConfig == legacy)

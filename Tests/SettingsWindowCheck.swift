@@ -263,6 +263,7 @@ enum SettingsWindowCheck {
         try checkBrowserRules(pane, store: store)
     }
 
+    @MainActor
     private final class TextCatalogFixture {
         var calls: [(String, String)] = []
         var held: CheckedContinuation<[String], Never>?
@@ -308,14 +309,18 @@ enum SettingsWindowCheck {
         precondition(sqlite3_exec(connection, unknown, nil, nil, nil) == SQLITE_OK)
         sqlite3_close(connection)
         let fallback = try lexicon.selectedDictionary()
-        precondition(fallback == .ice)
+        precondition(fallback == .wanxiang)
         try lexicon.setFuzzy("z/zh", enabled: true)
         try lexicon.setFuzzy("s/sh", enabled: true)
         let imported = try lexicon.preview("星桥\txing qiao", syllables: ["xing", "qiao"])
         _ = try lexicon.save(imported)
         let controller = InputController(server: nil, delegate: nil, client: nil)!
         let menu = controller.menu()!
-        precondition(menu.items.map(\.title) == ["设置…"], "系统菜单的设置入口数量或标题不符")
+        precondition(menu.items.count == 2 && menu.items[0].title == "设置…" && menu.items[0].isEnabled,
+                     "系统菜单的设置入口数量或标题不符")
+        precondition(menu.items[1].title == InputController.versionMenuTitle() &&
+                     menu.items[1].title.hasPrefix("版本 ") && !menu.items[1].isEnabled,
+                     "系统菜单「设置…」下方应实时显示不可点击的版本号")
         let item = menu.items[0]
         _ = controller.perform(item.action!, with: item)
 
@@ -335,7 +340,7 @@ enum SettingsWindowCheck {
         SettingsWindow.shared.show()
         checkSingleWindow()
         let tabs = views(window.contentView!).compactMap { $0 as? NSTabView }.first!
-        precondition(tabs.tabViewItems.map(\.label) == ["输入", "拼音与词库", "按应用设置", "快捷键", "AI 服务", "使用统计"])
+        precondition(tabs.tabViewItems.map(\.label) == ["输入", "拼音与词库", "按应用设置", "快捷键", "AI 服务", "MCP 接入", "使用统计"])
 
         let oldButtons = ["AI 服务…", "拼音与词库…", "快捷键设置…"]
         for item in tabs.tabViewItems {
@@ -400,12 +405,19 @@ enum SettingsWindowCheck {
                 let importer = buttons.first { $0.title.contains("导入") }!
                 let manager = buttons.first { $0.title == "管理词库…" }!
                 let naturalRank = buttons.first { $0.title == "允许高频模糊词置顶" }!
-                for control in [chooser as NSView, emoji, naturalRank, manager, importer, learningCount] {
+                let neuralRerank = buttons.first { $0.title == "上下文神经重排" }!
+                for control in [chooser as NSView, emoji, neuralRerank, naturalRank, manager, importer, learningCount] {
                     let rect = control.convert(control.bounds, to: root)
                     precondition(rect.width > 0 && rect.height > 0 && root.visibleRect.contains(rect), "最小窗口中的词库设置不可见")
                 }
                 precondition(chooser.accessibilityLabel() == "系统词库")
-                precondition(chooser.itemTitles == ["雾凇拼音（中英文词库）"] && chooser.indexOfSelectedItem == 0)
+                precondition(chooser.itemTitles == ["万象拼音（中英文词库）"] && chooser.indexOfSelectedItem == 0)
+                precondition(neuralRerank.isEnabled && neuralRerank.state == .on)
+                for expected in [false, true] {
+                    neuralRerank.performClick(nil)
+                    let saved = try lexicon.candidateSettings()
+                    precondition(saved.neuralRerankEnabled == expected)
+                }
                 precondition(naturalRank.isEnabled && naturalRank.state == .off)
                 for expected in [true, false] {
                     naturalRank.performClick(nil)
@@ -426,7 +438,7 @@ enum SettingsWindowCheck {
                     box.performClick(nil)
                     enabledDomains.insert(domain)
                     let saved = try lexicon.candidateSettings()
-                    precondition(saved == PinyinCandidateSettings(dictionary: .ice, fuzzyMask: 5, domains: enabledDomains))
+                    precondition(saved == PinyinCandidateSettings(dictionary: .wanxiang, fuzzyMask: 5, domains: enabledDomains))
                 }
                 if list.bounds.height > scroll.documentVisibleRect.height {
                     precondition(scroll.documentVisibleRect.origin != initialPosition, "领域列表未发生滚动")
@@ -435,10 +447,10 @@ enum SettingsWindowCheck {
                 disabledBox.scrollToVisible(disabledBox.bounds)
                 disabledBox.performClick(nil)
                 enabledDomains.remove(disabledDomain)
-                chooser.selectItem(withTitle: PinyinDictionary.ice.title)
+                chooser.selectItem(withTitle: PinyinDictionary.wanxiang.title)
                 precondition(chooser.sendAction(chooser.action, to: chooser.target))
                 let afterChoose = try lexicon.candidateSettings()
-                precondition(afterChoose == PinyinCandidateSettings(dictionary: .ice, fuzzyMask: 5, domains: enabledDomains),
+                precondition(afterChoose == PinyinCandidateSettings(dictionary: .wanxiang, fuzzyMask: 5, domains: enabledDomains),
                              "选择系统词库后专业词库或模糊音设置有误")
                 for (index, group) in groups.enumerated() {
                     let box = buttons.first { $0.title == group }!
@@ -460,12 +472,45 @@ enum SettingsWindowCheck {
                 }
                 let settings = try reopened.candidateSettings()
                 let words = try reopened.words(for: "xingqiao", limit: 10)
-                precondition(settings.dictionary == .ice && settings.domains == enabledDomains &&
+                precondition(settings.dictionary == .wanxiang && settings.domains == enabledDomains &&
                              settings.fuzzyMask == ((1 << groups.count) - 1) ^ 5 && words.contains("星桥"))
                 window.setFrame(frame, display: false)
                 try checkPersonalLexiconPane(in: root, openButton: manager, window: window, store: reopened)
             case "按应用设置":
                 try checkAppRules(item.view as! AppRulesPane, in: window, store: lexicon)
+            case "MCP 接入":
+                let board = NSPasteboard.withUniqueName()
+                defer { board.releaseGlobally() }
+                let fixture = MCPSettingsPane(frame: NSRect(x: 0, y: 0, width: 720, height: 620),
+                                              databaseURL: PinyinLexicon.settingsURL,
+                                              domainDatabaseURL: catalog,
+                                              executablePath: "/Users/test/Library/Input Methods/AIME.app/Contents/MacOS/AIME",
+                                              pasteboard: board)
+                fixture.layoutSubtreeIfNeeded()
+                let controls = views(fixture)
+                let picker = controls.compactMap { $0 as? NSSegmentedControl }.first!
+                precondition(picker.segmentCount == 4 && picker.label(forSegment: 0) == "Claude Code" &&
+                             picker.label(forSegment: 1) == "Codex")
+                let copyCLI = controls.compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "复制客户端注册命令" }!
+                let copyConfig = controls.compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "复制客户端配置文件内容" }!
+                let copyPrompt = controls.compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "复制词库生成示例提示词" }!
+                let health = controls.compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "自检 MCP 服务" }!
+                copyCLI.performClick(nil)
+                precondition(board.string(forType: .string)?.contains("claude mcp add aime") == true)
+                copyConfig.performClick(nil)
+                precondition(board.string(forType: .string)?.contains("\"mcpServers\"") == true)
+                fixture.selectClient(.codex)
+                copyCLI.performClick(nil)
+                precondition(board.string(forType: .string)?.contains("codex mcp add aime") == true)
+                copyConfig.performClick(nil)
+                precondition(board.string(forType: .string)?.contains("[mcp_servers.aime]") == true)
+                fixture.selectClient(.cursor)
+                copyConfig.performClick(nil)
+                precondition(board.string(forType: .string)?.contains("--mcp") == true)
+                copyPrompt.performClick(nil)
+                precondition(board.string(forType: .string)?.contains("暗黑破坏神4") == true)
+                health.performClick(nil)
+                precondition(controls.compactMap { $0 as? NSTextField }.contains { $0.stringValue.contains("MCP 自检通过") })
             case "使用统计":
                 let table = page.compactMap { $0 as? NSTableView }.first { $0.accessibilityLabel() == "每日使用统计" }!
                 precondition(table.numberOfRows >= 1 && table.tableColumns.map(\.title) == [
@@ -511,14 +556,32 @@ enum SettingsWindowCheck {
                 let historical = try stats.days()[1]
                 precondition(table.selectedRow == 1 && serverRate.stringValue == historical.serverCacheText &&
                              cost.stringValue == historical.costText && cost.stringValue.contains("$"))
+                let exportBtn = buttons.first { $0.accessibilityLabel() == "导出使用统计图片" }!
+                precondition(exportBtn.isEnabled)
+                let snapshot = usage.snapshotPNGData(scale: 1.0)
+                precondition(snapshot != nil && snapshot!.prefix(4).elementsEqual([0x89, 0x50, 0x4E, 0x47]),
+                             "使用统计导出图不是有效的 PNG 数据")
             case "快捷键":
                 precondition(page.compactMap { $0 as? NSTextField }.contains { $0.stringValue == "中英文切换" })
                 let labels = page.compactMap { ($0 as? NSTextField)?.stringValue }
-                for obsolete in ["开始普通话听写", "结束录音", "确认听写文字", "取消听写"] {
-                    precondition(!labels.contains(obsolete))
+                for obsolete in ["开始普通话听写", "结束录音", "确认听写文字", "取消听写", "打开 AI 动作菜单", "AI 动作"] {
+                    precondition(!labels.contains(obsolete), "已废弃文案不应再出现：\(obsolete)")
                 }
-                let dictate = buttons.first { $0.accessibilityLabel() == "更改听写手势键位" }!
-                let clear = buttons.first { $0.accessibilityLabel() == "清除听写手势绑定" }!
+                precondition(labels.contains("接受 AI 建议"), "接受 AI 建议应保留在输入与候选分组中")
+                let popups = page.compactMap { $0 as? NSPopUpButton }
+                let convertType1 = popups.first { $0.accessibilityLabel() == "直接转换／换词第 1 条触发手势" }!
+                let menuType1 = popups.first { $0.accessibilityLabel() == "动作菜单第 1 条触发手势" }!
+                let menuType2 = popups.first { $0.accessibilityLabel() == "动作菜单第 2 条触发手势" }!
+                let dictateType1 = popups.first { $0.accessibilityLabel() == "听写第 1 条触发手势" }!
+                let dictateType2 = popups.first { $0.accessibilityLabel() == "听写第 2 条触发手势" }!
+                precondition(convertType1.itemTitles == ["单按", "双按"] && convertType1.isEnabled)
+                precondition(menuType1.itemTitles == ["单按", "双按"] && menuType1.isEnabled)
+                precondition(menuType2.itemTitles == ["单按", "双按"] && menuType2.isEnabled)
+                precondition(dictateType1.itemTitles == ["长按"] && !dictateType1.isEnabled)
+                precondition(dictateType2.itemTitles == ["长按"] && !dictateType2.isEnabled)
+
+                let dictate = buttons.first { $0.accessibilityLabel() == "更改听写第 1 条手势键位" }!
+                let clear = buttons.first { $0.accessibilityLabel() == "清除听写第 1 条手势绑定" }!
                 let useGlobe = buttons.first { $0.title == "使用地球键" }!
                 func press(_ type: NSEvent.EventType, _ code: Int, _ flags: NSEvent.ModifierFlags) {
                     let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: 0,
@@ -531,7 +594,7 @@ enum SettingsWindowCheck {
                 press(.flagsChanged, kVK_Function, .function)
                 press(.keyDown, kVK_ANSI_A, .function)
                 press(.flagsChanged, kVK_Function, [])
-                precondition(dictate.title == "取消录入" && ShortcutSettings.shared.gestures[.dictate]?.key == .unbound)
+                precondition(dictate.title == "取消录入" && ShortcutSettings.shared.gesture(for: .dictate, slot: 0).key == .unbound)
                 press(.flagsChanged, kVK_Function, .function)
                 precondition(dictate.title == "取消录入")
                 press(.flagsChanged, kVK_Function, [])
@@ -540,20 +603,21 @@ enum SettingsWindowCheck {
                 dictate.performClick(nil)
                 precondition(!useGlobe.isHidden)
                 useGlobe.performClick(nil)
-                precondition(ShortcutSettings.shared.gestures[.dictate] == .init(key: .globeKey, gesture: .hold))
+                precondition(ShortcutSettings.shared.gesture(for: .dictate, slot: 0) == .init(key: .globeKey, gesture: .hold))
                 let scroll = page.compactMap { $0 as? NSScrollView }.first!
                 let list = scroll.documentView!
                 let first = buttons.first { $0.accessibilityLabel() == "更改选取当前候选快捷键" }!
-                let removed = ["触发 AI 联想", "收起 AI 联想", "确认润色替换", "取消润色预览"]
+                let removed = ["触发 AI 联想", "收起 AI 联想", "确认润色替换", "取消润色预览", "打开 AI 动作菜单"]
                 for title in removed {
                     precondition(!buttons.contains { $0.accessibilityLabel() == "更改\(title)快捷键" })
                 }
-                let last = buttons.first { $0.accessibilityLabel() == "更改打开 AI 动作菜单快捷键" }!
+                let last = buttons.first { $0.accessibilityLabel() == "更改选取第 9 个候选快捷键" }!
                 func checkVisible(_ button: NSButton) {
                     let row = button.convert(button.bounds, to: list)
                     precondition(row.height > 0 && scroll.documentVisibleRect.contains(row),
                                  "键位不可见：button=\(row), visible=\(scroll.documentVisibleRect), document=\(list.bounds)")
                 }
+                first.scrollToVisible(first.bounds)
                 checkVisible(first)
                 let initial = scroll.documentVisibleRect
                 last.scrollToVisible(last.bounds)
@@ -567,7 +631,7 @@ enum SettingsWindowCheck {
                                            windowNumber: window.windowNumber, context: nil, characters: "\u{f715}",
                                            charactersIgnoringModifiers: "\u{f715}", isARepeat: false, keyCode: UInt16(kVK_F18))!
                 window.sendEvent(key)
-                precondition(last.title == original && ShortcutSettings.shared.label(for: .actionMenu) == original,
+                precondition(last.title == original && ShortcutSettings.shared.label(for: .candidate(9)) == original,
                              "切页后快捷键录入仍在处理按键")
             case "AI 服务":
                 let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -771,7 +835,7 @@ enum SettingsWindowCheck {
         let pinyin = tabs.tabViewItems.first { $0.label == "拼音与词库" }!
         tabs.selectTabViewItem(pinyin)
         let menus = views(pinyin.view!).compactMap { $0 as? NSPopUpButton }
-        precondition(menus.first { $0.accessibilityLabel() == "系统词库" }?.titleOfSelectedItem == PinyinDictionary.ice.title)
+        precondition(menus.first { $0.accessibilityLabel() == "系统词库" }?.titleOfSelectedItem == PinyinDictionary.wanxiang.title)
         let fields = views(pinyin.view!).compactMap { $0 as? NSTextField }
         precondition(fields.first { $0.accessibilityLabel() == "自动收词所需上屏次数" }?.stringValue == "6")
         let apps = tabs.tabViewItems.first { $0.label == "按应用设置" }!

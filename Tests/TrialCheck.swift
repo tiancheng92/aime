@@ -346,12 +346,6 @@ enum TrialCheck {
         type(kVK_ANSI_I, "i")
         type(kVK_Return, "\r")
         precondition(!editor.hasMarkedText() && editor.string == "你好api", "原样上屏失败")
-        letters("nihaoshijie")
-        type(kVK_ANSI_2, "2")
-        precondition(editor.string.hasSuffix("你好shijie") && editor.markedRange().length == 8,
-                     "局部改词时应保留整段标记")
-        type(kVK_Escape, "\u{1b}")
-        precondition(editor.string == "你好api", "取消分段选词应恢复整段原文")
         let slotKeys = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5,
                         kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9]
         func choose(_ text: String) {
@@ -360,6 +354,12 @@ enum TrialCheck {
             }
             type(slotKeys[button.tag], String(button.tag + 1))
         }
+        letters("nihaoshijie")
+        choose("你好")
+        precondition(editor.string.hasSuffix("你好shijie") && editor.markedRange().length == 8,
+                     "局部改词时应保留整段标记")
+        type(kVK_Escape, "\u{1b}")
+        precondition(editor.string == "你好api", "取消分段选词应恢复整段原文")
         for confirmation in 1...3 {
             let before = editor.string
             letters("nihaoshijie")
@@ -468,7 +468,7 @@ enum TrialCheck {
         let beforePaging = editor.string
         for size in 1...9 {
             try lexicon.setCandidatePageSize(size)
-            let all = engine.candidates(for: "shi", limit: 90)
+            let all = engine.candidates(for: "shi", limit: 90, context: beforePaging)
             letters("shi")
             precondition(visibleWords() == Array(all.prefix(size)))
             if size < 9 {
@@ -482,7 +482,7 @@ enum TrialCheck {
             type(kVK_Escape, "\u{1b}")
         }
         try lexicon.setCandidatePageSize(7)
-        let all = engine.candidates(for: "shi", limit: 90)
+        let all = engine.candidates(for: "shi", limit: 90, context: beforePaging)
         letters("shi")
         for _ in 1..<all.count { type(kVK_DownArrow, "\u{f701}") }
         let finalPage = Array(all[((all.count - 1) / 7 * 7)...])
@@ -498,7 +498,7 @@ enum TrialCheck {
         precondition(editor.hasMarkedText(), "旧按钮不能选择新页面中的词")
         let probe = PinyinEngine(resources: resources, userDirectory: temp.appendingPathComponent("rime"), databaseURL: database)
         try lexicon.setCandidatePageSize(2)
-        let sizeTwo = probe.candidates(for: "shi", limit: 90)
+        let sizeTwo = probe.candidates(for: "shi", limit: 90, context: beforePaging)
         let deadline = Date().addingTimeInterval(2)
         while visibleWords().count != 2, Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))

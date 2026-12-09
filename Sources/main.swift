@@ -2,6 +2,26 @@ import AppKit
 import InputMethodKit
 import ServiceManagement
 
+if CommandLine.arguments.dropFirst().first == "--mcp" {
+    var dbURL = PinyinLexicon.settingsURL
+    var domainURL = PinyinLexicon.bundledDomains
+    let args = Array(CommandLine.arguments.dropFirst(2))
+    var i = 0
+    while i < args.count {
+        if args[i] == "--db", i + 1 < args.count {
+            dbURL = URL(fileURLWithPath: args[i + 1])
+            i += 2
+        } else if args[i] == "--domains", i + 1 < args.count {
+            domainURL = URL(fileURLWithPath: args[i + 1])
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let server = MCPServer(databaseURL: dbURL, domainDatabaseURL: domainURL)
+    exit(server.runStdio())
+}
+
 func loginStatusName(_ status: SMAppService.Status) -> String {
     switch status {
     case .notRegistered: return "notRegistered"

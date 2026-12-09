@@ -56,7 +56,7 @@ struct DailyUsage {
     }
 }
 
-final class UsageStatistics {
+final class UsageStatistics: @unchecked Sendable {
     // A read in the settings window includes completed submissions from all input clients in this process.
     private static let queue = DispatchQueue(label: "io.github.tiancheng92.inputmethod.aime.usage-statistics", qos: .utility)
     private static let newCounters = ["tracked_requests", "local_hits", "cache_requests", "cache_input", "cached_input",

@@ -73,17 +73,25 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
     private let pinyin = PinyinSettingsPane()
     private let ai = AISettingsPane()
     private let apps = AppRulesPane(frame: .zero)
+    private let mcp = MCPSettingsPane(frame: .zero)
     private let usage = UsageStatisticsPane(frame: .zero)
     private let tabs = NSTabView()
     private let sections = [("输入", "keyboard"), ("拼音与词库", "character.book.closed"),
                             ("按应用设置", "macwindow.on.rectangle"), ("快捷键", "command"),
-                            ("AI 服务", "sparkles"), ("使用统计", "chart.bar")]
+                            ("AI 服务", "sparkles"), ("MCP 接入", "cpu"), ("使用统计", "chart.bar")]
+    private struct GestureSlotControls {
+        let action: GestureAction
+        let slot: Int
+        let type: NSPopUpButton
+        let key: NSButton
+        let clear: NSButton
+    }
+
     private let status = SettingsLayout.caption("")
     private let useGlobe = NSButton(title: "使用地球键", target: nil, action: nil)
-    private var recordingGesture: GestureAction? { didSet { useGlobe.isHidden = recordingGesture == nil } }
+    private var recordingGesture: (action: GestureAction, slot: Int)? { didSet { useGlobe.isHidden = recordingGesture == nil } }
     private var shortcutButtons: [ShortcutAction: NSButton] = [:]
-    private var gestureButtons: [NSButton] = []
-    private var gestureTypes: [NSPopUpButton] = []
+    private var gestureControls: [GestureSlotControls] = []
     private let capsHint = SettingsLayout.caption("")
     private let capsHintRow = NSStackView()
     private let settings = ShortcutSettings.shared
@@ -100,7 +108,7 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
         window.delegate = self
 
         tabs.tabViewType = .noTabsNoBorder
-        for ((title, _), page) in zip(sections, [pinyin.inputView, pinyin.view, apps, makeShortcutPage(), ai.view, usage]) {
+        for ((title, _), page) in zip(sections, [pinyin.inputView, pinyin.view, apps, makeShortcutPage(), ai.view, mcp, usage]) {
             let item = NSTabViewItem(identifier: title)
             item.label = title
             item.view = page
@@ -162,30 +170,52 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
         let (_, list) = SettingsLayout.scrollableColumn(in: page, header: header)
 
         var gestureRows = [NSView]()
-        for (index, action) in GestureAction.allCases.enumerated() {
-            let type = NSPopUpButton()
-            type.addItems(withTitles: ShortcutGesture.allCases.map(\.title))
-            type.tag = index
-            type.target = self
-            type.action = #selector(changeGestureType(_:))
-            type.setAccessibilityLabel("\(action.title)触发手势")
-            type.widthAnchor.constraint(equalToConstant: 74).isActive = true
-            gestureTypes.append(type)
-            let key = NSButton(title: "", target: self, action: #selector(recordGesture(_:)))
-            key.bezelStyle = .rounded
-            key.font = .systemFont(ofSize: 12.5, weight: .medium)
-            key.tag = index
-            key.widthAnchor.constraint(equalToConstant: 118).isActive = true
-            key.setAccessibilityLabel("更改\(action.title)手势键位")
-            gestureButtons.append(key)
-            let clear = NSButton(title: "清除", target: self, action: #selector(clearGesture(_:)))
-            clear.bezelStyle = .rounded
-            clear.tag = index
-            clear.setAccessibilityLabel("清除\(action.title)手势绑定")
-            let controls = NSStackView(views: [type, key, clear])
-            controls.alignment = .centerY
-            controls.spacing = 6
-            gestureRows.append(SettingsLayout.row(title: action.title, control: controls))
+        for action in GestureAction.allCases {
+            var slotRows = [NSView]()
+            for slot in 0..<GestureAction.slotCount {
+                let tag = gestureControls.count
+                let slotLabel = NSTextField(labelWithString: "按键 \(slot + 1)")
+                slotLabel.font = .systemFont(ofSize: 11.5)
+                slotLabel.textColor = .secondaryLabelColor
+                slotLabel.alignment = .right
+                slotLabel.widthAnchor.constraint(equalToConstant: 40).isActive = true
+
+                let type = NSPopUpButton()
+                type.addItems(withTitles: action.allowedGestures.map(\.title))
+                type.isEnabled = action.allowedGestures.count > 1
+                type.tag = tag
+                type.target = self
+                type.action = #selector(changeGestureType(_:))
+                type.setAccessibilityLabel("\(action.title)第 \(slot + 1) 条触发手势")
+                type.widthAnchor.constraint(equalToConstant: 74).isActive = true
+
+                let key = NSButton(title: "", target: self, action: #selector(recordGesture(_:)))
+                key.bezelStyle = .rounded
+                key.font = .systemFont(ofSize: 12.5, weight: .medium)
+                key.tag = tag
+                key.widthAnchor.constraint(equalToConstant: 118).isActive = true
+                key.setAccessibilityLabel("更改\(action.title)第 \(slot + 1) 条手势键位")
+
+                let clear = NSButton(title: "清除", target: self, action: #selector(clearGesture(_:)))
+                clear.bezelStyle = .rounded
+                clear.tag = tag
+                clear.setAccessibilityLabel("清除\(action.title)第 \(slot + 1) 条手势绑定")
+
+                gestureControls.append(GestureSlotControls(action: action, slot: slot, type: type, key: key, clear: clear))
+
+                let line = NSStackView(views: [slotLabel, type, key, clear])
+                line.alignment = .centerY
+                line.spacing = 6
+                slotRows.append(line)
+            }
+            let slotsStack = NSStackView(views: slotRows)
+            slotsStack.orientation = .vertical
+            slotsStack.alignment = .trailing
+            slotsStack.spacing = 6
+            let subtitle = action.allowedGestures.count == 1
+                ? "仅支持\(action.allowedGestures[0].title)"
+                : "支持\(action.allowedGestures.map(\.title).joined(separator: " / "))，最多两条"
+            gestureRows.append(SettingsLayout.row(title: action.title, subtitle: subtitle, control: slotsStack))
         }
         SettingsLayout.group("快捷手势", symbol: "hand.tap", in: list, rows: gestureRows, spacingAfter: 8)
 
@@ -202,9 +232,8 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
         list.setCustomSpacing(14, after: capsHintRow)
 
         let shortcutGroups: [(String, String, [ShortcutAction])] = [
-            ("输入与候选", "keyboard", [.toggleEnglish, .commit, .insertRaw, .cancel, .previousPage, .nextPage]),
-            ("按数字选词", "number.square", (1...9).map(ShortcutAction.candidate)),
-            ("AI 动作", "sparkles", [.acceptSuggestion, .actionMenu])
+            ("输入与候选", "keyboard", [.toggleEnglish, .commit, .acceptSuggestion, .insertRaw, .cancel, .previousPage, .nextPage]),
+            ("按数字选词", "number.square", (1...9).map(ShortcutAction.candidate))
         ]
         for (groupTitle, symbol, actions) in shortcutGroups {
             let rows: [NSView] = actions.map { action in
@@ -228,10 +257,12 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
             ai.refresh()
             ai.setActive(tabs.selectedTabViewItem?.view === ai.view)
             apps.refresh()
+            mcp.refresh()
             settings.refresh()
             resetRecording()
         }
         if tabs.selectedTabViewItem?.view === usage { usage.reload() }
+        if tabs.selectedTabViewItem?.view === mcp { mcp.refresh() }
         if window.isMiniaturized { window.deminiaturize(nil) }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
@@ -244,6 +275,7 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
             window.toolbar?.selectedItemIdentifier = NSToolbarItem.Identifier(title)
         }
         if tabViewItem?.view === usage { usage.reload() }
+        if tabViewItem?.view === mcp { mcp.refresh() }
         ai.setActive(tabViewItem?.view === ai.view)
         if window.capture != nil { resetRecording() }
     }
@@ -276,10 +308,11 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
     }
 
     private func refreshButtons() {
-        for (index, action) in GestureAction.allCases.enumerated() where gestureButtons.indices.contains(index) {
-            let binding = settings.gestures[action] ?? action.standard
-            styleKeyButton(gestureButtons[index], label: binding.key.label)
-            gestureTypes[index].selectItem(withTitle: binding.gesture.title)
+        for control in gestureControls {
+            let binding = settings.gesture(for: control.action, slot: control.slot)
+            styleKeyButton(control.key, label: binding.key.label)
+            control.type.selectItem(withTitle: binding.gesture.title)
+            control.clear.isEnabled = !binding.key.chord.isEmpty
         }
         let error = CapsLockMapping.shared.errorMessage ?? AppInputModeSession.gestureRegistrationError
         let hideHint = !settings.usesLanguageKey && error == nil
@@ -293,33 +326,44 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
     }
 
     @objc private func changeGestureType(_ sender: NSPopUpButton) {
-        let action = GestureAction.allCases[sender.tag]
-        saveGesture(settings.gestures[action]?.key ?? .unbound, for: action,
-                    gesture: ShortcutGesture.allCases[sender.indexOfSelectedItem])
+        guard gestureControls.indices.contains(sender.tag) else { return }
+        let control = gestureControls[sender.tag]
+        let allowed = control.action.allowedGestures
+        let index = sender.indexOfSelectedItem
+        guard allowed.indices.contains(index) else { return }
+        let current = settings.gesture(for: control.action, slot: control.slot)
+        saveGesture(current.key, for: control.action, slot: control.slot, gesture: allowed[index])
     }
 
     @objc private func clearGesture(_ sender: NSButton) {
-        let action = GestureAction.allCases[sender.tag]
-        saveGesture(.unbound, for: action, gesture: settings.gestures[action]?.gesture ?? action.standard.gesture)
+        guard gestureControls.indices.contains(sender.tag) else { return }
+        let control = gestureControls[sender.tag]
+        let current = settings.gesture(for: control.action, slot: control.slot)
+        saveGesture(.unbound, for: control.action, slot: control.slot, gesture: current.gesture)
     }
 
-    private func saveGesture(_ key: ShortcutKey, for action: GestureAction, gesture: ShortcutGesture) {
+    private func saveGesture(_ key: ShortcutKey, for action: GestureAction, slot: Int, gesture: ShortcutGesture) {
         do {
-            try settings.setGesture(GestureBinding(key: key, gesture: gesture), for: action)
+            try settings.setGesture(GestureBinding(key: key, gesture: gesture), for: action, slot: slot)
             resetRecording()
         } catch { refreshButtons(); status.stringValue = error.localizedDescription }
     }
 
     @objc private func recordGesture(_ button: NSButton) {
-        let action = GestureAction.allCases[button.tag]
-        captureKey(button, title: action.title, gesture: action) { key in
-            try self.settings.setGesture(GestureBinding(key: key, gesture: self.settings.gestures[action]?.gesture ?? action.standard.gesture), for: action)
+        guard gestureControls.indices.contains(button.tag) else { return }
+        let control = gestureControls[button.tag]
+        let title = "\(control.action.title)（按键 \(control.slot + 1)）"
+        captureKey(button, title: title, gesture: (control.action, control.slot)) { key in
+            let current = self.settings.gesture(for: control.action, slot: control.slot)
+            try self.settings.setGesture(GestureBinding(key: key, gesture: current.gesture),
+                                         for: control.action, slot: control.slot)
         }
     }
 
     @objc private func selectGlobe() {
-        guard let action = recordingGesture else { return }
-        saveGesture(.globeKey, for: action, gesture: settings.gestures[action]?.gesture ?? action.standard.gesture)
+        guard let target = recordingGesture else { return }
+        let current = settings.gesture(for: target.action, slot: target.slot)
+        saveGesture(.globeKey, for: target.action, slot: target.slot, gesture: current.gesture)
     }
 
     @objc private func beginRecording(_ button: NSButton) {
@@ -327,7 +371,7 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
         captureKey(button, title: action.title) { key in try self.settings.set(key, for: action) }
     }
 
-    private func captureKey(_ button: NSButton, title: String, gesture: GestureAction? = nil,
+    private func captureKey(_ button: NSButton, title: String, gesture: (action: GestureAction, slot: Int)? = nil,
                             save: @escaping (ShortcutKey) throws -> Void) {
         let wasRecording = window.capture != nil && button.title == "取消录入"
         refreshButtons()

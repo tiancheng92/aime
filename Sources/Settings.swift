@@ -9,10 +9,10 @@ enum InputPhase: Hashable {
 enum ShortcutAction: Hashable {
     case commit, previousPage, nextPage, insertRaw, cancel
     case candidate(Int)
-    case toggleEnglish, acceptSuggestion, actionMenu
+    case toggleEnglish, acceptSuggestion
 
     static let all: [Self] = [.commit] + (1...9).map(Self.candidate)
-        + [.previousPage, .nextPage, .insertRaw, .cancel, .toggleEnglish, .acceptSuggestion, .actionMenu]
+        + [.previousPage, .nextPage, .insertRaw, .cancel, .toggleEnglish, .acceptSuggestion]
 
     var phases: Set<InputPhase> {
         switch self {
@@ -20,7 +20,6 @@ enum ShortcutAction: Hashable {
         case .cancel: return [.composing]
         case .toggleEnglish: return [.idle, .composing, .suggesting, .english]
         case .acceptSuggestion: return [.suggesting]
-        case .actionMenu: return [.idle, .english]
         }
     }
 
@@ -34,7 +33,6 @@ enum ShortcutAction: Hashable {
         case .cancel: return "cancel"
         case .toggleEnglish: return "toggleEnglish"
         case .acceptSuggestion: return "acceptSuggestion"
-        case .actionMenu: return "actionMenu"
         }
     }
 
@@ -48,7 +46,6 @@ enum ShortcutAction: Hashable {
         case .cancel: return "取消组合"
         case .toggleEnglish: return "中英文切换"
         case .acceptSuggestion: return "接受 AI 建议"
-        case .actionMenu: return "打开 AI 动作菜单"
         }
     }
 
@@ -65,7 +62,6 @@ enum ShortcutAction: Hashable {
         case .cancel: return ShortcutKey(kVK_Escape, "Esc")
         case .toggleEnglish: return ShortcutKey(kVK_ANSI_E, "E", modifiers: .option)
         case .acceptSuggestion: return ShortcutKey(kVK_Tab, "Tab")
-        case .actionMenu: return ShortcutKey(kVK_Space, "空格", modifiers: [.command, .option])
         }
     }
 }
@@ -79,15 +75,41 @@ enum ShortcutGesture: String, CaseIterable {
 
 enum GestureAction: String, CaseIterable {
     case convert, menu, dictate
+    static let slotCount = 2
+
     var title: String {
         switch self { case .convert: return "直接转换／换词"; case .menu: return "动作菜单"; case .dictate: return "听写" }
     }
-    var standard: GestureBinding {
+
+    var allowedGestures: [ShortcutGesture] {
         switch self {
-        case .convert: return GestureBinding(key: .languageKey, gesture: .single)
-        case .menu: return GestureBinding(key: .unbound, gesture: .double)
-        case .dictate: return GestureBinding(key: .globeKey, gesture: .hold)
+        case .convert, .menu: return [.single, .double]
+        case .dictate: return [.hold]
         }
+    }
+
+    var standards: [GestureBinding] {
+        switch self {
+        case .convert:
+            return [
+                GestureBinding(key: .languageKey, gesture: .single),
+                GestureBinding(key: .unbound, gesture: .double)
+            ]
+        case .menu:
+            return [
+                GestureBinding(key: ShortcutKey(kVK_Space, "空格", modifiers: [.command, .option]), gesture: .single),
+                GestureBinding(key: .unbound, gesture: .double)
+            ]
+        case .dictate:
+            return [
+                GestureBinding(key: .globeKey, gesture: .hold),
+                GestureBinding(key: .unbound, gesture: .hold)
+            ]
+        }
+    }
+
+    func standard(slot: Int) -> GestureBinding {
+        standards.indices.contains(slot) ? standards[slot] : standards[0]
     }
 }
 
@@ -145,6 +167,7 @@ struct ShortcutSettingsError: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
+@MainActor
 final class ShortcutSettings {
     static let shared = ShortcutSettings(databaseURL: FileManager.default
         .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -155,12 +178,39 @@ final class ShortcutSettings {
     private var database: OpaquePointer?
     private var observer: NSObjectProtocol?
     private var bindings = Dictionary(uniqueKeysWithValues: ShortcutAction.all.map { ($0, $0.standard) })
-    private(set) var gestures = Dictionary(uniqueKeysWithValues: GestureAction.allCases.map { ($0, $0.standard) })
-    var usesLanguageKey: Bool { gestures.values.contains { $0.key.chord.hasPrefix("\(kVK_F20):") } }
+    private(set) var gestureSlots = Dictionary(uniqueKeysWithValues: GestureAction.allCases.map { ($0, $0.standards) })
+    var gestures: [GestureAction: GestureBinding] {
+        Dictionary(uniqueKeysWithValues: GestureAction.allCases.map { ($0, gesture(for: $0, slot: 0)) })
+    }
+    func gestures(for action: GestureAction) -> [GestureBinding] {
+        gestureSlots[action] ?? action.standards
+    }
+    func gesture(for action: GestureAction, slot: Int = 0) -> GestureBinding {
+        let slots = gestures(for: action)
+        return slots.indices.contains(slot) ? slots[slot] : action.standard(slot: slot)
+    }
+    var allGestureKeys: [ShortcutKey] {
+        gestureSlots.values.flatMap { $0 }.map(\.key).filter { !$0.chord.isEmpty }
+    }
+    var usesLanguageKey: Bool {
+        gestureSlots.values.flatMap { $0 }.contains { $0.key.chord.hasPrefix("\(kVK_F20):") }
+    }
+    var usesGlobeGesture: Bool {
+        gestureSlots.values.flatMap { $0 }.contains { $0.key.chord == ShortcutKey.globeKey.chord }
+    }
+    func gestureActions(for chord: String) -> [ShortcutGesture: GestureAction] {
+        guard !chord.isEmpty else { return [:] }
+        var result: [ShortcutGesture: GestureAction] = [:]
+        for action in GestureAction.allCases {
+            for binding in gestures(for: action) where binding.key.chord == chord {
+                result[binding.gesture] = action
+            }
+        }
+        return result
+    }
     var onBindingsChanged: (() -> Void)?
     func key(for action: ShortcutAction) -> ShortcutKey? { bindings[action] }
     var modeToggleKey: ShortcutKey? { bindings[.toggleEnglish] }
-    var actionMenuKey: ShortcutKey? { bindings[.actionMenu] }
     private(set) var loadError: String?
 
     init(databaseURL: URL) {
@@ -175,29 +225,33 @@ final class ShortcutSettings {
             try execute("BEGIN IMMEDIATE")
             do {
                 try execute("CREATE TABLE IF NOT EXISTS shortcut_bindings (action TEXT PRIMARY KEY, chord TEXT NOT NULL, label TEXT NOT NULL)")
-                try execute("CREATE TABLE IF NOT EXISTS gesture_shortcuts (action TEXT PRIMARY KEY, chord TEXT NOT NULL, label TEXT NOT NULL, gesture TEXT NOT NULL)")
                 var hasLegacy = false
                 try execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shortcuts'") { _ in hasLegacy = true }
                 if hasLegacy {
                     try execute("INSERT OR IGNORE INTO shortcut_bindings SELECT action, chord, label FROM shortcuts")
                 }
                 try execute("DELETE FROM shortcut_bindings WHERE action IN ('polish','record','stopRecording','confirmTranscript','cancelRecording')")
-                // Migrate the old default once so explicitly rebinding Caps Lock later survives restart.
+                var hasLegacyActionMenu = false
+                var legacyActionMenu: ShortcutKey?
+                try execute("SELECT chord, label FROM shortcut_bindings WHERE action = 'actionMenu'") { row in
+                    hasLegacyActionMenu = true
+                    let chord = String(cString: sqlite3_column_text(row, 0))
+                    let label = String(cString: sqlite3_column_text(row, 1))
+                    if !chord.isEmpty { legacyActionMenu = ShortcutKey(chord: chord, label: label) }
+                }
+                try execute("DELETE FROM shortcut_bindings WHERE action = 'actionMenu'")
+
+                var hasGestureTable = false
+                var hasSlotColumn = false
+                try execute("PRAGMA table_info(gesture_shortcuts)") { row in
+                    hasGestureTable = true
+                    if String(cString: sqlite3_column_text(row, 1)) == "slot" { hasSlotColumn = true }
+                }
                 var version: Int32 = 0
                 try execute("PRAGMA user_version") { version = sqlite3_column_int($0, 0) }
-                if version == 0 {
-                    let globe = ShortcutKey.globeKey
-                    try execute("""
-                        UPDATE gesture_shortcuts SET chord=?, label=?
-                        WHERE action='dictate' AND gesture='hold' AND chord=?
-                          AND NOT EXISTS (SELECT 1 FROM gesture_shortcuts WHERE gesture='hold' AND chord=?)
-                          AND NOT EXISTS (SELECT 1 FROM shortcut_bindings WHERE chord=?
-                                            AND action NOT IN ('suggest','hideSuggestion','confirmPolish','cancelPolish'))
-                        """, [globe.chord, globe.label, ShortcutKey.languageKey.chord, globe.chord, globe.chord])
-                    try execute("PRAGMA user_version = 1")
-                }
+
                 bindings = [:]
-                try reload(requireAll: false)
+                try reloadShortcutBindings(requireAll: false)
                 for action in ShortcutAction.all where bindings[action] == nil {
                     let preferred = action.standard
                     let key = conflict(for: preferred, action: action) == nil
@@ -205,11 +259,98 @@ final class ShortcutSettings {
                     try execute("INSERT INTO shortcut_bindings VALUES(?, ?, ?)", [action.id, key.chord, key.label])
                     bindings[action] = key
                 }
-                for action in GestureAction.allCases where gestures[action] == nil {
-                    let preferred = action.standard
-                    let key = bindings.values.contains { $0.chord == preferred.key.chord } ? ShortcutKey.unbound : preferred.key
-                    try execute("INSERT INTO gesture_shortcuts VALUES(?, ?, ?, ?)",
-                                [action.rawValue, key.chord, key.label, preferred.gesture.rawValue])
+
+                if hasGestureTable && !hasSlotColumn {
+                    if version == 0 {
+                        let globe = ShortcutKey.globeKey
+                        try execute("""
+                            UPDATE gesture_shortcuts SET chord=?, label=?
+                            WHERE action='dictate' AND gesture='hold' AND chord=?
+                              AND NOT EXISTS (SELECT 1 FROM gesture_shortcuts WHERE gesture='hold' AND chord=?)
+                              AND NOT EXISTS (SELECT 1 FROM shortcut_bindings WHERE chord=?
+                                                AND action NOT IN ('suggest','hideSuggestion','confirmPolish','cancelPolish'))
+                            """, [globe.chord, globe.label, ShortcutKey.languageKey.chord, globe.chord, globe.chord])
+                    }
+                    var legacyGestures: [GestureAction: GestureBinding] = [:]
+                    try execute("SELECT action, chord, label, gesture FROM gesture_shortcuts") { row in
+                        guard let action = GestureAction(rawValue: String(cString: sqlite3_column_text(row, 0))),
+                              let gesture = ShortcutGesture(rawValue: String(cString: sqlite3_column_text(row, 3))) else { return }
+                        let key = ShortcutKey(chord: String(cString: sqlite3_column_text(row, 1)),
+                                              label: String(cString: sqlite3_column_text(row, 2)))
+                        legacyGestures[action] = GestureBinding(key: key, gesture: gesture)
+                    }
+                    try execute("DROP TABLE gesture_shortcuts")
+                    try createGestureTable()
+                    var migrated = Dictionary(uniqueKeysWithValues: GestureAction.allCases.map { action -> (GestureAction, [GestureBinding]) in
+                        if let old = legacyGestures[action] {
+                            let coerced = action.allowedGestures.contains(old.gesture) ? old.gesture : action.standard(slot: 0).gesture
+                            let slot1 = action.standard(slot: 1)
+                            return (action, [GestureBinding(key: old.key, gesture: coerced), slot1])
+                        }
+                        return (action, action.standards)
+                    })
+                    // Migrate the removed shortcut_bindings 'actionMenu' key into GestureAction.menu.
+                    let menuShortcut: ShortcutKey? = hasLegacyActionMenu
+                        ? legacyActionMenu
+                        : GestureAction.menu.standard(slot: 0).key
+                    if let key = menuShortcut, var menuSlots = migrated[.menu] {
+                        let alreadyPresent = menuSlots.contains { $0.key.chord == key.chord && $0.gesture == .single }
+                        if !alreadyPresent {
+                            if menuSlots[0].key.chord.isEmpty {
+                                menuSlots[0] = GestureBinding(key: key, gesture: .single)
+                            } else if menuSlots[1].key.chord.isEmpty {
+                                menuSlots[1] = GestureBinding(key: key, gesture: .single)
+                            }
+                            migrated[.menu] = menuSlots
+                        }
+                    }
+                    try insertSanitizedGestures(migrated)
+                    try execute("PRAGMA user_version = 2")
+                } else {
+                    if !hasGestureTable {
+                        try createGestureTable()
+                    }
+                    if version == 0 {
+                        let globe = ShortcutKey.globeKey
+                        try execute("""
+                            UPDATE gesture_shortcuts SET chord=?, label=?
+                            WHERE action='dictate' AND slot=0 AND gesture='hold' AND chord=?
+                              AND NOT EXISTS (SELECT 1 FROM gesture_shortcuts WHERE gesture='hold' AND chord=?)
+                              AND NOT EXISTS (SELECT 1 FROM shortcut_bindings WHERE chord=?
+                                                AND action NOT IN ('suggest','hideSuggestion','confirmPolish','cancelPolish'))
+                            """, [globe.chord, globe.label, ShortcutKey.languageKey.chord, globe.chord, globe.chord])
+                    }
+                    var existing: [GestureAction: [Int: GestureBinding]] = [:]
+                    try execute("SELECT action, slot, chord, label, gesture FROM gesture_shortcuts") { row in
+                        guard let action = GestureAction(rawValue: String(cString: sqlite3_column_text(row, 0))),
+                              let gesture = ShortcutGesture(rawValue: String(cString: sqlite3_column_text(row, 4))) else { return }
+                        let slot = Int(sqlite3_column_int(row, 1))
+                        guard (0..<GestureAction.slotCount).contains(slot) else { return }
+                        let key = ShortcutKey(chord: String(cString: sqlite3_column_text(row, 2)),
+                                              label: String(cString: sqlite3_column_text(row, 3)))
+                        existing[action, default: [:]][slot] = GestureBinding(key: key, gesture: gesture)
+                    }
+                    var normalized: [GestureAction: [GestureBinding]] = [:]
+                    for action in GestureAction.allCases {
+                        var slots = (0..<GestureAction.slotCount).map { slot -> GestureBinding in
+                            if let saved = existing[action]?[slot] {
+                                let valid = action.allowedGestures.contains(saved.gesture) ? saved.gesture : action.standard(slot: slot).gesture
+                                return GestureBinding(key: saved.key, gesture: valid)
+                            }
+                            return action.standard(slot: slot)
+                        }
+                        if action == .menu, existing[.menu] == nil, hasLegacyActionMenu {
+                            slots[0] = GestureBinding(key: legacyActionMenu ?? .unbound, gesture: .single)
+                        }
+                        normalized[action] = slots
+                    }
+                    if existing.values.reduce(0, { $0 + $1.count }) != GestureAction.allCases.count * GestureAction.slotCount || version < 2 {
+                        try execute("DELETE FROM gesture_shortcuts")
+                        try insertSanitizedGestures(normalized)
+                    }
+                    if version < 2 {
+                        try execute("PRAGMA user_version = 2")
+                    }
                 }
                 try execute("COMMIT")
             } catch {
@@ -219,19 +360,56 @@ final class ShortcutSettings {
             try reload()
             observer = DistributedNotificationCenter.default().addObserver(
                 forName: Self.changed, object: databaseURL.path, queue: .main
-            ) { [weak self] _ in self?.refresh() }
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
         } catch {
             loadError = error.localizedDescription
-            gestures = [:]
+            gestureSlots = [:]
             bindings = Dictionary(uniqueKeysWithValues: ShortcutAction.all.map { ($0, $0.standard) })
             sqlite3_close(database)
             database = nil
         }
     }
 
-    deinit {
+    isolated deinit {
         if let observer { DistributedNotificationCenter.default().removeObserver(observer) }
         sqlite3_close(database)
+    }
+
+    private func createGestureTable() throws {
+        try execute("""
+            CREATE TABLE IF NOT EXISTS gesture_shortcuts (
+                action TEXT NOT NULL,
+                slot INTEGER NOT NULL,
+                chord TEXT NOT NULL,
+                label TEXT NOT NULL,
+                gesture TEXT NOT NULL,
+                PRIMARY KEY (action, slot)
+            )
+            """)
+    }
+
+    private func insertSanitizedGestures(_ table: [GestureAction: [GestureBinding]]) throws {
+        var usedPairs: Set<String> = []
+        let boundChords = Set(bindings.values.map(\.chord).filter { !$0.isEmpty })
+        for action in GestureAction.allCases {
+            let slots = table[action] ?? action.standards
+            for slot in 0..<GestureAction.slotCount {
+                let raw = slots.indices.contains(slot) ? slots[slot] : action.standard(slot: slot)
+                let gesture = action.allowedGestures.contains(raw.gesture) ? raw.gesture : action.standard(slot: slot).gesture
+                let pair = "\(raw.key.chord)|\(gesture.rawValue)"
+                let key: ShortcutKey
+                if !raw.key.chord.isEmpty && (boundChords.contains(raw.key.chord) || usedPairs.contains(pair)) {
+                    key = .unbound
+                } else {
+                    key = raw.key
+                    if !key.chord.isEmpty { usedPairs.insert(pair) }
+                }
+                try execute("INSERT INTO gesture_shortcuts VALUES(?, ?, ?, ?, ?)",
+                            [action.rawValue, String(slot), key.chord, key.label, gesture.rawValue])
+            }
+        }
     }
 
     func action(for event: NSEvent, phase: InputPhase = .composing) -> ShortcutAction? {
@@ -253,7 +431,8 @@ final class ShortcutSettings {
         try execute("BEGIN IMMEDIATE")
         do {
             try reload()
-            if !key.chord.isEmpty, let used = gestures.first(where: { $0.value.key.chord == key.chord }) {
+            if !key.chord.isEmpty,
+               let used = gestureSlots.first(where: { $0.value.contains { $0.key.chord == key.chord } }) {
                 throw ShortcutSettingsError("“\(key.label)”已用于“\(used.key.title)”手势。")
             }
             if let existing = conflict(for: key, action: action) {
@@ -270,8 +449,15 @@ final class ShortcutSettings {
                                                                      userInfo: nil, deliverImmediately: true)
     }
 
-    func setGesture(_ binding: GestureBinding, for action: GestureAction) throws {
+    func setGesture(_ binding: GestureBinding, for action: GestureAction, slot: Int = 0) throws {
         guard database != nil else { throw ShortcutSettingsError(loadError ?? "无法打开快捷键数据库。") }
+        guard (0..<GestureAction.slotCount).contains(slot) else {
+            throw ShortcutSettingsError("快捷键槽位无效。")
+        }
+        guard action.allowedGestures.contains(binding.gesture) else {
+            let allowed = action.allowedGestures.map(\.title).joined(separator: "或")
+            throw ShortcutSettingsError("“\(action.title)”仅支持\(allowed)。")
+        }
         try execute("BEGIN IMMEDIATE")
         do {
             try reload()
@@ -280,12 +466,20 @@ final class ShortcutSettings {
                 if let used = bindings.first(where: { $0.value.chord == chord }) {
                     throw ShortcutSettingsError("“\(binding.key.label)”已用于“\(used.key.title)”。")
                 }
-                if let used = gestures.first(where: { $0.key != action && $0.value.key.chord == chord && $0.value.gesture == binding.gesture }) {
-                    throw ShortcutSettingsError("该键的\(binding.gesture.title)已用于“\(used.key.title)”。")
+                for otherAction in GestureAction.allCases {
+                    let slots = gestureSlots[otherAction] ?? otherAction.standards
+                    for (otherSlot, existing) in slots.enumerated() where !(otherAction == action && otherSlot == slot) {
+                        if existing.key.chord == chord && existing.gesture == binding.gesture {
+                            if otherAction == action {
+                                throw ShortcutSettingsError("该键的\(binding.gesture.title)已绑定到“\(action.title)”的另一条快捷键。")
+                            }
+                            throw ShortcutSettingsError("该键的\(binding.gesture.title)已用于“\(otherAction.title)”。")
+                        }
+                    }
                 }
             }
-            try execute("UPDATE gesture_shortcuts SET chord=?, label=?, gesture=? WHERE action=?",
-                        [chord, binding.key.label, binding.gesture.rawValue, action.rawValue])
+            try execute("UPDATE gesture_shortcuts SET chord=?, label=?, gesture=? WHERE action=? AND slot=?",
+                        [chord, binding.key.label, binding.gesture.rawValue, action.rawValue, String(slot)])
             try execute("COMMIT")
         } catch {
             try? execute("ROLLBACK")
@@ -300,6 +494,19 @@ final class ShortcutSettings {
         bindings.first { $0.key != action && $0.value.chord == key.chord && !$0.key.phases.isDisjoint(with: action.phases) }?.key
     }
 
+    private func reloadShortcutBindings(requireAll: Bool) throws {
+        var next: [ShortcutAction: ShortcutKey] = [:]
+        try execute("SELECT action, chord, label FROM shortcut_bindings") { row in
+            let id = String(cString: sqlite3_column_text(row, 0))
+            if let action = ShortcutAction.all.first(where: { $0.id == id }) {
+                next[action] = ShortcutKey(chord: String(cString: sqlite3_column_text(row, 1)),
+                                           label: String(cString: sqlite3_column_text(row, 2)))
+            }
+        }
+        guard !requireAll || next.count == ShortcutAction.all.count else { throw ShortcutSettingsError("快捷键记录不完整。") }
+        bindings = next
+    }
+
     private func reload(requireAll: Bool = true) throws {
         var next: [ShortcutAction: ShortcutKey] = [:]
         try execute("SELECT action, chord, label FROM shortcut_bindings") { row in
@@ -310,16 +517,30 @@ final class ShortcutSettings {
             }
         }
         guard !requireAll || next.count == ShortcutAction.all.count else { throw ShortcutSettingsError("快捷键记录不完整。") }
-        var updated: [GestureAction: GestureBinding] = [:]
-        try execute("SELECT action, chord, label, gesture FROM gesture_shortcuts") { row in
+        var loaded: [GestureAction: [Int: GestureBinding]] = [:]
+        try execute("SELECT action, slot, chord, label, gesture FROM gesture_shortcuts") { row in
             guard let action = GestureAction(rawValue: String(cString: sqlite3_column_text(row, 0))),
-                  let gesture = ShortcutGesture(rawValue: String(cString: sqlite3_column_text(row, 3))) else { return }
-            let key = ShortcutKey(chord: String(cString: sqlite3_column_text(row, 1)), label: String(cString: sqlite3_column_text(row, 2)))
-            updated[action] = GestureBinding(key: key, gesture: gesture)
+                  let gesture = ShortcutGesture(rawValue: String(cString: sqlite3_column_text(row, 4))) else { return }
+            let slot = Int(sqlite3_column_int(row, 1))
+            guard (0..<GestureAction.slotCount).contains(slot) else { return }
+            let key = ShortcutKey(chord: String(cString: sqlite3_column_text(row, 2)), label: String(cString: sqlite3_column_text(row, 3)))
+            loaded[action, default: [:]][slot] = GestureBinding(key: key, gesture: gesture)
         }
-        guard !requireAll || updated.count == GestureAction.allCases.count else { throw ShortcutSettingsError("快捷手势记录不完整。") }
-        let changed = updated != gestures || next != bindings
-        gestures = updated
+        var updated: [GestureAction: [GestureBinding]] = [:]
+        for action in GestureAction.allCases {
+            var slots: [GestureBinding] = []
+            for slot in 0..<GestureAction.slotCount {
+                guard let binding = loaded[action]?[slot] else {
+                    if requireAll { throw ShortcutSettingsError("快捷手势记录不完整。") }
+                    slots.append(action.standard(slot: slot))
+                    continue
+                }
+                slots.append(binding)
+            }
+            updated[action] = slots
+        }
+        let changed = updated != gestureSlots || next != bindings
+        gestureSlots = updated
         bindings = next
         if changed { onBindingsChanged?() }
     }

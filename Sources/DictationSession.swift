@@ -10,17 +10,20 @@ enum DictationEvent: Equatable {
 }
 
 /// Start, stop, cancel and all event delivery run on the main thread.
+@MainActor
 protocol Dictating: AnyObject {
     func start(_ receive: @escaping (DictationEvent) -> Void)
     func stop()
     func cancel()
 }
 
+@MainActor
 protocol DictationAudioRecording: AnyObject {
     var url: URL { get }
     func wav() throws -> Data
 }
 
+@MainActor
 final class MicrophoneWAV: NSObject, DictationAudioRecording, AVAudioRecorderDelegate {
     static let format: [String: Any] = [
         AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16_000, AVNumberOfChannelsKey: 1,
@@ -31,9 +34,9 @@ final class MicrophoneWAV: NSObject, DictationAudioRecording, AVAudioRecorderDel
     private let directory: URL
     private let recorder: AVAudioRecorder
     var url: URL { recorder.url }
-    private let report: (DictationEvent) -> Void
+    private let report: @Sendable (DictationEvent) -> Void
 
-    init(report: @escaping (DictationEvent) -> Void) throws {
+    init(report: @escaping @Sendable (DictationEvent) -> Void) throws {
         self.report = report
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("aime-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
@@ -49,11 +52,13 @@ final class MicrophoneWAV: NSObject, DictationAudioRecording, AVAudioRecorderDel
         guard recorder.record(forDuration: Double(Self.seconds)) else { throw AIError("麦克风启动失败，请检查声音输入设备。") }
     }
 
-    func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
+    nonisolated func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
+        let report = self.report
         report(flag ? .partial("录音已结束") : .failure("录音中断，请检查声音输入设备。"))
     }
 
-    func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
+    nonisolated func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
+        let report = self.report
         report(.failure("录音编码失败，请重新开始听写。"))
     }
 
@@ -76,13 +81,14 @@ final class MicrophoneWAV: NSObject, DictationAudioRecording, AVAudioRecorderDel
     }
 }
 
+@MainActor
 final class DictationSession: Dictating {
-    typealias PermissionRequest = (@escaping (Bool) -> Void) -> Void
+    typealias PermissionRequest = (@escaping @Sendable (Bool) -> Void) -> Void
 
     private let settings: AISettings
-    private let makeRecording: (@escaping (DictationEvent) -> Void) throws -> DictationAudioRecording
-    typealias FileRecognition = (URL, @escaping (Result<String, Error>) -> Void) throws -> () -> Void
-    private let transcribe: (Data, DictationRoute, AISettings) async throws -> String
+    private let makeRecording: (@escaping @Sendable (DictationEvent) -> Void) throws -> DictationAudioRecording
+    typealias FileRecognition = @MainActor (URL, @escaping @Sendable (Result<String, Error>) -> Void) throws -> () -> Void
+    private let transcribe: @Sendable (Data, DictationRoute, AISettings) async throws -> String
     private let recognizeFile: FileRecognition
     private var cancelFileRecognition: (() -> Void)?
     private var capturedConfig: AIConfiguration?
@@ -105,9 +111,9 @@ final class DictationSession: Dictating {
          requestRecognition: @escaping PermissionRequest = { reply in
              SFSpeechRecognizer.requestAuthorization { reply($0 == .authorized) }
          },
-         makeRecording: @escaping (@escaping (DictationEvent) -> Void) throws -> DictationAudioRecording = { try MicrophoneWAV(report: $0) },
+         makeRecording: @escaping (@escaping @Sendable (DictationEvent) -> Void) throws -> DictationAudioRecording = { try MicrophoneWAV(report: $0) },
          recognizeFile: @escaping FileRecognition = DictationSession.recognizeFileOnDevice,
-         transcribe: @escaping (Data, DictationRoute, AISettings) async throws -> String = { try await CloudASR.transcribe(wav: $0, route: $1, settings: $2) }) {
+         transcribe: @escaping @Sendable (Data, DictationRoute, AISettings) async throws -> String = { try await CloudASR.transcribe(wav: $0, route: $1, settings: $2) }) {
         self.settings = settings
         self.makeRecording = makeRecording
         self.transcribe = transcribe
@@ -126,8 +132,10 @@ final class DictationSession: Dictating {
         if route != .apple {
             capturedConfig = config
             configObserver = NotificationCenter.default.addObserver(forName: .aiConfigurationChanged, object: nil, queue: .main) { [weak self] _ in
-                guard let self, self.id == id else { return }
-                _ = self.configIsCurrent()
+                MainActor.assumeIsolated {
+                    guard let self, self.id == id else { return }
+                    _ = self.configIsCurrent()
+                }
             }
         }
         requestMicrophone { [weak self] allowed in
@@ -203,7 +211,9 @@ final class DictationSession: Dictating {
 
     private func fallback(id: UUID, reason: String) {
         guard configIsCurrent(), let url = audio?.url else { return }
-        func failure(_ local: String) -> DictationEvent { .failure("云端听写失败（" + reason + "），本机听写也未完成（" + local + "）。") }
+        let failure: @Sendable (String) -> DictationEvent = { local in
+            .failure("云端听写失败（" + reason + "），本机听写也未完成（" + local + "）。")
+        }
         schedule(after: 60, id: id) { $0.finish(failure("等待本机识别超时")) }
         receive?(.localFallback)
         guard self.id == id else { return }
@@ -237,7 +247,7 @@ final class DictationSession: Dictating {
         return recognizer
     }
 
-    static func recognizeFileOnDevice(_ url: URL, completion: @escaping (Result<String, Error>) -> Void) throws -> () -> Void {
+    static func recognizeFileOnDevice(_ url: URL, completion: @escaping @Sendable (Result<String, Error>) -> Void) throws -> () -> Void {
         let recognizer = try deviceRecognizer()
         let request = SFSpeechURLRecognitionRequest(url: url)
         request.requiresOnDeviceRecognition = true
@@ -295,8 +305,10 @@ final class DictationSession: Dictating {
         }
         deviceChange = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
                                                               object: engine, queue: .main) { [weak self] _ in
-            guard let self, self.id == id, self.engine != nil else { return }
-            self.finish(.failure("声音输入设备已切换，请重新开始听写。"))
+            MainActor.assumeIsolated {
+                guard let self, self.id == id, self.engine != nil else { return }
+                self.finish(.failure("声音输入设备已切换，请重新开始听写。"))
+            }
         }
         // End the buffer before the recognizer's roughly one-minute task limit.
         schedule(after: 55, id: id) { $0.stop() }
@@ -396,5 +408,5 @@ final class DictationSession: Dictating {
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
-    deinit { cancel() }
+    isolated deinit { cancel() }
 }

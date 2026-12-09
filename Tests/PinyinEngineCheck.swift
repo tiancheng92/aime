@@ -204,7 +204,7 @@ struct PinyinEngineCheck {
         let threshold = try store.learningThreshold()
         precondition(threshold == 3)
         engine.recordConfirmedWord(spelling: "xing'que'xuan", text: project)
-        try store.setDictionary(.ice)
+        try store.setDictionary(.wanxiang)
         engine.recordConfirmedWord(spelling: spelling, text: project)
         let notYet = try words(spelling)
         precondition(notYet.isEmpty)
@@ -327,7 +327,7 @@ struct PinyinEngineCheck {
     }
 
     private static func checkMeltEnglish(engine: PinyinEngine, store: PinyinLexicon) throws {
-        try store.setDictionary(.ice)
+        try store.setDictionary(.wanxiang)
         for (input, expected) in [("kuber", "Kubernetes"), ("config", "configuration"), ("GItH", "GitHub"),
                                   ("gith", "GitHub Pages"), ("sql", "SQL"), ("hel", "he'll")] {
             let words = engine.candidates(for: input, limit: 9)
@@ -352,7 +352,7 @@ struct PinyinEngineCheck {
         let personal = try store.preview("专用Config\tconfig", syllables: [])
         try store.save(personal)
         precondition(engine.candidates(for: "config", limit: 9).first == "专用Config")
-        print("雾凇英文前缀补全、大小写与短缩写、中文首屏、模糊音与个人词优先通过")
+        print("万象英文前缀补全、大小写与短缩写、中文首屏、模糊音与个人词优先通过")
     }
 
     private static func checkDomains(engine: PinyinEngine, store: PinyinLexicon, syllables: Set<String>) throws {
@@ -450,10 +450,10 @@ struct PinyinEngineCheck {
         try store.setFuzzy("in/ing", enabled: false)
 
         let saved = try PinyinLexicon(url: directory.appendingPathComponent("settings.sqlite3")).selectedDictionary()
-        precondition(saved == .ice, "重新打开 SQLite 后应默认使用雾凇方案")
+        precondition(saved == .wanxiang, "重新打开 SQLite 后应默认使用万象方案")
         try store.setFuzzy("n/l", enabled: true)
         for opened in [engine, otherEngine] {
-            precondition(opened.candidates(for: "liunai", limit: 9).contains("牛奶"), "雾凇未沿用 n/l 设置")
+            precondition(opened.candidates(for: "liunai", limit: 9).contains("牛奶"), "万象未沿用 n/l 设置")
         }
         try store.setFuzzy("n/l", enabled: false)
         precondition(!engine.candidates(for: "liunai", limit: 90).contains("牛奶"))
@@ -468,6 +468,28 @@ struct PinyinEngineCheck {
         }
         precondition(otherEngine.candidates(for: personal, limit: 9).first == "星桥计划", "未共享个人词频")
         precondition(engine.candidates(for: "ceshi", limit: 9).first == "侧视", "丢失了 Rime 调频")
+
+        // Neural context reranker (Zhiyi zhen-feather-1127 CoreML): disambiguates homophones using preceding context,
+        // keeps personal words pinned, and respects its settings toggle.
+        for (ctx, input, expected) in [
+            ("请检查数学", "gongshi", "公式"),
+            ("请核对学校", "gongshi", "公示"),
+            ("今天天气很好，我们去公园", "sanbu", "散步"),
+            ("她刚走进办公室，", "tashuo", "她说"),
+            ("他刚走进办公室，", "tashuo", "他说"),
+        ] {
+            let ranked = engine.candidates(for: input, limit: 9, context: ctx)
+            precondition(ranked.first == expected, "神经重排上下文消歧失败：[\(ctx)] + \(input) -> \(ranked)")
+            precondition(engine.select(0) == "", "神经重排后 Rime 候选索引错位：\(input)")
+        }
+        precondition(engine.candidates(for: personal, limit: 9, context: "明天继续推进").first == "星桥计划",
+                     "神经重排不应覆盖个人词优先")
+        try store.setNeuralRerankEnabled(false)
+        let plainA = engine.candidates(for: "gongshi", limit: 9, context: "请检查数学")
+        let plainB = engine.candidates(for: "gongshi", limit: 9, context: "请核对学校")
+        precondition(plainA == plainB, "关闭神经重排后不应再按上下文改序")
+        try store.setNeuralRerankEnabled(true)
+        print("知意 CoreML 上下文神经重排、防冲突门控与个人词保护通过")
     }
 
     private static func checkFuzzyGroups(_ engine: PinyinEngine, store: PinyinLexicon) throws {
@@ -522,7 +544,7 @@ struct PinyinEngineCheck {
         let path = directory.appendingPathComponent("personal-manage.sqlite3")
         let engine = PinyinEngine(resources: resources, userDirectory: directory, databaseURL: path)
         let store = engine.lexicon!
-        try store.setDictionary(.ice)
+        try store.setDictionary(.wanxiang)
         try store.setFuzzy("z/zh", enabled: true)
         try store.setFuzzy("s/sh", enabled: true)
         try store.setFuzzy("an/ang", enabled: true)

@@ -1,7 +1,8 @@
 import Foundation
-import IOKit.hidsystem
+@preconcurrency import IOKit.hidsystem
 
 /// UserKeyMapping belongs to each keyboard. Restore only the Caps Lock entry we replaced.
+@MainActor
 final class CapsLockMapping {
     // On upgrade the previous bundle may still own a keyboard's Caps Lock mapping.
     static let shared = CapsLockMapping(defaults: Bundle.main.bundleIdentifier == "io.github.tiancheng92.inputmethod.aime"
@@ -16,7 +17,7 @@ final class CapsLockMapping {
         var name = [CChar](repeating: 0, count: 64)
         var size = name.count
         guard sysctlbyname("kern.bootsessionuuid", &name, &size, nil, 0) == 0 else { return "" }
-        return String(cString: name)
+        return String(decoding: name.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
     }()
     struct Keyboard {
         let id: String
@@ -25,8 +26,8 @@ final class CapsLockMapping {
     }
 
     private let defaults: UserDefaults
-    private let keyboards: () -> [Keyboard]?
-    init(defaults: UserDefaults = .standard, keyboards: @escaping () -> [Keyboard]? = CapsLockMapping.attachedKeyboards) {
+    private let keyboards: @MainActor () -> [Keyboard]?
+    init(defaults: UserDefaults = .standard, keyboards: @escaping @MainActor () -> [Keyboard]? = CapsLockMapping.attachedKeyboards) {
         self.defaults = defaults
         self.keyboards = keyboards
     }
@@ -64,11 +65,13 @@ final class CapsLockMapping {
         if !enabled { changedElsewhere.removeAll() }
         synchronize()
         if timer == nil && (enabled || defaults.object(forKey: Self.backupKey) != nil) {
-            timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.synchronize() }
+            timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.synchronize() }
+            }
         }
     }
 
-    deinit { timer?.invalidate() }
+    isolated deinit { timer?.invalidate() }
 
     private func synchronize() {
         var backups = defaults.dictionary(forKey: Self.backupKey) as? [String: [Entry]] ?? [:]

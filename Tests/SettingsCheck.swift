@@ -61,12 +61,14 @@ enum SettingsCheck {
             """, nil, nil, nil) == SQLITE_OK)
         sqlite3_close(legacy)
         let upgraded = ShortcutSettings(databaseURL: legacyURL)
-        precondition(upgraded.gestures[.dictate] == .init(key: .globeKey, gesture: .hold))
+        precondition(upgraded.gesture(for: .dictate, slot: 0) == .init(key: .globeKey, gesture: .hold))
+        precondition(upgraded.gesture(for: .dictate, slot: 1) == .init(key: .unbound, gesture: .hold))
         precondition(ShortcutKey.globeKey.chord == "63:0")
         precondition(upgraded.label(for: .commit) == "Tab" && upgraded.label(for: .acceptSuggestion) == "未绑定")
-        let menu = press(kVK_Space, " ", flags: [.option, .command])
+        let defaultMenuKey = ShortcutKey(kVK_Space, "空格", modifiers: [.command, .option])
+        precondition(upgraded.gesture(for: .menu, slot: 0) == .init(key: defaultMenuKey, gesture: .single))
+        precondition(upgraded.gestureActions(for: defaultMenuKey.chord) == [.single: .menu])
         for phase: InputPhase in [.idle, .english] {
-            precondition(upgraded.action(for: menu, phase: phase) == .actionMenu)
             precondition(upgraded.action(for: press(kVK_ANSI_P, "p", flags: .option), phase: phase) == nil)
         }
         let escape = press(kVK_Escape, "\u{1b}")
@@ -83,22 +85,60 @@ enum SettingsCheck {
             precondition(upgraded.action(for: oldTrigger, phase: phase) == nil)
         }
         try upgraded.set(previousTrigger, for: .acceptSuggestion)
-        try upgraded.setGesture(.init(key: ShortcutKey(kVK_F18, "F18"), gesture: .single), for: .menu)
-        try upgraded.setGesture(.init(key: .languageKey, gesture: .hold), for: .dictate)
+        // Action menu allows two slots (e.g. single Opt+Cmd+Space AND double 中/英).
+        try upgraded.setGesture(.init(key: ShortcutKey(kVK_F18, "F18"), gesture: .single), for: .menu, slot: 0)
+        try upgraded.setGesture(.init(key: .languageKey, gesture: .double), for: .menu, slot: 1)
+        try upgraded.setGesture(.init(key: .languageKey, gesture: .hold), for: .dictate, slot: 0)
+        try upgraded.setGesture(.init(key: ShortcutKey(kVK_F17, "F17"), gesture: .hold), for: .dictate, slot: 1)
+        // Dictate rejects single/double; convert & menu reject hold.
+        for bad in [GestureBinding(key: ShortcutKey(kVK_F19, "F19"), gesture: .single),
+                    GestureBinding(key: ShortcutKey(kVK_F19, "F19"), gesture: .double)] {
+            do {
+                try upgraded.setGesture(bad, for: .dictate, slot: 0)
+                preconditionFailure("听写只应允许长按")
+            } catch is ShortcutSettingsError {}
+        }
+        for action: GestureAction in [.convert, .menu] {
+            do {
+                try upgraded.setGesture(.init(key: ShortcutKey(kVK_F19, "F19"), gesture: .hold), for: action, slot: 0)
+                preconditionFailure("\(action.title)不应允许长按")
+            } catch is ShortcutSettingsError {}
+        }
         let reopenedLegacy = ShortcutSettings(databaseURL: legacyURL)
         precondition(reopenedLegacy.action(for: oldTrigger, phase: .suggesting) == .acceptSuggestion)
         precondition(reopenedLegacy.label(for: .commit) == "Tab")
-        precondition(reopenedLegacy.gestures[.menu]?.key == ShortcutKey(kVK_F18, "F18"))
-        precondition(reopenedLegacy.gestures[.dictate] == .init(key: .languageKey, gesture: .hold))
+        precondition(reopenedLegacy.gesture(for: .menu, slot: 0) == .init(key: ShortcutKey(kVK_F18, "F18"), gesture: .single))
+        precondition(reopenedLegacy.gesture(for: .menu, slot: 1) == .init(key: .languageKey, gesture: .double))
+        precondition(reopenedLegacy.gesture(for: .dictate, slot: 0) == .init(key: .languageKey, gesture: .hold))
+        precondition(reopenedLegacy.gesture(for: .dictate, slot: 1) == .init(key: ShortcutKey(kVK_F17, "F17"), gesture: .hold))
         // Upgrade both a cleared binding and a custom key on a simulated 0.3.0 database.
         for binding in [GestureBinding(key: .unbound, gesture: .hold),
-                        GestureBinding(key: ShortcutKey(kVK_F18, "F18"), gesture: .double)] {
-            try reopenedLegacy.setGesture(binding, for: .dictate)
+                        GestureBinding(key: ShortcutKey(kVK_F18, "F18"), gesture: .hold)] {
+            try reopenedLegacy.setGesture(binding, for: .dictate, slot: 0)
             precondition(sqlite3_open(legacyURL.path, &legacy) == SQLITE_OK)
             precondition(sqlite3_exec(legacy, "PRAGMA user_version=0", nil, nil, nil) == SQLITE_OK)
             sqlite3_close(legacy)
-            precondition(ShortcutSettings(databaseURL: legacyURL).gestures[.dictate] == binding)
+            precondition(ShortcutSettings(databaseURL: legacyURL).gesture(for: .dictate, slot: 0) == binding)
         }
+
+        // Verify v1 database with both actionMenu shortcut AND menu double-tap preserves BOTH in menu slots.
+        let v1URL = directory.appendingPathComponent("v1.sqlite3")
+        var v1: OpaquePointer?
+        precondition(sqlite3_open(v1URL.path, &v1) == SQLITE_OK)
+        precondition(sqlite3_exec(v1, """
+            CREATE TABLE shortcut_bindings (action TEXT PRIMARY KEY, chord TEXT NOT NULL, label TEXT NOT NULL);
+            INSERT INTO shortcut_bindings VALUES('actionMenu', '\(defaultMenuKey.chord)', '\(defaultMenuKey.label)');
+            CREATE TABLE gesture_shortcuts (action TEXT PRIMARY KEY, chord TEXT NOT NULL, label TEXT NOT NULL, gesture TEXT NOT NULL);
+            INSERT INTO gesture_shortcuts VALUES('convert', '\(ShortcutKey.languageKey.chord)', '中/英', 'single');
+            INSERT INTO gesture_shortcuts VALUES('menu', '\(ShortcutKey.languageKey.chord)', '中/英', 'double');
+            INSERT INTO gesture_shortcuts VALUES('dictate', '\(ShortcutKey(kVK_F15, "F15").chord)', 'F15', 'single');
+            PRAGMA user_version = 1;
+            """, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(v1)
+        let migratedV1 = ShortcutSettings(databaseURL: v1URL)
+        precondition(migratedV1.gesture(for: .menu, slot: 0) == .init(key: .languageKey, gesture: .double))
+        precondition(migratedV1.gesture(for: .menu, slot: 1) == .init(key: defaultMenuKey, gesture: .single))
+        precondition(migratedV1.gesture(for: .dictate, slot: 0) == .init(key: ShortcutKey(kVK_F15, "F15"), gesture: .hold))
 
         let unavailable = ShortcutSettings(databaseURL: directory)
         precondition(unavailable.loadError != nil && unavailable.action(for: space) == .commit)

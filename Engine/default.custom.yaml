@@ -1,4 +1,4 @@
 patch:
   schema_list:
-    - schema: ai_pinyin_ice
+    - schema: ai_pinyin_wanxiang
     - schema: radical_pinyin

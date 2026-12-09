@@ -1,12 +1,13 @@
 import Foundation
+import os
 
 /// A fresh, collision-free namespace per request. Only masked text crosses the network.
-final class AITextProtection {
+final class AITextProtection: Sendable {
     private let prefix: String
     private let knownValues: [String]
     private let credentialsInRequest: [String]
     private let credentialWindows: Set<UInt64>
-    private var originals: [String: String] = [:]
+    private let originals = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
     private static let marker = try! NSRegularExpression(pattern: #"⟦P[^⟧\r\n]*⟧|⟦P"#)
     private static let keyBlock = try! NSRegularExpression(pattern: #"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----[\s\S]*?-----END \1-----"#)
     private static let keyBoundary = try! NSRegularExpression(pattern: #"-----\s*(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?:-----|$)"#)
@@ -175,15 +176,19 @@ final class AITextProtection {
         }
         var result = "", end = 0
         for range in merged {
-            let token = prefix + String(originals.count) + "⟧"
-            originals[token] = source.substring(with: range)
+            let value = source.substring(with: range)
+            let token = originals.withLock { map in
+                let token = prefix + String(map.count) + "⟧"
+                map[token] = value
+                return token
+            }
             result += source.substring(with: NSRange(location: end, length: range.location - end)) + token
             end = NSMaxRange(range)
         }
         return result + source.substring(from: end)
     }
 
-    func original(for token: String) -> String? { originals[token] }
+    func original(for token: String) -> String? { originals.withLock { $0[token] } }
     func hasMarker(_ text: String) -> Bool {
         text.contains("⟦P")
     }

@@ -1,8 +1,32 @@
 import AppKit
 import Carbon
 import InputMethodKit
+import OSLog
+
+private let replaceLog = Logger(subsystem: "io.github.tiancheng92.inputmethod.aime", category: "replace")
+
+private func replaceRangeSummary(_ range: NSRange?) -> String {
+    guard let range else { return "nil" }
+    return "\(range.location),\(range.length)"
+}
+
+private func replaceScalarDiff(_ expected: String, _ actual: String?) -> String {
+    guard let actual else { return "nil(expU16=\(expected.utf16.count))" }
+    if expected.utf8.elementsEqual(actual.utf8) { return "eq(u16=\(actual.utf16.count))" }
+    let eScalars = Array(expected.unicodeScalars)
+    let aScalars = Array(actual.unicodeScalars)
+    let common = zip(eScalars, aScalars).prefix { $0 == $1 }.count
+    let eHex = common < eScalars.count ? String(format: "U+%04X", eScalars[common].value) : "EOF"
+    let aHex = common < aScalars.count ? String(format: "U+%04X", aScalars[common].value) : "EOF"
+    let nbspEq = expected.replacingOccurrences(of: "\u{00A0}", with: " ")
+        .utf8.elementsEqual(actual.replacingOccurrences(of: "\u{00A0}", with: " ").utf8)
+    let trimEq = expected.trimmingCharacters(in: .whitespacesAndNewlines)
+        .utf8.elementsEqual(actual.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+    return "diff@[\(common)](\(eHex)!=\(aHex),expU16=\(expected.utf16.count),actU16=\(actual.utf16.count),nbspEq=\(nbspEq),trimEq=\(trimEq))"
+}
 
 /// Both host adapters replace the active marked text or the current selection.
+@MainActor
 enum CompositionTarget {
     case system(IMKTextInput)
     case trial(NSTextView)
@@ -251,8 +275,35 @@ extension CompositionTarget {
         return nil
     }
 
+    private static func matchingActiveApplication(for bundleID: String?,
+                                                  frontmost: NSRunningApplication?,
+                                                  keyFocus: NSRunningApplication?) -> NSRunningApplication? {
+        guard let bundleID, !bundleID.isEmpty else { return keyFocus ?? frontmost }
+        if let frontmost, frontmost.bundleIdentifier == bundleID { return frontmost }
+        if let keyFocus, keyFocus.bundleIdentifier == bundleID { return keyFocus }
+        return nil
+    }
+
+    static func allowsSystemAssistance(hostBundleID: String?,
+                                       secureInput: Bool,
+                                       frontmostBundleID: String?,
+                                       keyFocusBundleID: String?) -> Bool {
+        guard !secureInput else { return false }
+        guard let hostBundleID, !hostBundleID.isEmpty else { return true }
+        return frontmostBundleID == hostBundleID || keyFocusBundleID == hostBundleID
+    }
+
+    private var activeSystemApplication: NSRunningApplication? {
+        guard case .system(let host) = self else { return nil }
+        return Self.matchingActiveApplication(
+            for: host.bundleIdentifier(),
+            frontmost: NSWorkspace.shared.frontmostApplication,
+            keyFocus: FocusedInputSourceSelection.keyboardFocusApplication()
+        )
+    }
+
     func focusedElementLookup(timeout: Float = 0.10) -> FocusedElementLookup {
-        guard case .system = self, AXIsProcessTrusted(), let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else {
+        guard case .system = self, AXIsProcessTrusted(), let pid = activeSystemApplication?.processIdentifier else {
             return .untrusted
         }
         let app = AXUIElementCreateApplication(pid)
@@ -271,8 +322,15 @@ extension CompositionTarget {
         guard !IsSecureEventInputEnabled() else { return false }
         switch self {
         case .system(let host):
-            guard let id = host.bundleIdentifier(), !id.isEmpty else { return true }
-            return NSWorkspace.shared.frontmostApplication?.bundleIdentifier == id
+            let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            let hostID = host.bundleIdentifier()
+            if let hostID, !hostID.isEmpty, frontmost == hostID { return true }
+            return Self.allowsSystemAssistance(
+                hostBundleID: hostID,
+                secureInput: false,
+                frontmostBundleID: frontmost,
+                keyFocusBundleID: FocusedInputSourceSelection.keyboardFocusApplication()?.bundleIdentifier
+            )
         case .trial(let view):
             return !(view.delegate is NSSecureTextField) && !(view.window?.firstResponder is NSSecureTextField)
         }
@@ -505,23 +563,29 @@ extension CompositionTarget {
     }
 
     private func context(for source: PolishSource, in field: AccessibleTextField) -> (before: String, after: String) {
-        guard let length = field.length, NSMaxRange(source.range) <= length else { return ("", "") }
         let start = Self.beforeWindowStart(for: source.range.location)
         let before = source.range.location - start
         let end = NSMaxRange(source.range)
         if source.usesAXRangeText {
-            // A contenteditable's AXValue length can include block separators omitted by AXStringForRange.
-            let left = field.rangeText(NSRange(location: source.range.location - before, length: before)) as String? ?? ""
-            let capacity = min(256, length - end)
+            // A contenteditable's AXValue / AXNumberOfCharacters can omit block separators or stay stale
+            // after IMK insertText while AXStringForRange already reflects the live DOM.
+            let left = before > 0 ? (field.rangeText(NSRange(location: start, length: before)) as String? ?? "") : ""
+            let capacity = min(256, NSNotFound - end)
+            guard capacity > 0 else { return (left, "") }
+            if field.rangeText(NSRange(location: end, length: 1)) == nil,
+               capacity < 2 || field.rangeText(NSRange(location: end, length: 2)) == nil {
+                return (left, "")
+            }
             if let right = field.rangeText(NSRange(location: end, length: capacity)) { return (left, right as String) }
             var lo = 0, hi = capacity
             while lo < hi {
                 let count = (lo + hi + 1) / 2
                 if field.rangeText(NSRange(location: end, length: count)) != nil { lo = count } else { hi = count - 1 }
             }
-            return (left, field.rangeText(NSRange(location: end, length: lo)) as String? ?? "")
+            return (left, lo > 0 ? (field.rangeText(NSRange(location: end, length: lo)) as String? ?? "") : "")
         }
-        let left = field.read(NSRange(location: source.range.location - before, length: before))
+        guard let length = field.length, NSMaxRange(source.range) <= length else { return ("", "") }
+        let left = field.read(NSRange(location: start, length: before))
         let right = field.read(NSRange(location: end, length: min(256, length - end)))
         return (left?.text as String? ?? "", right?.text as String? ?? "")
     }
@@ -534,11 +598,23 @@ extension CompositionTarget {
         let field = try focusedActionField()
         guard isCurrent(source) else { throw changed }
         if value.utf8.elementsEqual(source.original.utf8) { return }
+        let hostBundle: String
+        switch self {
+        case .system(let host):
+            let id = host.bundleIdentifier() ?? ""
+            hostBundle = id.isEmpty ? (NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown") : id
+        case .trial:
+            hostBundle = "trial"
+        }
+        let startedAt = ContinuousClock.now
         let axSource = source.accessibilityField != nil
         let oldLength = axSource ? field?.length : length
         let oldContext = context(for: source)
         let output = NSRange(location: source.range.location, length: value.utf16.count)
-        guard output.length < NSNotFound - output.location else { throw failed }
+        guard output.length < NSNotFound - output.location else {
+            replaceLog.error("replace failed(overflow) host=\(hostBundle, privacy: .public) range=\(replaceRangeSummary(source.range), privacy: .public) valueU16=\(value.utf16.count, privacy: .public)")
+            throw failed
+        }
         let result = PolishSource(selection: output, range: output, original: value, accessibilityField: source.accessibilityField,
                                   usesAXRangeText: source.usesAXRangeText)
 
@@ -561,9 +637,18 @@ extension CompositionTarget {
         if useField, let field {
             if let saved = source.accessibilityField, !CFEqual(field.element, saved) { throw changed }
             changedSelection = needsSelection
-            if changedSelection, !field.select(source) { restoreSelection(); throw failed }
+            if changedSelection, !field.select(source) {
+                let currentSel = replaceRangeSummary(field.selection)
+                let role = (field.attribute(kAXRoleAttribute) as? String) ?? "nil"
+                replaceLog.error("replace failed(select) host=\(hostBundle, privacy: .public) role=\(role, privacy: .public) axSource=\(axSource, privacy: .public) usesAXRange=\(source.usesAXRangeText, privacy: .public) hasParaMarkers=\(source.paragraphMarkers != nil, privacy: .public) hasEnclosing=\(source.enclosingParagraph != nil, privacy: .public) srcSel=\(replaceRangeSummary(source.selection), privacy: .public) srcRange=\(replaceRangeSummary(source.range), privacy: .public) afterSel=\(currentSel, privacy: .public)")
+                restoreSelection(); throw failed
+            }
             guard let current = try? focusedActionField(), CFEqual(field.element, current.element),
-                  field.selection == source.range, originalIsSelected(field) else { restoreSelection(); throw changed }
+                  field.selection == source.range, originalIsSelected(field) else {
+                let currentSel = replaceRangeSummary(field.selection)
+                replaceLog.warning("replace changed(post-select) host=\(hostBundle, privacy: .public) srcRange=\(replaceRangeSummary(source.range), privacy: .public) afterSel=\(currentSel, privacy: .public) origSelected=\(originalIsSelected(field), privacy: .public)")
+                restoreSelection(); throw changed
+            }
             // Chromium can report a successful AXSelectedText write without editing the DOM.
             // Its normal text insertion replaces the verified active selection in one edit.
             insert(value)
@@ -581,32 +666,98 @@ extension CompositionTarget {
                 insert(value, replacing: source.range)
             }
         }
+        var usedStaleLengthFallback = false
         func confirmed() -> Bool {
             let actual: String?
             let newLength: Int?
             let confirmedContext: (before: String, after: String)
+            let caretAtEnd: Bool
             if let saved = source.accessibilityField {
                 guard let current = try? focusedActionField(timeout: 0.15), CFEqual(current.element, saved) else { return false }
                 actual = (source.usesAXRangeText ? current.rangeText(output) : current.read(output)?.text) as String?
                 newLength = current.length
                 confirmedContext = context(for: result, in: current)
+                caretAtEnd = current.selection == NSRange(location: NSMaxRange(output), length: 0)
             } else {
                 actual = text(in: output)
                 newLength = length
                 confirmedContext = context(around: result.range, probeAfter: true)
+                caretAtEnd = selection == NSRange(location: NSMaxRange(output), length: 0)
             }
+            guard actual?.utf8.elementsEqual(value.utf8) == true && confirmedContext == oldContext else { return false }
             if let oldLength, oldLength >= source.range.length, let newLength,
-               newLength - (oldLength - source.range.length) != output.length { return false }
-            return actual?.utf8.elementsEqual(value.utf8) == true && confirmedContext == oldContext
+               newLength - (oldLength - source.range.length) != output.length {
+                // Chromium/Electron contenteditable AXTextArea can keep AXNumberOfCharacters / AXValue stale
+                // after IMK insertText while AXStringForRange and AXSelectedTextRange already reflect the edit.
+                guard source.usesAXRangeText, caretAtEnd else { return false }
+                let staleCache = newLength < NSMaxRange(output) || newLength == oldLength
+                let reachedLiveEOF = oldContext.after.utf16.count < 256
+                guard staleCache || reachedLiveEOF else { return false }
+                usedStaleLengthFallback = true
+            }
+            return true
+        }
+        func logVerifyTimeout(attempts: Int) {
+            let elapsed = ContinuousClock.now - startedAt
+            let elapsedMs = Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
+            let expectedNewLength = oldLength.map { $0 - source.range.length + output.length }
+            let origNL = source.original.filter(\.isNewline).count
+            let valNL = value.filter(\.isNewline).count
+            let imkRaw = read(output)
+            let imkSliced: String? = imkRaw.flatMap { raw in
+                guard NSIntersectionRange(raw.range, output) == output else { return nil }
+                let local = NSRange(location: output.location - raw.range.location, length: output.length)
+                return raw.text.substring(with: local)
+            }
+            let imkInfo = "imkSel=\(replaceRangeSummary(selection)) imkLen=\(length.map(String.init) ?? "nil") imkRawRange=\(replaceRangeSummary(imkRaw?.range)) imkExact=\(replaceScalarDiff(value, text(in: output))) imkSliced=\(replaceScalarDiff(value, imkSliced))"
+            if let saved = source.accessibilityField {
+                let savedField = AccessibleTextField(element: saved)
+                let focusDesc: String
+                switch focusedElementLookup(timeout: 0.20) {
+                case .element(let current):
+                    let same = CFEqual(current, saved)
+                    let curField = AccessibleTextField(element: current)
+                    let role = (curField.attribute(kAXRoleAttribute) as? String) ?? "nil"
+                    focusDesc = "elem(same=\(same),role=\(role),sel=\(replaceRangeSummary(curField.selection)))"
+                case .unavailable(let code):
+                    focusDesc = "unavailable(\(code.rawValue))"
+                case .untrusted:
+                    focusDesc = "untrusted"
+                }
+                let rangeTextVal = savedField.rangeText(output) as String?
+                let rawRangeTextVal = savedField.rangeValue(output).flatMap {
+                    savedField.parameter(kAXStringForRangeParameterizedAttribute, $0) as? String
+                }
+                let readVal = savedField.read(output)?.text as String?
+                let numChars = (savedField.attribute(kAXNumberOfCharactersAttribute) as? NSNumber)?.intValue
+                let axValLen = (savedField.attribute(kAXValueAttribute) as? NSString)?.length
+                let newLen = savedField.length
+                let newCtx = context(for: result, in: savedField)
+                let lenMatch = (oldLength != nil && newLen != nil && expectedNewLength != nil) ? (newLen == expectedNewLength) : true
+                replaceLog.error("replace failed(verify-timeout) host=\(hostBundle, privacy: .public) axSource=true usesAXRange=\(source.usesAXRangeText, privacy: .public) useField=\(useField, privacy: .public) needsSel=\(needsSelection, privacy: .public) attempts=\(attempts, privacy: .public) elapsedMs=\(elapsedMs, privacy: .public) srcRange=\(replaceRangeSummary(source.range), privacy: .public) outRange=\(replaceRangeSummary(output), privacy: .public) origNL=\(origNL, privacy: .public) valNL=\(valNL, privacy: .public) oldLen=\(oldLength.map(String.init) ?? "nil", privacy: .public) newLen=\(newLen.map(String.init) ?? "nil", privacy: .public) expLen=\(expectedNewLength.map(String.init) ?? "nil", privacy: .public) lenOK=\(lenMatch, privacy: .public) numChars=\(numChars.map(String.init) ?? "nil", privacy: .public) axValLen=\(axValLen.map(String.init) ?? "nil", privacy: .public) focus=\(focusDesc, privacy: .public) savedSel=\(replaceRangeSummary(savedField.selection), privacy: .public) axRangeText=\(replaceScalarDiff(value, rangeTextVal), privacy: .public) axRangeRaw=\(replaceScalarDiff(value, rawRangeTextVal), privacy: .public) axRead=\(replaceScalarDiff(value, readVal), privacy: .public) before=\(replaceScalarDiff(oldContext.before, newCtx.before), privacy: .public) after=\(replaceScalarDiff(oldContext.after, newCtx.after), privacy: .public) \(imkInfo, privacy: .public)")
+            } else {
+                let newLen = length
+                let newCtx = context(around: result.range, probeAfter: true)
+                let lenMatch = (oldLength != nil && newLen != nil && expectedNewLength != nil) ? (newLen == expectedNewLength) : true
+                replaceLog.error("replace failed(verify-timeout) host=\(hostBundle, privacy: .public) axSource=false useField=\(useField, privacy: .public) needsSel=\(needsSelection, privacy: .public) attempts=\(attempts, privacy: .public) elapsedMs=\(elapsedMs, privacy: .public) srcRange=\(replaceRangeSummary(source.range), privacy: .public) outRange=\(replaceRangeSummary(output), privacy: .public) origNL=\(origNL, privacy: .public) valNL=\(valNL, privacy: .public) oldLen=\(oldLength.map(String.init) ?? "nil", privacy: .public) newLen=\(newLen.map(String.init) ?? "nil", privacy: .public) expLen=\(expectedNewLength.map(String.init) ?? "nil", privacy: .public) lenOK=\(lenMatch, privacy: .public) before=\(replaceScalarDiff(oldContext.before, newCtx.before), privacy: .public) after=\(replaceScalarDiff(oldContext.after, newCtx.after), privacy: .public) \(imkInfo, privacy: .public)")
+            }
         }
         // IMK may still be finishing the insert. Let the host answer AX before checking its text.
         if case .system = self { try await Task.sleep(for: .milliseconds(8)) }
         let deadline = ContinuousClock.now + .milliseconds(500)
+        var attempts = 1
         while !confirmed() {
             try Task.checkCancellation()
-            guard ContinuousClock.now < deadline else { restoreSelection(); throw failed }
+            guard ContinuousClock.now < deadline else {
+                logVerifyTimeout(attempts: attempts)
+                restoreSelection(); throw failed
+            }
             try await Task.sleep(for: .milliseconds(12))
+            attempts += 1
         }
+        let elapsed = ContinuousClock.now - startedAt
+        let elapsedMs = Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
+        replaceLog.debug("replace ok host=\(hostBundle, privacy: .public) axSource=\(axSource, privacy: .public) usesAXRange=\(source.usesAXRangeText, privacy: .public) useField=\(useField, privacy: .public) staleLen=\(usedStaleLengthFallback, privacy: .public) attempts=\(attempts, privacy: .public) elapsedMs=\(elapsedMs, privacy: .public)")
     }
 
     private static let periodBeforeLowercase = try! NSRegularExpression(pattern: #"\.[\t\p{Zs}]+(?=[a-z])"#)

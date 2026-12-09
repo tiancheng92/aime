@@ -1,0 +1,16 @@
+# Rime dictionary
+# encoding: utf-8
+---
+name: ai_pinyin_wanxiang
+version: "v18.2.4"
+sort: by_weight
+use_preset_vocabulary: false
+import_tables:
+  - cn_dicts/zi
+  - cn_dicts/jichu
+  - cn_dicts/cuoyin
+  - cn_dicts/duoyin
+  - cn_dicts/diming
+  - cn_dicts/mingren
+  - cn_dicts/yiren
+...

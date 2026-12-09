@@ -23,8 +23,9 @@ final class PinyinSettingsPane: NSObject {
     private let dictionaryMenu = NSPopUpButton(frame: .zero, pullsDown: false)
     private let pageSizeMenu = NSPopUpButton(frame: .zero, pullsDown: false)
     private lazy var emojiToggle = NSButton(checkboxWithTitle: "Emoji 词库", target: self, action: #selector(changeEmoji))
+    private lazy var neuralRerankToggle = NSButton(checkboxWithTitle: "上下文神经重排", target: self, action: #selector(changeNeuralRerank))
     private let learningCount = NSTextField(string: "3")
-    private var savedDictionary = PinyinDictionary.ice
+    private var savedDictionary = PinyinDictionary.wanxiang
     private let domainScroll = NSScrollView()
     private var displayedDomains = [PinyinDomain]()
     private var domainBoxes = [NSButton]()
@@ -166,12 +167,15 @@ final class PinyinSettingsPane: NSObject {
         domainsBlock.spacing = 5
         domainContainer.widthAnchor.constraint(equalTo: domainsBlock.widthAnchor).isActive = true
 
+        neuralRerankToggle.controlSize = .small
+        neuralRerankToggle.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        neuralRerankToggle.toolTip = "使用内置知意 CoreML 模型结合光标前文实时优化候选顺序，完全离线运行于 Apple 神经网络引擎。"
         let emojiHint = SettingsLayout.caption("按中文候选联想对应表情，如「微笑」→ 😊。")
         let emojiRow = NSStackView(views: [emojiToggle, emojiHint])
         emojiRow.alignment = .firstBaseline
         emojiRow.spacing = 8
         SettingsLayout.group("词库", symbol: "book.closed", in: content, rows: [dictRow, emojiRow, domainsBlock],
-                             rowSpacing: 7, paddingV: 8, spacingAfter: 10)
+                             trailing: neuralRerankToggle, rowSpacing: 7, paddingV: 8, spacingAfter: 10)
 
         let options = NSGridView()
         options.columnSpacing = 22
@@ -334,7 +338,7 @@ final class PinyinSettingsPane: NSObject {
     @objc private func openLoginSettings() { SMAppService.openSystemSettingsLoginItems() }
 
     @objc private func requestAccessibility() {
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
         refreshSystemIntegration()
     }
@@ -352,6 +356,7 @@ final class PinyinSettingsPane: NSObject {
             let settings = try connection.candidateSettings()
             pageSizeMenu.selectItem(withTag: settings.pageSize)
             emojiToggle.state = settings.emojiEnabled ? .on : .off
+            neuralRerankToggle.state = settings.neuralRerankEnabled ? .on : .off
             pairToggle.state = try connection.pairedPunctuationEnabled() ? .on : .off
             learningCount.stringValue = String(try connection.learningThreshold())
             store = connection
@@ -374,6 +379,7 @@ final class PinyinSettingsPane: NSObject {
         inputStatus.stringValue = store == nil ? message.stringValue : ""
         pageSizeMenu.isEnabled = store != nil
         emojiToggle.isEnabled = store != nil
+        neuralRerankToggle.isEnabled = store != nil
         fuzzyNaturalToggle.isEnabled = store != nil
         learningCount.isEnabled = store != nil
         manageButton.isEnabled = store != nil
@@ -501,6 +507,17 @@ final class PinyinSettingsPane: NSObject {
         guard let store else { return }
         do {
             try store.setEmojiEnabled(emojiToggle.state == .on)
+        } catch {
+            refresh()
+            message.stringValue = error.localizedDescription
+        }
+    }
+
+    @objc private func changeNeuralRerank() {
+        guard let store else { return }
+        do {
+            try store.setNeuralRerankEnabled(neuralRerankToggle.state == .on)
+            if !busy && pendingPreview == nil { message.stringValue = "已保存上下文神经重排设置。" }
         } catch {
             refresh()
             message.stringValue = error.localizedDescription

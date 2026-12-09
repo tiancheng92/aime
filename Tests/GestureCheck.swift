@@ -9,27 +9,50 @@ enum GestureCheck {
         let db = directory.appendingPathComponent("settings.sqlite3")
         let settings = ShortcutSettings(databaseURL: db)
         precondition(settings.loadError == nil && settings.usesLanguageKey)
-        precondition(settings.gestures[.convert] == GestureAction.convert.standard)
-        precondition(settings.gestures[.dictate] == .init(key: .globeKey, gesture: .hold) && settings.gestures[.menu]?.key == .unbound)
-        do {
-            try settings.setGesture(.init(key: .globeKey, gesture: .hold), for: .menu)
-            preconditionFailure("地球键长按已用于听写")
-        } catch is ShortcutSettingsError {}
-        try settings.setGesture(.init(key: .languageKey, gesture: .double), for: .menu)
+        precondition(settings.gestures(for: .convert) == GestureAction.convert.standards)
+        precondition(settings.gestures(for: .menu) == GestureAction.menu.standards)
+        precondition(settings.gestures(for: .dictate) == GestureAction.dictate.standards)
+        let optCmdSpace = ShortcutKey(kVK_Space, "空格", modifiers: [.command, .option])
+        precondition(settings.gesture(for: .menu, slot: 0) == .init(key: optCmdSpace, gesture: .single))
+        precondition(settings.gesture(for: .dictate, slot: 0) == .init(key: .globeKey, gesture: .hold))
+        // Action menu allows double 中/英 in slot 2 while keeping single Opt+Cmd+Space in slot 1.
+        try settings.setGesture(.init(key: .languageKey, gesture: .double), for: .menu, slot: 1)
         let reopened = ShortcutSettings(databaseURL: db)
-        precondition(reopened.gestures[.menu]?.key == .languageKey && reopened.gestures[.menu]?.gesture == .double)
+        precondition(reopened.gesture(for: .menu, slot: 0) == .init(key: optCmdSpace, gesture: .single))
+        precondition(reopened.gesture(for: .menu, slot: 1) == .init(key: .languageKey, gesture: .double))
+        precondition(reopened.gestureActions(for: optCmdSpace.chord) == [.single: .menu])
+        precondition(reopened.gestureActions(for: ShortcutKey.languageKey.chord) == [.single: .convert, .double: .menu])
+        // Duplicate same-action slot rejected.
         do {
-            try settings.setGesture(.init(key: .languageKey, gesture: .single), for: .menu)
+            try settings.setGesture(.init(key: optCmdSpace, gesture: .single), for: .menu, slot: 1)
+            preconditionFailure("同一动作的两条快捷键不得重复绑定")
+        } catch is ShortcutSettingsError {}
+        // Cross-action same key & gesture rejected.
+        do {
+            try settings.setGesture(.init(key: .languageKey, gesture: .single), for: .menu, slot: 1)
             preconditionFailure("同一键位和手势只允许一个动作")
         } catch is ShortcutSettingsError {}
+        // Disallowed gesture types rejected.
         do {
-            try settings.setGesture(.init(key: ShortcutAction.actionMenu.standard, gesture: .hold), for: .menu)
+            try settings.setGesture(.init(key: .globeKey, gesture: .hold), for: .menu, slot: 1)
+            preconditionFailure("动作菜单不允许长按")
+        } catch is ShortcutSettingsError {}
+        do {
+            try settings.setGesture(.init(key: ShortcutKey(kVK_F15, "F15"), gesture: .single), for: .dictate, slot: 1)
+            preconditionFailure("听写仅允许长按")
+        } catch is ShortcutSettingsError {}
+        // Gesture cannot collide with normal shortcut bindings.
+        do {
+            try settings.setGesture(.init(key: ShortcutAction.toggleEnglish.standard, gesture: .single), for: .menu, slot: 1)
             preconditionFailure("手势应检查既有快捷键冲突")
         } catch is ShortcutSettingsError {}
         for action in GestureAction.allCases {
-            try settings.setGesture(.init(key: .unbound, gesture: action.standard.gesture), for: action)
+            for slot in 0..<GestureAction.slotCount {
+                try settings.setGesture(.init(key: .unbound, gesture: action.standard(slot: slot).gesture),
+                                        for: action, slot: slot)
+            }
         }
-        precondition(!settings.usesLanguageKey)
+        precondition(!settings.usesLanguageKey && !settings.usesGlobeGesture)
 
         let detector = ShortcutGestureRecognizer()
         var result: [String] = []
@@ -40,6 +63,12 @@ enum GestureCheck {
         }
         func up() { precondition(detector.up("F20")) }
         func wait(_ duration: Double) { RunLoop.current.run(until: Date(timeIntervalSinceNow: duration)) }
+        // Single-only chord fires immediately on down and consumes its matching up.
+        down([.single: .menu])
+        precondition(result == ["menu"])
+        up()
+        precondition(result == ["menu"])
+        result = []
         down([.single: .convert, .hold: .dictate]); up()
         precondition(result == ["convert"])
         let all: [ShortcutGesture: GestureAction] = [.single: .convert, .double: .menu, .hold: .dictate]

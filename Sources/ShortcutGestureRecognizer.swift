@@ -3,6 +3,7 @@ import Foundation
 /// One recognizer belongs to one editing session. Switching fields discards its pending actions.
 final class ShortcutGestureRecognizer {
     private var held: String?
+    private var immediateChord: String?
     private var pending: String?
     private var second = false
     private var holdFired = false
@@ -18,6 +19,12 @@ final class ShortcutGestureRecognizer {
         let isSecond = pending == chord
         cancel()
         guard !actions.isEmpty else { return }
+        // A chord bound exclusively to single-press fires immediately without waiting for key release.
+        if actions[.double] == nil, actions[.hold] == nil, let single = actions[.single] {
+            immediateChord = chord
+            trigger(single, false)
+            return
+        }
         held = chord
         second = isSecond
         heldActions = actions
@@ -36,6 +43,10 @@ final class ShortcutGestureRecognizer {
 
     @discardableResult
     func up(_ chord: String) -> Bool {
+        if immediateChord == chord {
+            immediateChord = nil
+            return true
+        }
         guard held == chord else { return false }
         held = nil
         holdTimer?.cancel()
@@ -64,6 +75,10 @@ final class ShortcutGestureRecognizer {
     }
 
     func releaseKey(code: UInt16) -> Bool {
+        if let immediateChord, immediateChord.hasPrefix("\(code):") {
+            self.immediateChord = nil
+            return true
+        }
         guard let held, held.hasPrefix("\(code):") else { return false }
         return up(held)
     }
@@ -72,7 +87,7 @@ final class ShortcutGestureRecognizer {
         let cancelRecording = held != nil && holdFired && heldActions[.hold] == .dictate ? cancelHeldRecording : nil
         holdTimer?.cancel(); holdTimer = nil
         singleTimer?.cancel(); singleTimer = nil
-        held = nil; pending = nil; holdFired = false; second = false
+        held = nil; immediateChord = nil; pending = nil; holdFired = false; second = false
         heldActions = [:]; trigger = nil; cancelHeldRecording = nil
         cancelRecording?()
     }

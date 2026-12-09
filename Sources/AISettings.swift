@@ -8,7 +8,7 @@ struct AIError: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-final class AIRedirectPolicy: NSObject, URLSessionTaskDelegate {
+final class AIRedirectPolicy: NSObject, URLSessionTaskDelegate, Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         // A redirect could send text, audio or credentials to another service.
@@ -143,13 +143,13 @@ private func readLegacyKeychainKey() throws -> SymmetricKey {
     return SymmetricKey(data: data)
 }
 
-final class AISettings {
+final class AISettings: @unchecked Sendable {
     static let shared = AISettings(databaseURL: FileManager.default
         .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("AIME/settings.sqlite3"))
 
     let databaseURL: URL
-    private let legacyKey: () throws -> SymmetricKey
+    private let legacyKey: @Sendable () throws -> SymmetricKey
     private let lock = NSLock()
     private var db: OpaquePointer?
     private var cached = AIConfiguration()
@@ -158,7 +158,7 @@ final class AISettings {
     private var observer: NSObjectProtocol?
     private static let diskChanged = Notification.Name("io.github.tiancheng92.inputmethod.aime.aiSettingsChanged")
 
-    init(databaseURL: URL, legacyKey: (() throws -> SymmetricKey)? = nil) {
+    init(databaseURL: URL, legacyKey: (@Sendable () throws -> SymmetricKey)? = nil) {
         self.databaseURL = databaseURL
         self.legacyKey = legacyKey ?? readLegacyKeychainKey
         do {
