@@ -79,11 +79,11 @@ enum CloudASRCheck {
     }
 
     static func checkTrimSilence() throws {
-        // 1 s silence, 0.5 s tone, 1 s silence at 16 kHz mono.
+        // 1.5 s silence, 0.5 s tone, 1.5 s silence at 16 kHz mono (clear of the margin + minimumCut boundary).
         let rate = 16000
-        var samples = [Int16](repeating: 0, count: rate)
+        var samples = [Int16](repeating: 0, count: rate * 3 / 2)
         samples += (0..<rate / 2).map { Int16(8000 * sin(Double($0) * 2 * .pi * 440 / Double(rate))) }
-        samples += [Int16](repeating: 0, count: rate)
+        samples += [Int16](repeating: 0, count: rate * 3 / 2)
         var wav = wave(rate: rate, frames: samples.count)
         wav.replaceSubrange(44..<wav.count, with: samples.withUnsafeBytes { Data($0) })
         let trimmed = CloudASR.trimSilence(wav)
@@ -104,6 +104,12 @@ enum CloudASRCheck {
         var tight = wave(rate: rate, frames: short.count)
         tight.replaceSubrange(44..<tight.count, with: short.withUnsafeBytes { Data($0) })
         precondition(CloudASR.trimSilence(tight) == tight, "首尾没有明显静音时应原样上传")
+        // A soft speaker over steady room noise: the loudest window / 30 lies below the noise floor.
+        let noisy = tone(2, 113) + tone(0.5, 2828) + tone(2, 113)
+        var room = wave(rate: rate, frames: noisy.count)
+        room.replaceSubrange(44..<room.count, with: noisy.withUnsafeBytes { Data($0) })
+        let roomSeconds = Double(CloudASR.trimSilence(room).count - 44) / Double(rate * 2)
+        precondition(abs(roomSeconds - 1.5) < 0.05, "底噪之上轻声说话时仍应裁掉首尾的噪声段：\(roomSeconds)")
         precondition(CloudASR.trimSilence(wave(frames: 1600)) == wave(frames: 1600), "无明显语音时应原样上传")
         precondition(CloudASR.trimSilence(Data("not a wav".utf8)) == Data("not a wav".utf8))
     }

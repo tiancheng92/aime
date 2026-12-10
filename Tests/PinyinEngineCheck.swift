@@ -565,6 +565,22 @@ struct PinyinEngineCheck {
         }
         precondition(engine.candidates(for: personal, limit: 9, context: "明天继续推进").first == "星桥计划",
                      "神经重排不应覆盖个人词优先")
+        // Fuzzy groups (natural rank off) list most candidates from the fuzzy session; exact readings still rerank.
+        try store.setFuzzy("s/sh", enabled: true)
+        try store.setFuzzy("an/ang", enabled: true)
+        for (ctx, input, expected) in [("请检查数学", "gongshi", "公式"), ("请核对学校", "gongshi", "公示"),
+                                       ("今天天气很好，我们去公园", "sanbu", "散步")] {
+            let ranked = engine.candidates(for: input, limit: 9, context: ctx)
+            precondition(ranked.first == expected, "开启模糊音后神经重排失效：[\(ctx)] + \(input) -> \(ranked)")
+            if input == "gongshi" {
+                // 公司 (gong si) only matches through s/sh: it proves the fuzzy list is in use and must not be promoted.
+                precondition(ranked.contains("公司") && ranked.firstIndex(of: "公司")! > ranked.firstIndex(of: expected)!,
+                             "模糊音读法被重排提前或未走模糊音路径：\(ranked)")
+            }
+            precondition(engine.select(0) == "", "模糊音下神经重排后候选索引错位：\(input)")
+        }
+        try store.setFuzzy("s/sh", enabled: false)
+        try store.setFuzzy("an/ang", enabled: false)
         try store.setNeuralRerankEnabled(false)
         let plainA = engine.candidates(for: "gongshi", limit: 9, context: "请检查数学")
         let plainB = engine.candidates(for: "gongshi", limit: 9, context: "请核对学校")

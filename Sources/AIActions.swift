@@ -18,6 +18,22 @@ struct AICustomAction: Codable, Equatable, Sendable {
     var paragraph = true
 
     var isReady: Bool { !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    init(name: String = "", prompt: String = "", output: Output = .show, paragraph: Bool = true) {
+        self.name = name
+        self.prompt = prompt
+        self.output = output
+        self.paragraph = paragraph
+    }
+
+    /// Missing keys take their defaults, so a value saved by another version still loads.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
+        prompt = try container.decodeIfPresent(String.self, forKey: .prompt) ?? ""
+        output = (try? container.decodeIfPresent(Output.self, forKey: .output)) ?? .show
+        paragraph = try container.decodeIfPresent(Bool.self, forKey: .paragraph) ?? true
+    }
 }
 
 /// Placeholders a custom prompt can use. Values are masked on this Mac before they are sent.
@@ -50,6 +66,15 @@ struct AIActionSettings: Codable, Equatable, Sendable {
     private(set) var custom = Array(repeating: AICustomAction(), count: AIMenuItem.customCount)
 
     private static func isCustom(_ item: AIMenuItem) -> Bool { if case .custom = item { return true }; return false }
+
+    init() {}
+
+    /// Missing keys take their defaults; `normalized()` then repairs the parts that were read.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let entries = try container.decodeIfPresent([Entry].self, forKey: .entries) { self.entries = entries }
+        if let custom = try container.decodeIfPresent([AICustomAction].self, forKey: .custom) { self.custom = custom }
+    }
 
     /// Repairs a stored value: a missing item is appended (built-ins on, custom off) and duplicates are dropped.
     func normalized() -> AIActionSettings {
@@ -132,20 +157,30 @@ final class AIActionStore {
         return handle
     }
 
+    /// True when the last `load()` could not read saved settings that may exist; `save` then refuses, so
+    /// defaults shown after a transient failure never overwrite the user's prompts.
+    private(set) var lastLoadFailed = false
+
     /// The saved settings, or the defaults when none are saved or they cannot be read.
     func load() -> AIActionSettings {
+        lastLoadFailed = true
         guard let db = try? open() else { return AIActionSettings() }
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, "SELECT config FROM ai_actions WHERE id=1", -1, &statement, nil) == SQLITE_OK else {
             return AIActionSettings()
         }
         defer { sqlite3_finalize(statement) }
-        guard sqlite3_step(statement) == SQLITE_ROW, let bytes = sqlite3_column_blob(statement, 0) else { return AIActionSettings() }
+        let step = sqlite3_step(statement)
+        if step == SQLITE_DONE { lastLoadFailed = false; return AIActionSettings() }
+        guard step == SQLITE_ROW, let bytes = sqlite3_column_blob(statement, 0) else { return AIActionSettings() }
         let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))
-        return ((try? JSONDecoder().decode(AIActionSettings.self, from: data)) ?? AIActionSettings()).normalized()
+        guard let saved = try? JSONDecoder().decode(AIActionSettings.self, from: data) else { return AIActionSettings() }
+        lastLoadFailed = false
+        return saved.normalized()
     }
 
     func save(_ settings: AIActionSettings) throws {
+        guard !lastLoadFailed else { throw AIError("AI 功能设置读取失败，为免覆盖已保存的内容暂不保存，请关闭设置窗口后重试。") }
         let db = try open()
         let data = try JSONEncoder().encode(settings.normalized())
         var statement: OpaquePointer?

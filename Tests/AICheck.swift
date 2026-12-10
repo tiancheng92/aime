@@ -514,12 +514,23 @@ private func checkCustomActions(_ service: AIService, directory: URL) async thro
         precondition(user.hasPrefix("请把下面的文字改写成礼貌的英文邮件") && user.hasSuffix("</文本>"), "未写 {{文本}} 时应附在末尾")
         precondition(!user.contains("sk-proj-customFixture1234567890") && !user.contains("https://example.test/private"),
                      "自定义功能的变量值应先脱敏")
-        let marker = user.range(of: #"⟦P[^⟧]+⟧"#, options: .regularExpression).map { String(user[$0]) } ?? ""
-        return "<文本>Dear team, see " + marker + ".</文本>"
+        let markers = try! NSRegularExpression(pattern: #"⟦P[^⟧]+⟧"#)
+            .matches(in: user, range: NSRange(user.startIndex..., in: user)).map { (user as NSString).substring(with: $0.range) }
+        return "<文本>Dear team, see " + markers[0] + ". Key: " + markers[1] + ".</文本>"
     }
     let text = "麻烦看下 https://example.test/private ，密钥 sk-proj-customFixture1234567890 别外传"
     let replaced = try await service.custom(action, text: text, before: "上周的会议", after: "")
-    precondition(replaced == "Dear team, see https://example.test/private.", "占位符应在本机还原，回显的标签应去掉：\(replaced)")
+    precondition(replaced == "Dear team, see https://example.test/private. Key: sk-proj-customFixture1234567890.",
+                 "占位符应在本机还原，回显的标签应去掉：\(replaced)")
+    // Replacing the text must not silently drop protected content.
+    MockAI.respond = { user in
+        let marker = user.range(of: #"⟦P[^⟧]+⟧"#, options: .regularExpression).map { String(user[$0]) } ?? ""
+        return "Dear team, see " + marker + "."
+    }
+    do {
+        _ = try await service.custom(action, text: text, before: "", after: "")
+        preconditionFailure("替换模式丢失占位符时应保留原文")
+    } catch is AIError {}
     let instruction = try MockAI.fields().instruction
     precondition(instruction.contains("结果会直接替换原文") && instruction.contains("无论用户消息对输出格式提出什么要求"),
                  "替换模式应由系统提示词锁定返回格式")
@@ -567,6 +578,20 @@ private func checkProtectionLeniency() throws {
     let prose = "做 A/B 测试和 CI/CD，完成 1/2，24/7 在线，I/O 慢；我的 iPhone、iPad 和 macOS、iOS 都用 iCloud；password: 请联系管理员"
     let plain = try AITextProtection(fields: [prose])
     precondition(plain.mask(prose) == prose, "斜杠短语、产品名和中文说明不应被当成代码或凭据：\(plain.mask(prose))")
+    // Credentials may hold non-ASCII letters; identifiers that merely start like a product name are still code.
+    for (value, hidden) in [("secret=café2024", "café2024"), ("password=Pässwörd9", "Pässwörd9")] {
+        let masked = try AITextProtection(fields: [value]).mask(value)
+        precondition(!masked.contains(hidden), "\(hidden) 应被遮盖：\(masked)")
+    }
+    for identifier in ["iCloudSyncManager", "eTagCacheKey"] {
+        let line = "调用 \(identifier) 刷新"
+        let masked = try AITextProtection(fields: [line]).mask(line)
+        precondition(!masked.contains(identifier), "\(identifier) 应被遮盖：\(masked)")
+    }
+    // Editor 转换 of pinyin typed right after a URL: the draft itself is converted, not masked.
+    let afterURL = try AITextProtection(fields: ["nihao", "打开 https://example.com/", ""],
+                                        adjacent: ["打开 https://example.com/", "nihao", ""], typed: "nihao")
+    precondition(afterURL.mask("nihao") == "nihao", "紧接网址的拼音草稿不应被遮盖")
     let code = "调用 getValue 读取 src/app.ts、docs/a/b 和 user_id，token=abc123secret"
     let technical = try AITextProtection(fields: [code])
     let masked = technical.mask(code)

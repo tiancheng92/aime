@@ -553,8 +553,17 @@ final class PinyinEngine {
         if !hasContext && spelling.count < 10 { return }
 
         // Only rerank Rime candidates that cover the ENTIRE input (never mix prefixes, personal/domain words, or literals).
-        // When fuzzyNaturalRank is off, never let fuzzySession candidates leapfrog exact-pinyin candidates.
+        // When fuzzyNaturalRank is off, never let fuzzy-only candidates leapfrog exact-pinyin candidates. With fuzzy
+        // groups on, the list after the first entry comes from fuzzySession, so a word there counts as exact when
+        // the exact session offers the same word covering the whole input; otherwise only one candidate would be
+        // eligible and rerank never ran.
         let allowFuzzyPromote = candidateSettings.fuzzyNaturalRank || candidateSettings.fuzzyMask == 0
+        var exactIndex: [String: Int]?
+        func isExactReading(_ word: String) -> Bool {
+            if exactIndex == nil { exactIndex = exactCandidateIndices(limit: 128) }
+            guard let index = exactIndex?[word] else { return false }
+            return preview(session: session, index: index)?.suffix == ""
+        }
         var eligibleIndices = [Int]()
         var eligibleWords = [String]()
         eligibleIndices.reserveCapacity(NeuralReranker.maxCandidates)
@@ -562,7 +571,7 @@ final class PinyinEngine {
         for index in words.indices {
             guard eligibleIndices.count < NeuralReranker.maxCandidates else { break }
             guard case .rime(let sid, _) = displayed[index],
-                  (allowFuzzyPromote || sid == session),
+                  (allowFuzzyPromote || sid == session || isExactReading(words[index])),
                   remainder(after: index) == "",
                   words[index].unicodeScalars.contains(where: \.properties.isIdeographic) else { continue }
             eligibleIndices.append(index)
@@ -598,6 +607,22 @@ final class PinyinEngine {
             displayed[dest] = originalDisplayed[source]
             annotations[dest] = originalAnnotations[source]
         }
+    }
+
+    /// The first index of each word among the exact-pinyin session's first `limit` candidates (any coverage).
+    private func exactCandidateIndices(limit: Int) -> [String: Int] {
+        var result = [String: Int]()
+        var iterator = RimeCandidateListIterator()
+        guard session != 0, api.candidate_list_begin(session, &iterator) != 0 else { return result }
+        defer { api.candidate_list_end(&iterator) }
+        var seen = 0
+        while seen < limit, api.candidate_list_next(&iterator) != 0 {
+            guard let text = iterator.candidate.text else { break }
+            seen += 1
+            let word = String(cString: text)
+            if result[word] == nil { result[word] = Int(iterator.index) }
+        }
+        return result
     }
 
     private func applyCorrectionHints(input: String, words: [String], annotations: inout [String?]) {

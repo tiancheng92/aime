@@ -104,8 +104,10 @@ enum CloudASR {
         return try await AIHTTP.models(at: url, key: nil, outputModality: "transcription", service: "OpenRouter 转写模型目录", session: session)
     }
 
-    /// Cuts leading and trailing silence from a 16-bit PCM WAV before upload, keeping a short margin around speech.
-    /// Returns the input unchanged when it cannot be parsed or no frame rises above the noise floor.
+    /// Cuts leading and trailing silence from a 16-bit PCM WAV before upload, keeping `margin` around speech.
+    /// A side is trimmed only when that removes at least `minimumCut`, so it needs about `margin + minimumCut`
+    /// of silence. Returns the input unchanged when it cannot be parsed, no frame rises above the noise floor,
+    /// or neither side has that much silence.
     static func trimSilence(_ wav: Data, margin: Double = 0.5, minimumCut: Double = 0.5) -> Data {
         let bytes = [UInt8](wav)
         func u16(_ at: Int) -> Int { Int(bytes[at]) | Int(bytes[at + 1]) << 8 }
@@ -147,9 +149,12 @@ enum CloudASR {
         // Voice is whatever is about 10 dB above the quietest windows or within 30 dB of the loudest, whichever
         // is lower: a hold-to-talk recording often has no real silence, so its quietest windows are the gaps
         // between words, and a threshold tied only to them would cut soft onsets and trailing particles.
-        // The absolute floor (about -55 dBFS) keeps hiss from counting.
+        // The absolute floor (about -55 dBFS) keeps hiss from counting, and the threshold always stays a little
+        // above the quietest windows: for a soft speaker in a noisy room the loudest window / 30 can fall below
+        // the noise, which would make every window count as voice and leave the silence untrimmed.
         let sorted = levels.sorted()
-        let threshold = max(60, min(sorted[sorted.count / 10] * 3, sorted[sorted.count - 1] / 30))
+        let quiet = sorted[sorted.count / 10]
+        let threshold = max(60, quiet * 1.5, min(quiet * 3, sorted[sorted.count - 1] / 30))
         guard let first = levels.firstIndex(where: { $0 > threshold }),
               let last = levels.lastIndex(where: { $0 > threshold }) else { return wav }
         let pad = Int(margin * Double(rate))

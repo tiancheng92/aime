@@ -11,13 +11,14 @@ final class AITextProtection: Sendable {
     private static let marker = try! NSRegularExpression(pattern: #"⟦P[^⟧\r\n]*⟧|⟦P"#)
     private static let keyBlock = try! NSRegularExpression(pattern: #"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----[\s\S]*?-----END \1-----"#)
     private static let keyBoundary = try! NSRegularExpression(pattern: #"-----\s*(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?:-----|$)"#)
-    // Product names such as iPhone, iCloud, eBay, macOS and iOS read like camelCase but are prose.
-    private static let identifier = try! NSRegularExpression(pattern: #"\b(?![ie][A-Z][a-z]|[a-z]+OS\b)[a-z]+[A-Z][a-zA-Z0-9]*\b"#)
+    // Product names such as iPhone, iCloud, eBay, macOS and iOS read like camelCase but are prose. Only the
+    // whole word is exempt: iCloudSyncManager or eTagCacheKey are still identifiers.
+    private static let identifier = try! NSRegularExpression(pattern: #"\b(?![ie][A-Z][a-z]+\b|[a-z]+OS\b)[a-z]+[A-Z][a-zA-Z0-9]*\b"#)
     private static let credentialToken = try! NSRegularExpression(pattern: #"[A-Za-z0-9_+/.~=%-]+"#)
     private static let fenceLine = try! NSRegularExpression(pattern: #"(?m)^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$"#)
     private static let credentials = [
         #"(?i)(?<![A-Za-z0-9_])(?:authorization\s*:\s*)?bearer[ \t]+([a-z0-9+/_.~=-]+)"#,
-        #"(?i)(?<![A-Za-z0-9_])(?:["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|private[_-]?key|secret(?:[_-]?key)?|password|passwd|client[_-]?secret)["']?[ \t]*[:=][ \t]*)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|((?:(?![,;)\]}"'])[\x21-\x7E])+))"#,
+        #"(?i)(?<![A-Za-z0-9_])(?:["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|private[_-]?key|secret(?:[_-]?key)?|password|passwd|client[_-]?secret)["']?[ \t]*[:=][ \t]*)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|((?:(?![,;)\]}"'，。；：、）】」』“”‘’])[^\s\p{Han}])+))"#,
         #"(?<![A-Za-z0-9_])((?:sk-(?:proj-)?[a-zA-Z0-9_-]{12,}|gh[pousr]_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[a-zA-Z0-9-]{10,}|eyJ[a-zA-Z0-9_-]+\.eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+))"#
     ].map { try! NSRegularExpression(pattern: $0) }
     private static let fencedCode = try! NSRegularExpression(pattern: #"(?ms)^[ \t]{0,3}(`{3,}|~{3,})[^\r\n]*\R.*?(?:^[ \t]{0,3}\1[ \t]*(?=\r?$)|\z)"#)
@@ -63,10 +64,12 @@ final class AITextProtection: Sendable {
         prefix = salt
         var values = Set<String>()
         var sensitive = Set<String>()
-        func protect(_ part: String, secret: Bool) {
+        // Shares of a token cut by a field boundary: few, and each field only masks them through this list.
+        var boundary = Set<String>()
+        func protect(_ part: String, secret: Bool, across: Bool = false) {
             // A fragment this short reveals nothing, while masking it everywhere would hide ordinary words.
             guard part.trimmingCharacters(in: .whitespacesAndNewlines).count >= 3 else { return }
-            if secret { sensitive.insert(part) } else { values.insert(part) }
+            if secret { sensitive.insert(part) } else if across { boundary.insert(part) } else { values.insert(part) }
         }
         let secretRules = [Self.keyBlock, Self.keyBoundary] + Self.credentials
         if adjacent.count > 1 {
@@ -79,12 +82,12 @@ final class AITextProtection: Sendable {
                 return (range: NSRange(location: offset, length: part.utf16.count), text: part)
             }
             let cuts = parts.dropFirst().map(\.range.location)
-            func protectAcross(_ region: NSRange, secret: Bool, sparing: (String, String) -> Bool = { _, _ in false }) {
+            func protectAcross(_ region: NSRange, secret: Bool, sparing: (String, String, NSRange) -> Bool = { _, _, _ in false }) {
                 for part in parts {
                     let overlap = NSIntersectionRange(region, part.range)
                     guard overlap.length > 0 else { continue }
                     let value = whole.substring(with: overlap)
-                    if !sparing(part.text, value) { protect(value, secret: secret) }
+                    if !sparing(part.text, value, overlap) { protect(value, secret: secret, across: true) }
                 }
             }
             // A selection or context window may start halfway through a URL, a quoted value or a private key:
@@ -93,8 +96,14 @@ final class AITextProtection: Sendable {
                 let secret = secretRules.contains { $0 === rule }
                 for match in rule.matches(in: combined, range: all)
                 where cuts.contains(where: { $0 > match.range.location && $0 < NSMaxRange(match.range) }) {
-                    protectAcross(match.range, secret: secret) { field, value in
-                        !secret && field == typed && value.allSatisfy { $0.isASCII && ($0.isLetter || $0 == "'") }
+                    // Typed pinyin is spared only as the token's trailing share (nothing of the token follows it)
+                    // and not right after a query or credential separator, where it would be a value.
+                    protectAcross(match.range, secret: secret) { field, value, overlap in
+                        guard !secret, field == typed, NSMaxRange(overlap) == NSMaxRange(match.range),
+                              value.allSatisfy({ $0.isASCII && ($0.isLetter || $0 == "'") }) else { return false }
+                        guard overlap.location > 0 else { return true }
+                        let previous = whole.character(at: overlap.location - 1)
+                        return !"=?&#:".utf16.contains(previous)
                     }
                 }
             }
@@ -168,8 +177,9 @@ final class AITextProtection: Sendable {
         }
         // Credentials are always kept. Code lines only matter where they reappear in another field, so a long
         // block keeps its longest lines instead of refusing the request.
-        let code = values.subtracting(sensitive).sorted { $0.utf16.count > $1.utf16.count }
-        knownValues = Array(sensitive) + code.prefix(max(0, 256 - sensitive.count))
+        let pieces = boundary.subtracting(sensitive)
+        let code = values.subtracting(sensitive).subtracting(pieces).sorted { $0.utf16.count > $1.utf16.count }
+        knownValues = Array(sensitive) + Array(pieces) + code.prefix(max(0, 256 - sensitive.count - pieces.count))
         credentialsInRequest = Array(sensitive)
         var windows = Set<UInt64>()
         for value in sensitive {
@@ -282,6 +292,11 @@ final class AITextProtection: Sendable {
     }
     func hasMarker(_ text: String) -> Bool {
         text.contains("⟦P")
+    }
+    /// Every placeholder in `text`, in order.
+    func markers(in text: String) -> [String] {
+        let source = text as NSString
+        return Self.marker.matches(in: text, range: NSRange(location: 0, length: source.length)).map { source.substring(with: $0.range) }
     }
     func markerCount(in text: String) -> Int {
         Self.marker.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
