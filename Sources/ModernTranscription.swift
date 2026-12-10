@@ -36,9 +36,11 @@ enum ModernTranscription {
         candidate.language.languageCode?.identifier == "zh" && candidate.region?.identifier == "CN"
     }
 
+    /// Live dictation needs `fastResults` as well: with `volatileResults` alone the Mandarin model holds back
+    /// every partial result until the input ends, so nothing would show while the user is speaking.
     private static func transcriber(live: Bool) -> SpeechTranscriber {
         SpeechTranscriber(locale: locale, transcriptionOptions: [],
-                          reportingOptions: live ? [.volatileResults] : [], attributeOptions: [])
+                          reportingOptions: live ? [.volatileResults, .fastResults] : [], attributeOptions: [])
     }
 
     private static func context(_ vocabulary: [String]) -> AnalysisContext {

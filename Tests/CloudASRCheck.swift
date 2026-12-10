@@ -89,7 +89,21 @@ enum CloudASRCheck {
         let trimmed = CloudASR.trimSilence(wav)
         try CloudASR.validateWAV(trimmed)
         let seconds = Double(trimmed.count - 44) / Double(rate * 2)
-        precondition(abs(seconds - 1.1) < 0.05, "裁掉首尾静音后应保留语音与前后各 0.3 秒：\(seconds)")
+        precondition(abs(seconds - 1.5) < 0.05, "裁掉首尾静音后应保留语音与前后各 0.5 秒：\(seconds)")
+        // Hold-to-talk with no real silence: gaps between words, a loud phrase, then a soft trailing word.
+        func tone(_ seconds: Double, _ amplitude: Double) -> [Int16] {
+            (0..<Int(seconds * Double(rate))).map { Int16(amplitude * sin(Double($0) * 2 * .pi * 220 / Double(rate))) }
+        }
+        let speech = tone(0.2, 200) + tone(1, 8000) + tone(0.2, 200) + tone(0.5, 450) + tone(0.6, 200) + [Int16](repeating: 0, count: rate * 2)
+        var spoken = wave(rate: rate, frames: speech.count)
+        spoken.replaceSubrange(44..<spoken.count, with: speech.withUnsafeBytes { Data($0) })
+        let kept = CloudASR.trimSilence(spoken)
+        let keptSeconds = Double(kept.count - 44) / Double(rate * 2)
+        precondition(abs(keptSeconds - 3.0) < 0.05, "人声及字间间隙之后保留 0.5 秒，只裁去较长的静音：\(keptSeconds)")
+        let short = Array(speech.prefix(Int(2.3 * Double(rate))))
+        var tight = wave(rate: rate, frames: short.count)
+        tight.replaceSubrange(44..<tight.count, with: short.withUnsafeBytes { Data($0) })
+        precondition(CloudASR.trimSilence(tight) == tight, "首尾没有明显静音时应原样上传")
         precondition(CloudASR.trimSilence(wave(frames: 1600)) == wave(frames: 1600), "无明显语音时应原样上传")
         precondition(CloudASR.trimSilence(Data("not a wav".utf8)) == Data("not a wav".utf8))
     }

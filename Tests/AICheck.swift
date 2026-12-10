@@ -883,7 +883,8 @@ private enum AICheck {
         let dictated = try MockAI.fields()
         let dictatedSent = try JSONSerialization.jsonObject(with: Data(dictated.text.utf8)) as? [String: Any]
         precondition(dictatedSent?["terms"] as? [String] == ["知意"] && dictatedSent?["text"] as? String == "请把之一模型的数据发给我"
-                     && dictated.instruction.contains("terms 是用户词库") && dictated.instruction.contains("多余的语气词")
+                     && dictated.instruction.contains("terms 是用户词库") && dictated.instruction.contains("多余的语气词") && dictated.instruction.contains("「好的」")
+                     && dictated.instruction.contains("拿不准时保留")
                      && !dictated.instruction.contains("不换同义词") && !dictated.text.contains("termFixture"),
                      "听写润色应带上词库提示词并去掉多余语气词，凭据样式的词不得发送")
         _ = try await service.polish("这个功能以经完成")

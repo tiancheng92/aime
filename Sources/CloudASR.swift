@@ -105,7 +105,7 @@ enum CloudASR {
 
     /// Cuts leading and trailing silence from a 16-bit PCM WAV before upload, keeping a short margin around speech.
     /// Returns the input unchanged when it cannot be parsed or no frame rises above the noise floor.
-    static func trimSilence(_ wav: Data, margin: Double = 0.3) -> Data {
+    static func trimSilence(_ wav: Data, margin: Double = 0.5, minimumCut: Double = 0.5) -> Data {
         let bytes = [UInt8](wav)
         func u16(_ at: Int) -> Int { Int(bytes[at]) | Int(bytes[at + 1]) << 8 }
         func u32(_ at: Int) -> Int { u16(at) | u16(at + 2) << 16 }
@@ -143,14 +143,21 @@ enum CloudASR {
             levels.append((sum / Double(end - frame)).squareRoot())
             frame = end
         }
-        // Speech is well above the quietest windows; the absolute floor (about -50 dBFS) keeps hiss from counting.
-        let floor = levels.sorted()[levels.count / 10]
-        let threshold = max(100, floor * 4)
+        // Voice is whatever is about 10 dB above the quietest windows or within 30 dB of the loudest, whichever
+        // is lower: a hold-to-talk recording often has no real silence, so its quietest windows are the gaps
+        // between words, and a threshold tied only to them would cut soft onsets and trailing particles.
+        // The absolute floor (about -55 dBFS) keeps hiss from counting.
+        let sorted = levels.sorted()
+        let threshold = max(60, min(sorted[sorted.count / 10] * 3, sorted[sorted.count - 1] / 30))
         guard let first = levels.firstIndex(where: { $0 > threshold }),
               let last = levels.lastIndex(where: { $0 > threshold }) else { return wav }
         let pad = Int(margin * Double(rate))
-        let startFrame = max(0, first * window - pad)
-        let endFrame = min(frames, (last + 1) * window + pad)
+        // Trim a side only when it holds a clear stretch of silence; a short one is not worth the risk.
+        let cut = Int(minimumCut * Double(rate))
+        var startFrame = max(0, first * window - pad)
+        var endFrame = min(frames, (last + 1) * window + pad)
+        if startFrame < cut { startFrame = 0 }
+        if frames - endFrame < cut { endFrame = frames }
         guard startFrame > 0 || endFrame < frames else { return wav }
         let body = bytes[(audio.lowerBound + startFrame * frameBytes)..<(audio.lowerBound + endFrame * frameBytes)]
         var out = Data()
