@@ -154,12 +154,20 @@ flowchart TD
 
 中英文模式下都能用：默认按 `⌥⌘空格` 打开（可在快捷键设置的按键 2 加绑如双按 `中/英`），按数字执行。作用于选中的文字；没有选区时自动取光标所在的整句。
 
+<div align="center">
+
+<img src="docs/assets/demo-action-menu.gif" alt="动作菜单解释术语、翻译句子并替换原文的动态演示" width="760" />
+
+*▲ 动作菜单实拍：选中 `idempotent` → `3` 解释 → `Esc` 关闭；再选中整句 → `4` 翻译预览 → `↩` 替换原文。*
+
+</div>
+
 <table>
   <tr>
     <td width="33%" align="center">
       <img src="docs/assets/trial-action-menu.png" alt="双模式动作菜单实拍" />
       <br />
-      <sub><b>动作菜单</b>（默认 <code>⌥⌘空格</code>，亦可加绑双按 <code>中/英</code>）：中英文下就地触发「1 转换 / 2 润色 / 3 解释 / 4 翻译」</sub>
+      <sub><b>动作菜单</b>（默认 <code>⌥⌘空格</code>，亦可加绑双按 <code>中/英</code>）：中英文下就地触发「1 转换 / 2 润色 / 3 解释 / 4 翻译」，自定义功能（如「5 写成邮件」）依次排在后面</sub>
     </td>
     <td width="33%" align="center">
       <img src="docs/assets/trial-explain.png" alt="AI 解释只读卡片实拍" />
@@ -183,13 +191,36 @@ flowchart TD
   - 提示词只需写清要做什么，可用变量 `{{文本}}`（选中的文字，未选中时为光标所在段落或句子）、`{{上文}}`、`{{下文}}`；没写 `{{文本}}` 时自动附在末尾。
   - 结果可选 **替换原文**（像润色一样写回）或 **显示结果**（像解释一样显示，`⌘C` 复制）。返回格式由输入法固定，提示词无法改动；变量的值发送前同样在本机脱敏，回复中的占位符在本机还原。
 
+<div align="center">
+  <img src="docs/assets/settings-ai-actions.png" alt="AI 功能设置页实拍" width="680" />
+  <br />
+  <sub><b>AI 功能设置</b>：左侧调整菜单里的功能与顺序（固定项带锁），右侧编写自定义功能的名称、作用范围、结果用法与提示词</sub>
+</div>
+
 ### 4. 语音听写与 AI 润色
 
 <div align="center">
-  <img src="docs/assets/trial-dictation.png" alt="长按地球键语音听写实拍" width="760" />
-  <br />
-  <sub><b>语音听写</b>：长按 <code>地球键（Fn）</code> 时候选窗顶部显示录音状态与实时波形，识别中的文字即时预览，松开即上屏</sub>
+
+<img src="docs/assets/demo-dictation.gif" alt="长按地球键语音听写、实时预览并松开上屏的动态演示" width="760" />
+
+*▲ 语音听写实拍：长按 `地球键（Fn）`，浮窗显示录音状态与实时波形，识别中的文字逐步预览；松开即上屏，配置 AI 后自动补全标点。*
+
 </div>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/trial-dictation.png" alt="听写中的实时转写预览实拍" />
+      <br />
+      <sub><b>实时预览</b>：边说边显示识别中的文字，松开即上屏</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/settings-dictation.png" alt="语音输入设置页实拍" />
+      <br />
+      <sub><b>语音输入设置</b>：三步上手说明、Apple 设备端 / 云端识别方式与模型选择</sub>
+    </td>
+  </tr>
+</table>
 
 - **长按说话、松手上屏**：默认长按 `地球键（Fn）` 开始听写（可在快捷键设置的按键 2 再绑一个长按快捷键），浮窗实时显示波形；松手后原文立即上屏。
 - **识别来源**（「设置 → 语音输入 → 识别方式」）：
@@ -214,17 +245,25 @@ flowchart TD
 
 在统一设置窗内管理模型接口、听写路由与每日成本统计。设置窗口采用左侧边栏分组（输入 / AI / 更多），每页顶部用一句话说明用途、每个选项下方写明作用，所有页面无需滚动即可看全；切换页面时卡片依次弹入，动画遵循系统「减弱动态效果」设置：
 
+<div align="center">
+
+<img src="docs/assets/demo-settings.gif" alt="设置窗口侧边栏切换各页面的动态演示" width="760" />
+
+*▲ 设置窗口实拍：侧边栏依次切换通用、拼音、词库、快捷键、AI 服务、AI 功能、语音输入与使用统计，卡片带弹性动画依次进入。*
+
+</div>
+
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/assets/settings-ai.png" alt="AI 服务与语音听写设置实拍" />
+      <img src="docs/assets/settings-ai.png" alt="AI 服务设置实拍" />
       <br />
-      <sub><b>AI 服务与听写配置</b>：支持 DeepSeek 与任意 OpenAI 兼容接口（自动拉取可用模型）、触发阈值 / 停顿去抖、双向翻译语言与 Apple 设备端 / 云端语音听写</sub>
+      <sub><b>AI 服务</b>：支持 DeepSeek 与任意 OpenAI 兼容接口（填好 Key 自动拉取可用模型）、自动建议的起点与停顿刷新、双向翻译语言</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/assets/settings-usage.png" alt="可视化使用统计与导出图实拍" />
       <br />
-      <sub><b>可视化使用统计</b>：今日 / 近 7 天 / 近 30 天 / 全部 KPI 磁贴、14 天可交互渐变柱状图（字数 / Token / 费用）、本地与服务端缓存命中率进度条、一键导出 2× Retina 统计图</sub>
+      <sub><b>可视化使用统计</b>：今日 / 近 7 天 / 近 30 天 / 全部 KPI 磁贴、14 天可交互渐变柱状图（字数 / Token / 费用）、本地与服务端缓存命中率、按币种分行的费用与每日明细</sub>
     </td>
   </tr>
 </table>
@@ -280,18 +319,27 @@ AIME 的每一次中文击键都沿着一条严格控制延迟的本地流水线
       <sub><b>离线上下文神经重排</b>：读取光标前文「请核对学校」，知意 CoreML 将 <code>gongshi</code> 首位实时重排为「公示」</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/trial-expanded-grid.png" alt="非线性弹簧动画与网格展开实拍" />
+      <img src="docs/assets/demo-candidate-grid.gif" alt="非线性弹簧动画与网格展开动态演示" />
       <br />
       <sub><b>非线性弹簧动画与网格展开</b>：按 <code>=</code> 平滑展开多行候选网格，<code>-</code> 或 <code>Esc</code> 收起</sub>
     </td>
   </tr>
 </table>
 
-<div align="center">
-  <img src="docs/assets/settings-pinyin.png" alt="拼音与词库设置界面实拍" width="680" />
-  <br />
-  <sub><b>拼音与词库设置</b>：输入方案（全拼 / 三种双拼）、万象词库、上下文神经重排开关、Emoji 联想、54 组专业词库、11 组双向模糊音与个人词库管理</sub>
-</div>
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/settings-pinyin.png" alt="拼音设置界面实拍" />
+      <br />
+      <sub><b>拼音</b>：输入方案（全拼 / 三种双拼）、上下文神经重排与拼错提示开关、按声母 / 韵母分组的 11 组双向模糊音</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/settings-dictionary.png" alt="词库设置界面实拍" />
+      <br />
+      <sub><b>词库</b>：万象基础词库、Emoji 联想、自动记住新词与个人词库管理，54 组专业词库一屏勾选</sub>
+    </td>
+  </tr>
+</table>
 
 ### 完整输入流水线（从按键、候选排序到上屏）
 
@@ -365,9 +413,9 @@ flowchart TD
 macOS 第三方输入法长期存在两个系统级痛点：一是按 `中/英`（Caps Lock）或经过锁屏、休眠、重启后，系统频繁强行切回原生 **ABC** 输入法；二是切换终端、IDE、聊天工具或浏览器不同网站时总要反复手动切中英文。
 
 <div align="center">
-  <img src="docs/assets/settings-input.png" alt="输入与系统集成设置界面实拍" width="680" />
+  <img src="docs/assets/settings-input.png" alt="通用设置界面实拍" width="680" />
   <br />
-  <sub><b>输入与系统集成</b>：候选数调节、生僻字字体安装引导、「登录后自动选用 AIME」与辅助功能权限状态</sub>
+  <sub><b>通用</b>：候选数调节、生僻字字体安装引导、「登录后自动选用 AIME」与辅助功能权限状态，以及四张快速上手卡片</sub>
 </div>
 
 <table>
@@ -375,7 +423,7 @@ macOS 第三方输入法长期存在两个系统级痛点：一是按 `中/英`�
     <td width="50%" align="center">
       <img src="docs/assets/settings-app-rules.png" alt="按应用设置界面实拍" />
       <br />
-      <sub><b>按应用自动切中英文</b>：全局默认模式 + 按 Bundle ID 为终端、Ghostty、Safari、微信等分别指定默认语言</sub>
+      <sub><b>按应用自动切中英文</b>：全局默认模式 + 按 Bundle ID 为终端、Ghostty、Xcode、微信等分别指定默认语言</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/assets/settings-browser-rules.png" alt="浏览器地址栏与域名规则界面实拍" />
@@ -480,7 +528,8 @@ AIME 将高频触发动作统一归入「快捷手势」，并为每个手势动
 - **本机隔离试打**：双击根目录的 [试打.command](试打.command) 即可立即打开试打窗口体验，不影响当前系统输入法。
 - **启用系统输入源**：注销并重新登录后，前往「系统设置 → 键盘 → 文字输入 → 编辑 → ＋」添加 **AIME**（见上方提示）。之后升级只需再次运行 `./scripts/install.sh`，不必再注销。
 - **宿主机联调测试**（启用 AIME 输入源后可选）：`./scripts/check.sh --host`
-- **实时版本号显示**：系统输入法菜单栏「设置…」下方实时显示当前运行版本号（如 `版本 0.6.1 (51)`），便于快速确认升级状态。
+- **重新生成 README 截图与 GIF**：`./scripts/screenshots.sh`（暗色外观；用临时目录和模拟的 AI / 识别结果，不联网、不读本机设置；通过 ScreenCaptureKit 只录 AIME 自己的窗口，需要给终端「屏幕录制」权限，录制约两分钟，期间不要操作鼠标键盘）
+- **实时版本号显示**：系统输入法菜单栏「设置…」下方实时显示当前运行版本号（如 `版本 0.6.2 (52)`），便于快速确认升级状态。
 - **本机数据目录**：
   - 设置、个人词库、AI 纠错记忆与每日统计：`~/Library/Application Support/AIME/settings.sqlite3`
   - Rime 动态词频与模糊音缓存：`~/Library/Application Support/AIME/Rime/`

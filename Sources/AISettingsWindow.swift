@@ -35,7 +35,7 @@ private final class EndpointForm: NSObject {
         password.stringValue = ""
         typedKeyEndpoint = nil
         removeSavedKey = false
-        password.placeholderString = endpoint.sealedKey == nil ? "粘贴 API Key，自动获取模型" : "已保存，输入新 Key 可替换"
+        password.placeholderString = endpoint.sealedKey == nil ? "粘贴 API Key" : "已保存，可粘贴新 Key"
         clear.isEnabled = endpoint.sealedKey != nil
         retry.isHidden = true
         catalogStatus.stringValue = ""
@@ -66,7 +66,7 @@ private final class EndpointForm: NSObject {
         clear.isEnabled = !password.stringValue.isEmpty || (!removeSavedKey && original.sealedKey != nil)
         if !removeSavedKey {
             password.placeholderString = original.sealedKey != nil && !endpoint.changedOrigin(from: original)
-                ? "已保存，输入新 Key 可替换" : "粘贴 API Key，自动获取模型"
+                ? "已保存，可粘贴新 Key" : "粘贴 API Key"
         }
     }
 
@@ -117,14 +117,14 @@ private final class EndpointForm: NSObject {
         password.stringValue = ""
         typedKeyEndpoint = nil
         removeSavedKey = false
-        password.placeholderString = endpoint.sealedKey == nil ? "粘贴 API Key，自动获取模型" : "已保存，输入新 Key 可替换"
+        password.placeholderString = endpoint.sealedKey == nil ? "粘贴 API Key" : "已保存，可粘贴新 Key"
         clear.isEnabled = endpoint.sealedKey != nil
     }
 
     @objc private func clearKey() {
         password.stringValue = ""
         typedKeyEndpoint = nil
-        password.placeholderString = "粘贴 API Key，自动获取模型"
+        password.placeholderString = "粘贴 API Key"
         removeSavedKey = true
         clear.isEnabled = false
         didClearKey?()
