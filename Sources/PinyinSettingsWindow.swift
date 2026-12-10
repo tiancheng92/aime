@@ -5,9 +5,13 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class PinyinSettingsPane: NSObject {
+    /// 「拼音」: scheme, ranking and fuzzy pinyin.
     let view = NSView()
+    /// 「通用」: candidate window and system integration.
     let inputView = NSView()
-    private let pinyinPage = NSView()
+    /// 「词库」: dictionaries, domain lexicons and the personal lexicon.
+    let dictionaryView = NSView()
+    private let dictionaryPage = NSView()
     private var lexiconPage: PersonalLexiconPane?
     private let inputStatus = NSTextField(wrappingLabelWithString: "")
     private let loginService: LoginSelectionService?
@@ -19,6 +23,12 @@ final class PinyinSettingsPane: NSObject {
     private lazy var authorizeAccess = NSButton(title: "授权辅助功能", target: self, action: #selector(requestAccessibility))
     private lazy var openAccessSettings = NSButton(title: "打开系统设置", target: self, action: #selector(openAccessibilitySettings))
     private let message = NSTextField(wrappingLabelWithString: "")
+    private let pinyinMessage = NSTextField(wrappingLabelWithString: "")
+    /// Save results show on both pages, since a change on either page reports through the same store.
+    private var messageText: String {
+        get { message.stringValue }
+        set { message.stringValue = newValue; pinyinMessage.stringValue = newValue }
+    }
     private let dictionaryMenu = NSPopUpButton(frame: .zero, pullsDown: false)
     private let schemeMenu = NSPopUpButton(frame: .zero, pullsDown: false)
     private var savedScheme = PinyinScheme.quanpin
@@ -28,7 +38,8 @@ final class PinyinSettingsPane: NSObject {
     private lazy var neuralRerankToggle = NSButton(checkboxWithTitle: "上下文神经重排", target: self, action: #selector(changeNeuralRerank))
     private let learningCount = NSTextField(string: "3")
     private var savedDictionary = PinyinDictionary.wanxiang
-    private let domainScroll = NSScrollView()
+    private let domainGrid = NSGridView()
+    private let domainCount = SettingsLayout.caption("")
     private var displayedDomains = [PinyinDomain]()
     private var domainBoxes = [NSButton]()
     private var boxes = [NSButton]()
@@ -58,6 +69,7 @@ final class PinyinSettingsPane: NSObject {
         super.init()
         buildInputTab()
         buildPinyinTab()
+        buildDictionaryTab()
         NotificationCenter.default.addObserver(self, selector: #selector(refreshSystemIntegration),
                                                name: NSApplication.didBecomeActiveNotification, object: nil)
         refreshSystemIntegration()
@@ -78,12 +90,15 @@ final class PinyinSettingsPane: NSObject {
         pageSizeMenu.selectItem(withTag: PinyinCandidateSettings().pageSize)
         pageSizeMenu.target = self
         pageSizeMenu.action = #selector(changePageSize)
-        let pageSizeRow = SettingsLayout.row(title: "每页候选数", subtitle: "控制候选框每页展示的词条数量（1–9）。", control: pageSizeMenu)
+        let pageSizeRow = SettingsLayout.row(title: "每页候选数",
+                                             subtitle: "候选框一次显示几个词（1–9）。数量少更清爽，数量多翻页更少。", control: pageSizeMenu)
 
         let fontHelp = NSButton(title: "生僻字字体…", target: self, action: #selector(showFontHelp))
         fontHelp.bezelStyle = .rounded
-        let fontRow = SettingsLayout.row(title: "生僻字显示", subtitle: "候选词出现缺字方块时，可安装 BabelStone Han 字体补充字形。", control: fontHelp)
-        SettingsLayout.group("候选框", symbol: "rectangle.and.text.magnifyingglass", in: input, rows: [pageSizeRow, fontRow])
+        let fontRow = SettingsLayout.row(title: "生僻字显示",
+                                         subtitle: "候选词里出现方块「□」时，说明系统缺少这个字的字体，可按说明免费安装补全。", control: fontHelp)
+        SettingsLayout.group("候选框", symbol: "rectangle.and.text.magnifyingglass", tint: .systemBlue,
+                             in: input, rows: [pageSizeRow, fontRow])
 
         loginStatus.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         loginStatus.textColor = .secondaryLabelColor
@@ -93,7 +108,8 @@ final class PinyinSettingsPane: NSObject {
         loginTrailing.spacing = 8
         let loginSpacer = NSView()
         loginSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let loginRow = NSStackView(views: [loginToggle, loginSpacer, loginTrailing])
+        let loginToggleRow = SettingsLayout.toggleRow(loginToggle, detail: "开机登录后自动把 AIME 设为当前输入法，不用每次手动切换。")
+        let loginRow = NSStackView(views: [loginToggleRow, loginSpacer, loginTrailing])
         loginRow.alignment = .centerY
 
         let accessTitle = NSTextField(labelWithString: "辅助功能权限")
@@ -118,7 +134,24 @@ final class PinyinSettingsPane: NSObject {
         accessRow.alignment = .centerY
         accessRow.spacing = 12
 
-        SettingsLayout.group("系统集成", symbol: "gearshape", in: input, rows: [loginRow, accessRow])
+        SettingsLayout.group("系统集成", symbol: "gearshape.2.fill", tint: .systemGray, in: input, rows: [loginRow, accessRow])
+
+        let guide: [(String, String, NSColor, String)] = [
+            ("keyboard.fill", "打字", .systemBlue, "直接输入拼音，按空格或数字键选词；按中英文切换键可随时切到英文。"),
+            ("sparkles", "AI 整句建议", .systemPurple, "在「AI 服务」连好模型后，打字时候选框会多出一条 AI 给的整句建议，按 Tab（默认）采用。"),
+            ("wand.and.stars", "动作菜单", .systemPink, "选中一段文字后按动作菜单快捷键，可以一键润色、解释或翻译。"),
+            ("mic.fill", "语音输入", .systemRed, "按住听写快捷键（默认地球键）说话，松开就把语音转成文字。")
+        ]
+        let (left, right) = SettingsLayout.columns(in: input, spacing: 12, spacingAfter: 10)
+        let heading = SettingsLayout.heading("快速上手")
+        let headingRow = NSStackView(views: [SettingsIconTile(symbol: "graduationcap.fill", color: .systemGreen, size: 18), heading])
+        headingRow.spacing = 7
+        headingRow.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 1, right: 2)
+        input.insertArrangedSubview(headingRow, at: input.arrangedSubviews.count - 1)
+        for (index, (symbol, title, color, text)) in guide.enumerated() {
+            let side = index.isMultiple(of: 2) ? left : right
+            SettingsLayout.addTip(text, title: title, symbol: symbol, tint: color, to: side, spacingAfter: 10)
+        }
 
         inputStatus.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         inputStatus.textColor = .secondaryLabelColor
@@ -126,19 +159,8 @@ final class PinyinSettingsPane: NSObject {
     }
 
     private func buildPinyinTab() {
-        pinyinPage.frame = view.bounds
-        pinyinPage.autoresizingMask = [.width, .height]
-        view.addSubview(pinyinPage)
-        let content = SettingsLayout.column(in: pinyinPage, topInset: 14, bottomInset: 12)
+        let content = SettingsLayout.column(in: view)
 
-        dictionaryMenu.setAccessibilityLabel("系统词库")
-        for dictionary in PinyinDictionary.allCases {
-            dictionaryMenu.addItem(withTitle: dictionary.title)
-            dictionaryMenu.lastItem?.representedObject = dictionary.rawValue
-        }
-        dictionaryMenu.target = self
-        dictionaryMenu.action = #selector(changeDictionary)
-        let dictRow = SettingsLayout.row(title: "系统词库", control: dictionaryMenu)
         schemeMenu.setAccessibilityLabel("输入方案")
         for scheme in PinyinScheme.allCases {
             schemeMenu.addItem(withTitle: scheme.title)
@@ -147,80 +169,71 @@ final class PinyinSettingsPane: NSObject {
         schemeMenu.target = self
         schemeMenu.action = #selector(changeScheme)
         schemeMenu.toolTip = "双拼与全拼共用系统词库、用户词频和个人词库。双拼下 V/U 快捷输入与日期缩写自动关闭，按键顺序打反（如小鹤 inhc）会自动纠正。"
-        let schemeRow = SettingsLayout.row(title: "输入方案", subtitle: "双拼与全拼共用词库和个人词库。", control: schemeMenu)
+        let schemeRow = SettingsLayout.row(title: "输入方案",
+                                           subtitle: "全拼：按完整拼音输入，最容易上手。双拼：每个字只按两个键，更快但需要记键位。切换后词库和打字习惯都保留。",
+                                           control: schemeMenu)
+        SettingsLayout.group("输入方案", symbol: "character.cursor.ibeam", tint: .systemBlue, in: content, rows: [schemeRow])
 
-        let domainTitle = NSTextField(labelWithString: "专业词库")
-        domainTitle.font = .systemFont(ofSize: NSFont.systemFontSize)
-        let domainHint = SettingsLayout.caption("按需勾选，输入对应领域词汇时自动补充专业术语。")
-        let domainHeader = NSStackView(views: [domainTitle, domainHint])
-        domainHeader.orientation = .horizontal
-        domainHeader.alignment = .firstBaseline
-        domainHeader.spacing = 8
-
-        domainScroll.hasVerticalScroller = true
-        domainScroll.autohidesScrollers = true
-        domainScroll.setAccessibilityLabel("专业词库")
-        let domainContainer = SettingsLayout.insetScrollContainer(for: domainScroll)
-        domainContainer.heightAnchor.constraint(equalToConstant: 74).isActive = true
-        let domainsBlock = NSStackView(views: [domainHeader, domainContainer])
-        domainsBlock.orientation = .vertical
-        domainsBlock.alignment = .leading
-        domainsBlock.spacing = 5
-        domainContainer.widthAnchor.constraint(equalTo: domainsBlock.widthAnchor).isActive = true
-
-        neuralRerankToggle.controlSize = .small
-        neuralRerankToggle.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         neuralRerankToggle.toolTip = "使用内置知意 CoreML 模型结合光标前文实时优化候选顺序，完全离线运行于 Apple 神经网络引擎。"
-        let emojiHint = SettingsLayout.caption("按中文候选联想对应表情，如「微笑」→ 😊。")
-        let emojiRow = NSStackView(views: [emojiToggle, emojiHint])
-        emojiRow.alignment = .firstBaseline
-        emojiRow.spacing = 8
-        let correctionHintCaption = SettingsLayout.caption("错音、误触或模糊音匹配时，在候选词旁显示带声调拼音（如 角色 jué sè）。")
-        let correctionRow = NSStackView(views: [correctionHintToggle, correctionHintCaption])
-        correctionRow.alignment = .firstBaseline
-        correctionRow.spacing = 8
-        SettingsLayout.group("词库", symbol: "book.closed", in: content, rows: [schemeRow, dictRow, emojiRow, correctionRow, domainsBlock],
-                             trailing: neuralRerankToggle, rowSpacing: 6, paddingV: 7, spacingAfter: 8)
+        let rerankRow = SettingsLayout.toggleRow(neuralRerankToggle,
+                                                 detail: "根据你前面写的内容，把更合适的词排到前面。完全在本机运行，不联网。")
+        let correctionRow = SettingsLayout.toggleRow(correctionHintToggle,
+                                                     detail: "打错或按错键时，候选词旁边会标出正确读音，例如「角色 jué sè」，顺便纠正读音。")
+        SettingsLayout.group("候选更聪明", symbol: "brain.head.profile", tint: .systemPurple, in: content, rows: [rerankRow, correctionRow])
 
         let options = NSGridView()
         options.columnSpacing = 22
-        options.rowSpacing = 5
+        options.rowSpacing = 10
         options.xPlacement = .leading
-        for (sectionIndex, (label, groups)) in [("声母", PinyinLexicon.initials), ("韵母", PinyinLexicon.finals)].enumerated() {
-            for start in stride(from: 0, to: groups.count, by: 3) {
-                let rowLabel: NSView
-                if start == 0 {
-                    let field = NSTextField(labelWithString: label)
-                    field.font = .systemFont(ofSize: 12, weight: .medium)
-                    field.textColor = .secondaryLabelColor
-                    rowLabel = field
-                } else {
-                    rowLabel = NSGridCell.emptyContentView
-                }
-                var row: [NSView] = [rowLabel]
-                for group in groups[start..<min(start + 3, groups.count)] {
-                    let box = NSButton(checkboxWithTitle: group, target: self, action: #selector(toggle(_:)))
-                    box.tag = boxes.count
-                    boxes.append(box)
-                    row.append(box)
-                }
-                let gridRow = options.addRow(with: row)
-                if sectionIndex == 1 && start == 0 {
-                    gridRow.topPadding = 3
-                }
+        for (label, groups) in [("声母", PinyinLexicon.initials), ("韵母", PinyinLexicon.finals)] {
+            let field = NSTextField(labelWithString: label)
+            field.font = .systemFont(ofSize: 12, weight: .medium)
+            field.textColor = .secondaryLabelColor
+            var row: [NSView] = [field]
+            for group in groups {
+                let box = NSButton(checkboxWithTitle: group, target: self, action: #selector(toggle(_:)))
+                box.tag = boxes.count
+                boxes.append(box)
+                row.append(box)
             }
+            options.addRow(with: row)
         }
-        options.column(at: 0).width = 42
-        fuzzyNaturalToggle.controlSize = .small
-        fuzzyNaturalToggle.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        options.column(at: 0).width = 36
         fuzzyNaturalToggle.toolTip = "开启后，常用模糊音词条可随使用频次与上下文语法自然排到首位；关闭时始终优先保留精确全拼首项。"
-        let example = SettingsLayout.caption("支持双向模糊匹配（如 f/h 匹配 fan/han，f/hu 匹配 fan/huan）；未勾选「允许高频模糊词置顶」时精确全拼优先。")
-        SettingsLayout.group("模糊音", symbol: "waveform", in: content, rows: [options, example], separated: false,
-                             trailing: fuzzyNaturalToggle, rowSpacing: 7, paddingV: 8, spacingAfter: 10)
+        let explain = SettingsLayout.caption("勾选后，两种读音互相通用。例如勾选 z/zh，打「zi」也能出「只」；勾选 an/ang，打「fan」也能出「方」。"
+                                             + "支持双向匹配（如 f/hu 也能让 fan 匹配 huan）。")
+        let naturalRow = SettingsLayout.toggleRow(fuzzyNaturalToggle,
+                                                  detail: "关闭时，拼音完全匹配的词永远排第一；打开后，常用的模糊音词也可能排到第一。")
+        SettingsLayout.group("模糊音", symbol: "ear.fill", tint: .systemOrange, in: content,
+                             rows: [explain, options, SettingsLayout.hairline(), naturalRow], separated: false, rowSpacing: 12)
+
+        pinyinMessage.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        pinyinMessage.textColor = .secondaryLabelColor
+        content.addArrangedSubview(pinyinMessage)
+        pinyinMessage.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+    }
+
+    private func buildDictionaryTab() {
+        dictionaryPage.frame = dictionaryView.bounds
+        dictionaryPage.autoresizingMask = [.width, .height]
+        dictionaryView.addSubview(dictionaryPage)
+        let content = SettingsLayout.column(in: dictionaryPage)
+        let (left, right) = SettingsLayout.columns(in: content)
+
+        dictionaryMenu.setAccessibilityLabel("系统词库")
+        for dictionary in PinyinDictionary.allCases {
+            dictionaryMenu.addItem(withTitle: dictionary.title)
+            dictionaryMenu.lastItem?.representedObject = dictionary.rawValue
+        }
+        dictionaryMenu.target = self
+        dictionaryMenu.action = #selector(changeDictionary)
+        let dictRow = SettingsLayout.stackedRow(title: "系统词库", subtitle: "输入法自带的基础词汇，日常打字都靠它。", control: dictionaryMenu)
+        let emojiRow = SettingsLayout.toggleRow(emojiToggle, detail: "打中文时顺带给出对应表情，例如「微笑」→ 😊。")
+        SettingsLayout.group("基础词库", symbol: "books.vertical.fill", tint: .systemOrange, in: left, rows: [dictRow, emojiRow])
 
         learningCount.setAccessibilityLabel("自动收词所需上屏次数")
         learningCount.bezelStyle = .roundedBezel
-        learningCount.widthAnchor.constraint(equalToConstant: 56).isActive = true
+        learningCount.widthAnchor.constraint(equalToConstant: 52).isActive = true
         learningCount.alignment = .right
         learningCount.target = self
         learningCount.action = #selector(changeLearningCount)
@@ -229,69 +242,63 @@ final class PinyinSettingsPane: NSObject {
         let learningControl = NSStackView(views: [learningCount, unitLabel])
         learningControl.alignment = .centerY
         learningControl.spacing = 5
-        let learningRow = SettingsLayout.row(title: "自动收词门槛", subtitle: "分段拼出新词并确认上屏达该次数后，自动收录进个人词库。", control: learningControl)
+        let learningRow = SettingsLayout.row(title: "自动记住新词", subtitle: "词库里没有的词，你一字一字拼出并输入满这个次数后，就会自动记住。",
+                                             control: learningControl)
 
         manageButton.bezelStyle = .rounded
         importButton.bezelStyle = .rounded
         let lexiconActions = NSStackView(views: [manageButton, importButton])
         lexiconActions.alignment = .centerY
         lexiconActions.spacing = 6
-        let importRow = SettingsLayout.row(
-            title: "词库管理与导入",
-            subtitle: "查看/编辑已收录词条与权重，或导入 UTF-8 文本（每行「词条 ⇥ 拼音」）。",
-            control: lexiconActions
-        )
-        SettingsLayout.group("个人词库", symbol: "person.text.rectangle", in: content, rows: [learningRow, importRow],
-                             rowSpacing: 7, paddingV: 8, spacingAfter: 6)
+        let importRow = SettingsLayout.stackedRow(title: "管理与导入",
+                                                  subtitle: "查看、修改已记住的词；或导入文本词库（每行「词条 ⇥ 拼音」）。",
+                                                  control: lexiconActions)
+        SettingsLayout.group("个人词库", symbol: "person.text.rectangle.fill", tint: .systemGreen, in: right, rows: [learningRow, importRow])
+
+        domainGrid.rowSpacing = 3
+        domainGrid.columnSpacing = 10
+        domainGrid.setAccessibilityLabel("专业词库")
+        SettingsLayout.group("专业词库", symbol: "graduationcap.fill", tint: .systemIndigo, in: content, rows: [
+            SettingsLayout.caption("按需勾选你常接触的行业，打这些领域的专业词汇时会更准。不用的不必勾选，避免干扰日常输入。"),
+            domainGrid
+        ], separated: false, trailing: domainCount, rowSpacing: 12)
 
         message.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         message.textColor = .secondaryLabelColor
         content.addArrangedSubview(message)
+        message.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
     }
+
+    private static let domainColumns = 4
 
     private func loadDomainList(_ choices: [PinyinDomain]) {
         guard choices != displayedDomains else { return }
         displayedDomains = choices
         domainBoxes.removeAll()
-        let document = FlippedDocumentView()
-        document.translatesAutoresizingMaskIntoConstraints = false
-        let list = NSStackView()
-        list.orientation = .vertical
-        list.alignment = .leading
-        list.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
-        list.spacing = 4
-        list.translatesAutoresizingMaskIntoConstraints = false
-        for start in stride(from: 0, to: choices.count, by: 3) {
-            let row = NSStackView()
-            row.distribution = .fillEqually
-            row.spacing = 6
-            for index in start..<min(start + 3, choices.count) {
+        while domainGrid.numberOfRows > 0 { domainGrid.removeRow(at: 0) }
+        for start in stride(from: 0, to: choices.count, by: Self.domainColumns) {
+            var row = [NSView]()
+            for index in start..<start + Self.domainColumns {
+                guard index < choices.count else { row.append(NSGridCell.emptyContentView); continue }
                 let domain = choices[index]
                 let box = NSButton(checkboxWithTitle: domain.title, target: self, action: #selector(toggleDomain(_:)))
                 box.identifier = NSUserInterfaceItemIdentifier("domain." + domain.rawValue)
                 box.tag = index
                 box.toolTip = "\(domain.title)，\(domain.entries) 条词条读音记录"
                 box.lineBreakMode = .byTruncatingTail
-                row.addArrangedSubview(box)
+                row.append(box)
                 domainBoxes.append(box)
             }
-            while row.arrangedSubviews.count < 3 {
-                row.addArrangedSubview(NSView())
-            }
-            list.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: list.widthAnchor, constant: -20).isActive = true
+            domainGrid.addRow(with: row)
         }
-        document.addSubview(list)
-        domainScroll.documentView = document
-        NSLayoutConstraint.activate([
-            document.topAnchor.constraint(equalTo: domainScroll.contentView.topAnchor),
-            document.leadingAnchor.constraint(equalTo: domainScroll.contentView.leadingAnchor),
-            document.widthAnchor.constraint(equalTo: domainScroll.contentView.widthAnchor),
-            list.topAnchor.constraint(equalTo: document.topAnchor),
-            list.leadingAnchor.constraint(equalTo: document.leadingAnchor),
-            list.trailingAnchor.constraint(equalTo: document.trailingAnchor),
-            list.bottomAnchor.constraint(equalTo: document.bottomAnchor)
-        ])
+        for column in 0..<domainGrid.numberOfColumns {
+            domainGrid.column(at: column).width = 154
+        }
+    }
+
+    private func updateDomainCount() {
+        let count = domainBoxes.filter { $0.state == .on }.count
+        domainCount.stringValue = count == 0 ? "未启用" : "已启用 \(count) 个"
     }
 
     @objc private func refreshSystemIntegration() {
@@ -373,17 +380,18 @@ final class PinyinSettingsPane: NSObject {
             for (domain, box) in zip(displayedDomains, domainBoxes) {
                 box.state = settings.domains.contains(domain) ? .on : .off
             }
+            updateDomainCount()
             for box in boxes { box.state = (settings.fuzzyMask & (1 << box.tag)) != 0 ? .on : .off }
             fuzzyNaturalToggle.state = settings.fuzzyNaturalRank ? .on : .off
-            if message.stringValue.isEmpty { message.stringValue = "词库与模糊音改动将在下次输入时生效。" }
+            if messageText.isEmpty { messageText = "改动会立即保存，下次输入时生效。" }
         } catch {
             store = nil
-            message.stringValue = error.localizedDescription
+            messageText = error.localizedDescription
         }
         (boxes + domainBoxes).forEach { $0.isEnabled = store != nil }
         dictionaryMenu.isEnabled = store != nil
         schemeMenu.isEnabled = store != nil
-        inputStatus.stringValue = store == nil ? message.stringValue : ""
+        inputStatus.stringValue = store == nil ? messageText : ""
         pageSizeMenu.isEnabled = store != nil
         emojiToggle.isEnabled = store != nil
         correctionHintToggle.isEnabled = store != nil
@@ -399,17 +407,17 @@ final class PinyinSettingsPane: NSObject {
         guard let store, lexiconPage == nil else { return }
         let page = PersonalLexiconPane(store: store) { [weak self] in
             guard let self else { return }
-            SettingsLayout.animateTransition(on: view)
+            SettingsLayout.animateTransition(on: dictionaryView)
             lexiconPage?.removeFromSuperview()
             lexiconPage = nil
-            pinyinPage.isHidden = false
+            dictionaryPage.isHidden = false
             refresh()
         }
-        page.frame = view.bounds
+        page.frame = dictionaryView.bounds
         page.autoresizingMask = [.width, .height]
-        SettingsLayout.animateTransition(on: view)
-        pinyinPage.isHidden = true
-        view.addSubview(page)
+        SettingsLayout.animateTransition(on: dictionaryView)
+        dictionaryPage.isHidden = true
+        dictionaryView.addSubview(page)
         lexiconPage = page
     }
 
@@ -419,8 +427,8 @@ final class PinyinSettingsPane: NSObject {
     }
 
     private var presentingWindow: NSWindow? {
-        guard let window = view.window, window.isVisible,
-              !view.isHiddenOrHasHiddenAncestor, window.attachedSheet == nil else { return nil }
+        guard let window = dictionaryView.window, window.isVisible,
+              !dictionaryView.isHiddenOrHasHiddenAncestor, window.attachedSheet == nil else { return nil }
         return window
     }
 
@@ -472,7 +480,7 @@ final class PinyinSettingsPane: NSObject {
             PinyinEngine.prepareFuzzy(mask: $0.fuzzyMask, dictionary: $0.dictionary, scheme: $0.scheme)
         } ?? false
         if !busy && pendingPreview == nil {
-            message.stringValue = ready ? saved + "。" : saved + "，将在输入时重试加载。"
+            messageText = ready ? saved + "。" : saved + "，将在输入时重试加载。"
         }
     }
 
@@ -485,7 +493,7 @@ final class PinyinSettingsPane: NSObject {
             prepareSavedSettings(in: store, message: "已保存系统词库设置")
         } catch {
             dictionaryMenu.selectItem(withTitle: savedDictionary.title)
-            message.stringValue = error.localizedDescription
+            messageText = error.localizedDescription
         }
     }
 
@@ -498,7 +506,7 @@ final class PinyinSettingsPane: NSObject {
             prepareSavedSettings(in: store, message: "已切换为\(scheme.title)")
         } catch {
             schemeMenu.selectItem(withTitle: savedScheme.title)
-            message.stringValue = error.localizedDescription
+            messageText = error.localizedDescription
         }
     }
 
@@ -519,7 +527,7 @@ final class PinyinSettingsPane: NSObject {
             try store.setEmojiEnabled(emojiToggle.state == .on)
         } catch {
             refresh()
-            message.stringValue = error.localizedDescription
+            messageText = error.localizedDescription
         }
     }
 
@@ -527,10 +535,10 @@ final class PinyinSettingsPane: NSObject {
         guard let store else { return }
         do {
             try store.setPinyinCorrectionHintEnabled(correctionHintToggle.state == .on)
-            if !busy && pendingPreview == nil { message.stringValue = "已保存拼错提示正确拼音设置。" }
+            if !busy && pendingPreview == nil { messageText = "已保存拼错提示正确拼音设置。" }
         } catch {
             refresh()
-            message.stringValue = error.localizedDescription
+            messageText = error.localizedDescription
         }
     }
 
@@ -538,10 +546,10 @@ final class PinyinSettingsPane: NSObject {
         guard let store else { return }
         do {
             try store.setNeuralRerankEnabled(neuralRerankToggle.state == .on)
-            if !busy && pendingPreview == nil { message.stringValue = "已保存上下文神经重排设置。" }
+            if !busy && pendingPreview == nil { messageText = "已保存上下文神经重排设置。" }
         } catch {
             refresh()
-            message.stringValue = error.localizedDescription
+            messageText = error.localizedDescription
         }
     }
 
@@ -549,10 +557,10 @@ final class PinyinSettingsPane: NSObject {
         guard let store else { return }
         do {
             try store.setFuzzyNaturalRank(fuzzyNaturalToggle.state == .on)
-            if !busy && pendingPreview == nil { message.stringValue = "已保存模糊音排序偏好。" }
+            if !busy && pendingPreview == nil { messageText = "已保存模糊音排序偏好。" }
         } catch {
             refresh()
-            message.stringValue = error.localizedDescription
+            messageText = error.localizedDescription
         }
     }
 
@@ -562,10 +570,10 @@ final class PinyinSettingsPane: NSObject {
             let input = learningCount.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             try store.setLearningThreshold(Int(input) ?? 0)
             learningCount.stringValue = String(try store.learningThreshold())
-            if !busy && pendingPreview == nil { message.stringValue = "已保存自动收词门槛。" }
+            if !busy && pendingPreview == nil { messageText = "已保存自动收词门槛。" }
         } catch {
             refresh()
-            message.stringValue = error.localizedDescription
+            messageText = error.localizedDescription
         }
     }
 
@@ -576,7 +584,7 @@ final class PinyinSettingsPane: NSObject {
             prepareSavedSettings(in: store, message: "已保存模糊音设置")
         } catch {
             box.state = box.state == .on ? .off : .on
-            message.stringValue = error.localizedDescription
+            messageText = error.localizedDescription
         }
     }
 
@@ -584,11 +592,12 @@ final class PinyinSettingsPane: NSObject {
         guard let store else { return }
         do {
             try store.setDomain(displayedDomains[box.tag], enabled: box.state == .on)
-            if !busy && pendingPreview == nil { message.stringValue = "已保存专业词库设置，下次输入时生效。" }
+            if !busy && pendingPreview == nil { messageText = "已保存专业词库设置，下次输入时生效。" }
         } catch {
             box.state = box.state == .on ? .off : .on
-            message.stringValue = error.localizedDescription
+            messageText = error.localizedDescription
         }
+        updateDomainCount()
     }
 
     @objc private func openFile() {
@@ -616,7 +625,7 @@ final class PinyinSettingsPane: NSObject {
     }
 
     private func preview(_ file: URL) {
-        message.stringValue = "正在检查词库…"
+        messageText = "正在检查词库…"
         Task {
             do {
                 let result = try await Task.detached {
@@ -633,13 +642,13 @@ final class PinyinSettingsPane: NSObject {
                     confirm(result, in: window)
                 } else {
                     busy = false
-                    message.stringValue = "已完成检查，可查看导入预览。"
+                    messageText = "已完成检查，可查看导入预览。"
                     updateImportButton()
                 }
             } catch {
                 busy = false
                 updateImportButton()
-                message.stringValue = error.localizedDescription
+                messageText = error.localizedDescription
             }
         }
     }
@@ -664,10 +673,10 @@ final class PinyinSettingsPane: NSObject {
             guard canSave, response == .alertFirstButtonReturn else {
                 busy = false
                 updateImportButton()
-                message.stringValue = "已取消导入，词库未做更改。"
+                messageText = "已取消导入，词库未做更改。"
                 return
             }
-            message.stringValue = "正在保存词库…"
+            messageText = "正在保存词库…"
             Task {
                 defer {
                     self.busy = false
@@ -677,8 +686,8 @@ final class PinyinSettingsPane: NSObject {
                     let added = try await Task.detached {
                         try PinyinLexicon(url: PinyinLexicon.settingsURL).save(preview)
                     }.value
-                    self.message.stringValue = "已导入 \(added) 条，从下次输入开始可选。"
-                } catch { self.message.stringValue = error.localizedDescription }
+                    self.messageText = "已导入 \(added) 条，从下次输入开始可选。"
+                } catch { self.messageText = error.localizedDescription }
             }
         }
     }

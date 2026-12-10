@@ -25,7 +25,7 @@ check ModeSwitchHotKeyCheck Sources/Settings.swift Sources/ModeSwitchHotKey.swif
 check GestureCheck Sources/Settings.swift Sources/ShortcutGestureRecognizer.swift Sources/CapsLockMapping.swift
 check LoginSelectionCheck Sources/InputSourceSetup.swift
 conversion=(Sources/AIConversion.swift Sources/PinyinLexicon.swift Sources/Shuangpin.swift)
-check AICheck Sources/AISettings.swift Sources/AIService.swift Sources/AITextProtection.swift Sources/UsageStatistics.swift "${conversion[@]}"
+check AICheck Sources/AISettings.swift Sources/AIActions.swift Sources/AIService.swift Sources/AITextProtection.swift Sources/UsageStatistics.swift "${conversion[@]}"
 speech=(Sources/AISettings.swift Sources/AIHTTP.swift Sources/CloudASR.swift Sources/UsageStatistics.swift)
 check CloudASRCheck "${speech[@]}"
 check DictationCheck "${speech[@]}" Sources/DictationSession.swift Sources/ModernTranscription.swift Sources/DictationText.swift

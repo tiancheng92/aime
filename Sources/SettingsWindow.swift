@@ -63,22 +63,178 @@ private final class ShortcutCaptureWindow: NSWindow {
     }
 }
 
+/// One entry of the settings sidebar: a coloured icon tile and a title.
+private final class SettingsSidebarItem: NSButton {
+    var isCurrent = false {
+        didSet {
+            guard isCurrent != oldValue else { return }
+            refresh()
+            if isCurrent { springHighlight() }
+        }
+    }
+    private let label: NSTextField
+    private let highlight = CALayer()
+    private let hover = CALayer()
+    private var hovering = false
+    private var tracking: NSTrackingArea?
+
+    init(title: String, symbol: String, color: NSColor, target: AnyObject, action: Selector) {
+        label = NSTextField(labelWithString: title)
+        super.init(frame: .zero)
+        self.title = ""
+        isBordered = false
+        setButtonType(.momentaryChange)
+        self.target = target
+        self.action = action
+        identifier = NSUserInterfaceItemIdentifier("sidebar." + title)
+        setAccessibilityLabel(title)
+        toolTip = title
+        wantsLayer = true
+        for sublayer in [hover, highlight] {
+            sublayer.cornerRadius = 7
+            sublayer.cornerCurve = .continuous
+            sublayer.opacity = 0
+            layer?.insertSublayer(sublayer, at: 0)
+        }
+        label.font = .systemFont(ofSize: 13)
+        label.lineBreakMode = .byTruncatingTail
+        let row = NSStackView(views: [SettingsIconTile(symbol: symbol, color: color, size: 22), label])
+        row.alignment = .centerY
+        row.spacing = 9
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 32),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
+            row.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -7),
+            row.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for sublayer in [hover, highlight] {
+            sublayer.bounds = bounds.insetBy(dx: 0, dy: 1)
+            sublayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        }
+        CATransaction.commit()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovering = true; refresh() }
+    override func mouseExited(with event: NSEvent) { hovering = false; refresh() }
+
+    func refresh() {
+        let emphasized = isCurrent && window?.isKeyWindow != false
+        label.textColor = emphasized ? .alternateSelectedControlTextColor : .labelColor
+        label.font = .systemFont(ofSize: 13, weight: isCurrent ? .medium : .regular)
+        setAccessibilityValue(isCurrent ? "已选中" : nil)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let fill: NSColor = window?.isKeyWindow != false ? .selectedContentBackgroundColor : .unemphasizedSelectedContentBackgroundColor
+            highlight.backgroundColor = fill.cgColor
+            hover.backgroundColor = NSColor.labelColor.withAlphaComponent(0.07).cgColor
+        }
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(SettingsLayout.reduceMotion ? 0 : 0.22)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0))
+        highlight.opacity = isCurrent ? 1 : 0
+        hover.opacity = hovering && !isCurrent ? 1 : 0
+        CATransaction.commit()
+    }
+
+    private func springHighlight() {
+        guard !SettingsLayout.reduceMotion else { return }
+        let spring = CASpringAnimation(keyPath: "transform.scale")
+        spring.fromValue = 0.9
+        spring.toValue = 1
+        spring.mass = 1
+        spring.stiffness = 340
+        spring.damping = 16
+        spring.duration = spring.settlingDuration
+        highlight.add(spring, forKey: "settings.select")
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        refresh()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refresh()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {}
+}
+
 @MainActor
-final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToolbarDelegate {
+final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate {
     static let shared = SettingsWindow()
 
-    private let window = ShortcutCaptureWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 620),
-                                               styleMask: [.titled, .closable, .miniaturizable],
+    /// The window is fixed in size; every page is laid out to fit without scrolling.
+    static let contentSize = NSSize(width: 980, height: 760)
+    static let sidebarWidth: CGFloat = 214
+
+    private let window = ShortcutCaptureWindow(contentRect: NSRect(origin: .zero, size: SettingsWindow.contentSize),
+                                               styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
                                                backing: .buffered, defer: false)
     private let pinyin = PinyinSettingsPane()
     private let ai = AISettingsPane()
+    private let actions = AIActionsPane()
     private let apps = AppRulesPane(frame: .zero)
     private let mcp = MCPSettingsPane(frame: .zero)
     private let usage = UsageStatisticsPane(frame: .zero)
     private let tabs = NSTabView()
-    private let sections = [("输入", "keyboard"), ("拼音与词库", "character.book.closed"),
-                            ("按应用设置", "macwindow.on.rectangle"), ("快捷键", "command"),
-                            ("AI 服务", "sparkles"), ("MCP 接入", "cpu"), ("使用统计", "chart.bar")]
+
+    private struct Section {
+        let title: String
+        let symbol: String
+        let color: NSColor
+        let summary: String
+        let group: String
+    }
+
+    private let sections = [
+        Section(title: "通用", symbol: "gearshape.fill", color: .systemGray,
+                summary: "候选框的显示方式、登录后自动选用 AIME，以及需要的系统权限。", group: "输入"),
+        Section(title: "拼音", symbol: "keyboard.fill", color: .systemBlue,
+                summary: "选择全拼或双拼；分不清平翘舌、前后鼻音时，可以打开模糊音。", group: "输入"),
+        Section(title: "词库", symbol: "character.book.closed.fill", color: .systemOrange,
+                summary: "决定能打出哪些词：基础词库、行业术语，以及你自己的常用词。", group: "输入"),
+        Section(title: "按应用设置", symbol: "macwindow", color: .systemGreen,
+                summary: "让不同的应用或网站默认使用中文或英文，切换过去时不用再手动切换。", group: "输入"),
+        Section(title: "快捷键", symbol: "command", color: .systemIndigo,
+                summary: "修改切换中英文、选词、AI 动作和语音输入用到的按键。", group: "输入"),
+        Section(title: "AI 服务", symbol: "sparkles", color: .systemPurple,
+                summary: "连接一个大模型服务。连好后，打字时会给出整句建议，也能使用润色、翻译等 AI 功能。", group: "AI"),
+        Section(title: "AI 功能", symbol: "wand.and.stars", color: .systemPink,
+                summary: "安排动作菜单里出现哪些功能、按什么顺序，也可以自己写提示词添加新功能。", group: "AI"),
+        Section(title: "语音输入", symbol: "mic.fill", color: .systemRed,
+                summary: "按住快捷键说话，松开后自动把语音转成文字，并去掉口头语、补上标点。", group: "AI"),
+        Section(title: "MCP 接入", symbol: "point.3.connected.trianglepath.dotted", color: .systemTeal,
+                summary: "让 Claude Code、Cursor 等 AI 工具直接读写你的个人词库，例如批量导入游戏或行业词汇。", group: "更多"),
+        Section(title: "使用统计", symbol: "chart.bar.fill", color: .systemCyan,
+                summary: "查看每天输入了多少字、调用了多少次 AI，以及大约花了多少钱。", group: "更多")
+    ]
+    private var sidebarItems: [SettingsSidebarItem] = []
+    private var root = NSView()
+    private let pageIcon = NSView()
+    private let pageTitle = NSTextField(labelWithString: "")
+    private let pageSummary = SettingsLayout.caption("")
+
     private struct GestureSlotControls {
         let action: GestureAction
         let slot: Int
@@ -99,57 +255,160 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
     private override init() {
         super.init()
         window.title = "AIME 设置"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = false
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed
         window.collectionBehavior = [.fullScreenNone]
         window.standardWindowButton(.zoomButton)?.isEnabled = false
-        window.contentMinSize = NSSize(width: 720, height: 620)
-        window.contentMaxSize = NSSize(width: 720, height: 620)
+        window.contentMinSize = Self.contentSize
+        window.contentMaxSize = Self.contentSize
         window.delegate = self
 
         tabs.tabViewType = .noTabsNoBorder
-        for ((title, _), page) in zip(sections, [pinyin.inputView, pinyin.view, apps, makeShortcutPage(), ai.view, mcp, usage]) {
-            let item = NSTabViewItem(identifier: title)
-            item.label = title
+        let pages: [NSView] = [pinyin.inputView, pinyin.view, pinyin.dictionaryView, apps, makeShortcutPage(),
+                               ai.view, actions, ai.dictationView, mcp, usage]
+        for (section, page) in zip(sections, pages) {
+            let item = NSTabViewItem(identifier: section.title)
+            item.label = section.title
             item.view = page
             tabs.addTabViewItem(item)
         }
         tabs.delegate = self
-        window.contentView = tabs
-        let toolbar = NSToolbar(identifier: "AIME.Settings")
-        toolbar.displayMode = .iconAndLabel
-        toolbar.delegate = self
-        window.toolbarStyle = .preference
-        window.toolbar = toolbar
-        toolbar.selectedItemIdentifier = NSToolbarItem.Identifier(sections[0].0)
+        root = makeShell()
+        window.contentView = root
+        select(sections[0].title)
         window.center()
     }
 
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        sections.map { NSToolbarItem.Identifier($0.0) }
+    private func makeShell() -> NSView {
+        let root = NSView()
+        let sidebar = NSVisualEffectView()
+        sidebar.material = .sidebar
+        sidebar.blendingMode = .behindWindow
+        sidebar.state = .followsWindowActiveState
+        sidebar.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(sidebar)
+
+        let list = NSStackView()
+        list.orientation = .vertical
+        list.alignment = .leading
+        list.spacing = 3
+        list.translatesAutoresizingMaskIntoConstraints = false
+        sidebar.addSubview(list)
+        var group: String?
+        for section in sections {
+            if section.group != group {
+                group = section.group
+                let heading = NSTextField(labelWithString: section.group)
+                heading.font = .systemFont(ofSize: 11, weight: .semibold)
+                heading.textColor = .tertiaryLabelColor
+                let wrapper = NSStackView(views: [heading])
+                wrapper.edgeInsets = NSEdgeInsets(top: list.arrangedSubviews.isEmpty ? 0 : 12, left: 9, bottom: 3, right: 0)
+                list.addArrangedSubview(wrapper)
+            }
+            let item = SettingsSidebarItem(title: section.title, symbol: section.symbol, color: section.color,
+                                           target: self, action: #selector(selectSidebarItem(_:)))
+            list.addArrangedSubview(item)
+            item.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true
+            sidebarItems.append(item)
+        }
+        let version = SettingsLayout.caption("AIME · " + InputController.versionMenuTitle())
+        version.textColor = .tertiaryLabelColor
+        version.translatesAutoresizingMaskIntoConstraints = false
+        sidebar.addSubview(version)
+
+        let divider = NSBox()
+        divider.boxType = .separator
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(divider)
+
+        pageTitle.font = .systemFont(ofSize: 19, weight: .bold)
+        pageSummary.textColor = .secondaryLabelColor
+        pageSummary.maximumNumberOfLines = 2
+        pageSummary.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        pageIcon.translatesAutoresizingMaskIntoConstraints = false
+        let titles = NSStackView(views: [pageTitle, pageSummary])
+        titles.orientation = .vertical
+        titles.alignment = .leading
+        titles.spacing = 2
+        let header = NSStackView(views: [pageIcon, titles])
+        header.alignment = .centerY
+        header.spacing = 12
+        header.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(header)
+        let headerLine = SettingsLayout.hairline()
+        headerLine.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(headerLine)
+        tabs.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(tabs)
+
+        NSLayoutConstraint.activate([
+            sidebar.topAnchor.constraint(equalTo: root.topAnchor),
+            sidebar.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            sidebar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            sidebar.widthAnchor.constraint(equalToConstant: Self.sidebarWidth),
+            list.topAnchor.constraint(equalTo: sidebar.topAnchor, constant: 52),
+            list.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 10),
+            list.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -10),
+            version.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 19),
+            version.trailingAnchor.constraint(lessThanOrEqualTo: sidebar.trailingAnchor, constant: -12),
+            version.bottomAnchor.constraint(equalTo: sidebar.bottomAnchor, constant: -14),
+            divider.topAnchor.constraint(equalTo: root.topAnchor),
+            divider.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            divider.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor),
+            divider.widthAnchor.constraint(equalToConstant: 1),
+            header.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
+            header.leadingAnchor.constraint(equalTo: divider.trailingAnchor, constant: SettingsLayout.horizontalInset),
+            header.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -SettingsLayout.horizontalInset),
+            header.heightAnchor.constraint(equalToConstant: 46),
+            headerLine.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 10),
+            headerLine.leadingAnchor.constraint(equalTo: divider.trailingAnchor),
+            headerLine.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            tabs.topAnchor.constraint(equalTo: headerLine.bottomAnchor),
+            tabs.leadingAnchor.constraint(equalTo: divider.trailingAnchor),
+            tabs.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            tabs.bottomAnchor.constraint(equalTo: root.bottomAnchor)
+        ])
+        return root
     }
 
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarDefaultItemIdentifiers(toolbar)
+    private func select(_ title: String) {
+        if tabs.selectedTabViewItem?.identifier as? String != title {
+            tabs.selectTabViewItem(withIdentifier: title)
+        } else {
+            updateHeader(for: title)
+        }
     }
 
-    func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarDefaultItemIdentifiers(toolbar)
+    private func updateHeader(for title: String) {
+        guard let section = sections.first(where: { $0.title == title }) else { return }
+        for item in sidebarItems { item.isCurrent = item.accessibilityLabel() == title }
+        pageIcon.subviews.forEach { $0.removeFromSuperview() }
+        let tile = SettingsIconTile(symbol: section.symbol, color: section.color, size: 38)
+        pageIcon.addSubview(tile)
+        NSLayoutConstraint.activate([
+            pageIcon.widthAnchor.constraint(equalToConstant: 38),
+            pageIcon.heightAnchor.constraint(equalToConstant: 38),
+            tile.centerXAnchor.constraint(equalTo: pageIcon.centerXAnchor),
+            tile.centerYAnchor.constraint(equalTo: pageIcon.centerYAnchor)
+        ])
+        pageTitle.stringValue = section.title
+        pageSummary.stringValue = section.summary
+        guard window.isVisible else { return }
+        root.layoutSubtreeIfNeeded()
+        SettingsLayout.pop(tile)
+        SettingsLayout.reveal(pageTitle, offset: 6)
+        SettingsLayout.reveal(pageSummary, offset: 6, delay: 0.03)
     }
 
-    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
-                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
-        guard let (title, symbol) = sections.first(where: { $0.0 == identifier.rawValue }) else { return nil }
-        let item = NSToolbarItem(itemIdentifier: identifier)
-        item.label = title
-        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
-        item.target = self
-        item.action = #selector(selectSection(_:))
-        return item
-    }
+    /// The sidebar title currently highlighted; for checks.
+    var selectedSidebarTitle: String? { sidebarItems.first { $0.isCurrent }?.accessibilityLabel() }
 
-    @objc private func selectSection(_ sender: NSToolbarItem) {
-        tabs.selectTabViewItem(withIdentifier: sender.itemIdentifier.rawValue)
+    @objc private func selectSidebarItem(_ sender: NSButton) {
+        guard let title = sender.accessibilityLabel() else { return }
+        select(title)
     }
 
     private func makeShortcutPage() -> NSView {
@@ -160,7 +419,7 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
         useGlobe.bezelStyle = .rounded
         useGlobe.target = self
         useGlobe.action = #selector(selectGlobe)
-        let headerIcon = SettingsLayout.statusBadge(symbol: "keyboard", tint: .secondaryLabelColor)
+        let headerIcon = SettingsLayout.statusBadge(symbol: "hand.point.up.left", tint: .systemIndigo)
         let headerSpacer = NSView()
         headerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let header = NSStackView(views: [headerIcon, status, headerSpacer, useGlobe])
@@ -168,16 +427,25 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
         header.spacing = 8
 
         let (_, list) = SettingsLayout.scrollableColumn(in: page, header: header)
+        let (left, right) = SettingsLayout.columns(in: list)
 
         var gestureRows = [NSView]()
         for action in GestureAction.allCases {
-            var slotRows = [NSView]()
+            var lines = [NSView]()
+            let title = NSTextField(labelWithString: action.title)
+            title.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
+            let kinds = action.allowedGestures.count == 1
+                ? "仅支持\(action.allowedGestures[0].title)"
+                : "可设两个按键，支持\(action.allowedGestures.map(\.title).joined(separator: "或"))"
+            let detail = SettingsLayout.caption(Self.gestureDetail(action) + "（\(kinds)）")
+            detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            lines.append(title)
+            lines.append(detail)
             for slot in 0..<GestureAction.slotCount {
                 let tag = gestureControls.count
                 let slotLabel = NSTextField(labelWithString: "按键 \(slot + 1)")
                 slotLabel.font = .systemFont(ofSize: 11.5)
                 slotLabel.textColor = .secondaryLabelColor
-                slotLabel.alignment = .right
                 slotLabel.widthAnchor.constraint(equalToConstant: 40).isActive = true
 
                 let type = NSPopUpButton()
@@ -187,13 +455,13 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
                 type.target = self
                 type.action = #selector(changeGestureType(_:))
                 type.setAccessibilityLabel("\(action.title)第 \(slot + 1) 条触发手势")
-                type.widthAnchor.constraint(equalToConstant: 74).isActive = true
+                type.widthAnchor.constraint(equalToConstant: 72).isActive = true
 
                 let key = NSButton(title: "", target: self, action: #selector(recordGesture(_:)))
                 key.bezelStyle = .rounded
                 key.font = .systemFont(ofSize: 12.5, weight: .medium)
                 key.tag = tag
-                key.widthAnchor.constraint(equalToConstant: 118).isActive = true
+                key.widthAnchor.constraint(equalToConstant: 116).isActive = true
                 key.setAccessibilityLabel("更改\(action.title)第 \(slot + 1) 条手势键位")
 
                 let clear = NSButton(title: "清除", target: self, action: #selector(clearGesture(_:)))
@@ -206,20 +474,20 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
                 let line = NSStackView(views: [slotLabel, type, key, clear])
                 line.alignment = .centerY
                 line.spacing = 6
-                slotRows.append(line)
+                lines.append(line)
             }
-            let slotsStack = NSStackView(views: slotRows)
-            slotsStack.orientation = .vertical
-            slotsStack.alignment = .trailing
-            slotsStack.spacing = 6
-            let subtitle = action.allowedGestures.count == 1
-                ? "仅支持\(action.allowedGestures[0].title)"
-                : "支持\(action.allowedGestures.map(\.title).joined(separator: " / "))，最多两条"
-            gestureRows.append(SettingsLayout.row(title: action.title, subtitle: subtitle, control: slotsStack))
+            let block = NSStackView(views: lines)
+            block.orientation = .vertical
+            block.alignment = .leading
+            block.spacing = 7
+            block.setCustomSpacing(2, after: title)
+            block.setCustomSpacing(10, after: detail)
+            detail.widthAnchor.constraint(equalTo: block.widthAnchor).isActive = true
+            gestureRows.append(block)
         }
-        SettingsLayout.group("快捷手势", symbol: "hand.tap", in: list, rows: gestureRows, spacingAfter: 8)
+        SettingsLayout.group("快捷手势", symbol: "hand.tap.fill", tint: .systemIndigo, in: left, rows: gestureRows, spacingAfter: 12)
 
-        let capsIcon = SettingsLayout.statusBadge(symbol: "info.circle", tint: .secondaryLabelColor)
+        let capsIcon = SettingsLayout.statusBadge(symbol: "info.circle", tint: .systemOrange)
         capsHint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         capsHintRow.orientation = .horizontal
         capsHintRow.alignment = .top
@@ -227,35 +495,91 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
         capsHintRow.edgeInsets = NSEdgeInsets(top: 2, left: 4, bottom: 2, right: 4)
         capsHintRow.addArrangedSubview(capsIcon)
         capsHintRow.addArrangedSubview(capsHint)
-        list.addArrangedSubview(capsHintRow)
-        capsHintRow.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true
-        list.setCustomSpacing(14, after: capsHintRow)
+        left.addArrangedSubview(capsHintRow)
+        capsHintRow.widthAnchor.constraint(equalTo: left.widthAnchor).isActive = true
 
-        let shortcutGroups: [(String, String, [ShortcutAction])] = [
-            ("输入与候选", "keyboard", [.toggleEnglish, .commit, .acceptSuggestion, .insertRaw, .cancel, .previousPage, .nextPage]),
-            ("按数字选词", "number.square", (1...9).map(ShortcutAction.candidate))
-        ]
-        for (groupTitle, symbol, actions) in shortcutGroups {
-            let rows: [NSView] = actions.map { action in
-                let button = NSButton(title: "", target: self, action: #selector(beginRecording(_:)))
-                button.bezelStyle = .rounded
-                button.font = .systemFont(ofSize: 12.5, weight: .medium)
-                button.tag = ShortcutAction.all.firstIndex(of: action) ?? 0
-                button.setAccessibilityLabel("更改\(action.title)快捷键")
-                button.widthAnchor.constraint(equalToConstant: 124).isActive = true
-                shortcutButtons[action] = button
-                return SettingsLayout.row(title: action.title, control: button)
-            }
-            SettingsLayout.group(groupTitle, symbol: symbol, in: list, rows: rows)
+        func keyButton(_ action: ShortcutAction, width: CGFloat) -> NSButton {
+            let button = NSButton(title: "", target: self, action: #selector(beginRecording(_:)))
+            button.bezelStyle = .rounded
+            button.font = .systemFont(ofSize: 12.5, weight: .medium)
+            button.tag = ShortcutAction.all.firstIndex(of: action) ?? 0
+            button.setAccessibilityLabel("更改\(action.title)快捷键")
+            button.widthAnchor.constraint(equalToConstant: width).isActive = true
+            shortcutButtons[action] = button
+            return button
         }
+        let inputActions: [ShortcutAction] = [.toggleEnglish, .commit, .acceptSuggestion, .insertRaw, .cancel, .previousPage, .nextPage]
+        let inputRows: [NSView] = inputActions.map { action in
+            SettingsLayout.row(title: action.title, subtitle: Self.shortcutDetail(action), control: keyButton(action, width: 96))
+        }
+        SettingsLayout.group("输入与候选", symbol: "keyboard.fill", tint: .systemBlue, in: right, rows: inputRows, rowSpacing: 7)
+
+        let grid = NSGridView()
+        grid.rowSpacing = 8
+        grid.columnSpacing = 10
+        for start in stride(from: 1, through: 9, by: 3) {
+            grid.addRow(with: (start..<start + 3).map { number in
+                let action = ShortcutAction.candidate(number)
+                let cell = NSStackView(views: [Self.numberBadge(number), keyButton(action, width: 70)])
+                cell.orientation = .horizontal
+                cell.alignment = .centerY
+                cell.spacing = 5
+                cell.toolTip = "选取第 \(number) 个候选"
+                return cell
+            })
+        }
+        SettingsLayout.group("按数字选词", symbol: "number", tint: .systemTeal, in: right, rows: [
+            SettingsLayout.caption("候选框里每个词前面有编号 1–9，按下面对应的键即可选中。"), grid
+        ], separated: false, rowSpacing: 11)
         return page
+    }
+
+    private static func numberBadge(_ number: Int) -> NSView {
+        let label = NSTextField(labelWithString: "\(number)")
+        label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        label.textColor = .systemTeal
+        label.translatesAutoresizingMaskIntoConstraints = false
+        let badge = NSView()
+        badge.wantsLayer = true
+        badge.layer?.cornerRadius = 5
+        badge.layer?.backgroundColor = NSColor.systemTeal.withAlphaComponent(0.16).cgColor
+        badge.addSubview(label)
+        badge.setAccessibilityElement(false)
+        NSLayoutConstraint.activate([
+            badge.widthAnchor.constraint(equalToConstant: 20),
+            badge.heightAnchor.constraint(equalToConstant: 20),
+            label.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: badge.centerYAnchor)
+        ])
+        return badge
+    }
+
+    private static func gestureDetail(_ action: GestureAction) -> String {
+        switch action {
+        case .convert: return "把刚打的拼音或英文草稿一键转成中文；再按一次换一种说法"
+        case .menu: return "对选中的文字（或光标所在的句子）进行转换、润色、解释或翻译"
+        case .dictate: return "按住说话，松开后把语音转成文字输入"
+        }
+    }
+
+    private static func shortcutDetail(_ action: ShortcutAction) -> String? {
+        switch action {
+        case .toggleEnglish: return "在中文与英文之间切换"
+        case .commit: return "输入排在第一位的候选"
+        case .acceptSuggestion: return "采用 AI 给出的整句建议"
+        case .insertRaw: return "不转换，直接输入打出的字母"
+        case .cancel: return "清空正在输入的拼音"
+        case .previousPage: return "往回翻，或收起更多候选"
+        case .nextPage: return "展开更多候选，或往后翻"
+        case .candidate: return nil
+        }
     }
 
     func show() {
         if !window.isVisible && !window.isMiniaturized {
             pinyin.refresh()
             ai.refresh()
-            ai.setActive(tabs.selectedTabViewItem?.view === ai.view)
+            ai.setActive(tabs.selectedTabViewItem?.view === ai.view || tabs.selectedTabViewItem?.view === ai.dictationView)
             apps.refresh()
             mcp.refresh()
             settings.refresh()
@@ -263,25 +587,39 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSToo
         }
         if tabs.selectedTabViewItem?.view === usage { usage.reload() }
         if tabs.selectedTabViewItem?.view === mcp { mcp.refresh() }
+        let opening = !window.isVisible
         if window.isMiniaturized { window.deminiaturize(nil) }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
+        if opening, let page = tabs.selectedTabViewItem?.view {
+            root.layoutSubtreeIfNeeded()
+            SettingsLayout.revealPage(page)
+        }
     }
 
     func tabView(_ tabView: NSTabView, willSelect tabViewItem: NSTabViewItem?) {
         if window.firstResponder is NSTextView { window.makeFirstResponder(nil) }
-        if window.isVisible { SettingsLayout.animateTransition(on: tabs) }
-        if let title = tabViewItem?.identifier as? String {
-            window.toolbar?.selectedItemIdentifier = NSToolbarItem.Identifier(title)
-        }
+        if let title = tabViewItem?.identifier as? String { updateHeader(for: title) }
         if tabViewItem?.view === usage { usage.reload() }
         if tabViewItem?.view === mcp { mcp.refresh() }
-        ai.setActive(tabViewItem?.view === ai.view)
+        if tabViewItem?.view === actions { actions.refresh() }
+        ai.setActive(tabViewItem?.view === ai.view || tabViewItem?.view === ai.dictationView)
         if window.capture != nil { resetRecording() }
+    }
+
+    func tabView(_ tabView: NSTabView, didSelect tabViewItem: NSTabViewItem?) {
+        guard window.isVisible, let page = tabViewItem?.view else { return }
+        page.layoutSubtreeIfNeeded()
+        SettingsLayout.revealPage(page)
     }
 
     func windowDidResignKey(_ notification: Notification) {
         if window.capture != nil { resetRecording() }
+        sidebarItems.forEach { $0.refresh() }
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        sidebarItems.forEach { $0.refresh() }
     }
 
     func windowWillClose(_ notification: Notification) {

@@ -12,7 +12,7 @@ extension SMAppService: LoginSelectionService {}
 
 @MainActor
 final class AppRulesPane: NSView {
-    private static let rulesHint = "未单独配置的应用将遵循此默认模式。"
+    private static let rulesHint = "切换到任意应用时默认使用的状态；下面单独添加的应用除外。"
     private let status = SettingsLayout.caption("")
     private let defaultMode = NSPopUpButton(frame: .zero, pullsDown: false)
     private let list = NSStackView()
@@ -44,10 +44,10 @@ final class AppRulesPane: NSView {
         browserButton.bezelStyle = .rounded
         let browserRow = SettingsLayout.row(
             title: "浏览器规则",
-            subtitle: "为 Chrome 与 Safari 单独指定地址栏及特定网站的输入模式。",
+            subtitle: "在 Chrome、Safari 里，可以让地址栏或指定网站（如 GitHub）默认用英文。",
             control: browserButton
         )
-        SettingsLayout.group("全局与浏览器", symbol: "globe", in: column, rows: [defaultRow, browserRow])
+        SettingsLayout.group("全局与浏览器", symbol: "globe", tint: .systemGreen, in: column, rows: [defaultRow, browserRow])
 
         add.bezelStyle = .rounded
         add.image = NSImage(systemSymbolName: "plus", accessibilityDescription: nil)?
@@ -79,7 +79,7 @@ final class AppRulesPane: NSView {
             scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 180)
         ])
 
-        let (_, appsBox) = SettingsLayout.group("按应用例外", symbol: "macwindow.on.rectangle", in: column, rows: [scroll], separated: false, trailing: add, spacingAfter: 8)
+        let (_, appsBox) = SettingsLayout.group("按应用例外", symbol: "macwindow.on.rectangle", tint: .systemBlue, in: column, rows: [scroll], separated: false, trailing: add, spacingAfter: 8)
         appsBox.setContentHuggingPriority(.defaultLow, for: .vertical)
         column.addArrangedSubview(status)
         column.bottomAnchor.constraint(equalTo: applicationPage.bottomAnchor, constant: -16).isActive = true

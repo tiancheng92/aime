@@ -41,7 +41,16 @@ enum UsageStatisticsCheck {
         precondition(mixed.cacheRequests == 2 && mixed.cacheInputTokens == 40 && mixed.cachedInputTokens == 10)
         precondition(mixed.localCacheText == "25.0%（部分）" && mixed.serverCacheText == "25.0%（部分）")
         precondition(mixed.cnyNanounits == 25 && mixed.usdNanounits == 12_000)
-        precondition(mixed.costText == "¥0.000000025 + $0.000012（部分）")
+        precondition(mixed.costText == "¥0.000000025\n$0.000012（部分）")
+        // Two of the three token counts determine the third; untimed transcriptions are not incomplete.
+        let derivedDay = date.addingTimeInterval(-86_400)
+        stats.recordRequest(input: nil, output: 4, total: 10, at: derivedDay)
+        stats.recordRequest(input: 7, output: nil, total: 9, at: derivedDay)
+        stats.recordRequest(input: nil, output: nil, total: nil, billedByTokens: false, at: derivedDay)
+        let derived = try stats.days(at: date).first { $0.day != mixed.day && $0.requests == 3 }!
+        precondition(derived.inputTokens == 13 && derived.outputTokens == 6 && derived.totalTokens == 19
+                     && derived.incompleteRequests == 0 && !derived.hasMissingTokens,
+                     "推算 token 或按时长计费的请求被记为用量不全")
 
         let next = date.addingTimeInterval(86_400)
         stats.recordLocalHit(at: next)

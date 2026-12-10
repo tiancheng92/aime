@@ -13,7 +13,7 @@ final class MCPSettingsPane: NSView {
             case .claudeCode: return "Claude Code"
             case .codex: return "Codex"
             case .cursor: return "Cursor"
-            case .generic: return "Antigravity / 通用"
+            case .generic: return "通用"
             }
         }
 
@@ -130,7 +130,10 @@ final class MCPSettingsPane: NSView {
     }
 
     private func buildUI() {
-        let (_, list) = SettingsLayout.scrollableColumn(in: self)
+        let (_, page) = SettingsLayout.scrollableColumn(in: self)
+        SettingsLayout.addTip("MCP 是 AI 工具调用外部能力的通用接口。接入后，你可以直接让 Claude Code、Cursor 等 AI 助手帮你整理词汇并写进 AIME 个人词库，例如「把这个游戏的装备名都加进词库」。只需在右侧选你的工具，复制命令或配置即可。",
+                              title: "这是什么", symbol: "questionmark.bubble.fill", tint: .systemTeal, to: page)
+        let (list, guide) = SettingsLayout.columns(in: page)
 
         // Card 1: Service entry & live status
         pathField.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
@@ -164,10 +167,11 @@ final class MCPSettingsPane: NSView {
         entryHeader.widthAnchor.constraint(equalTo: entryStack.widthAnchor).isActive = true
         pathBox.widthAnchor.constraint(equalTo: entryStack.widthAnchor).isActive = true
 
-        SettingsLayout.group("MCP 服务入口", symbol: "terminal", in: list, rows: [entryStack, statusRow])
+        SettingsLayout.group("MCP 服务入口", symbol: "terminal.fill", tint: .systemTeal, in: list, rows: [entryStack, statusRow])
 
         // Card 2: Agent client setup guide
         clientPicker.segmentStyle = .automatic
+        clientPicker.segmentDistribution = .fillProportionally
         clientPicker.selectedSegment = 0
         clientPicker.target = self
         clientPicker.action = #selector(clientChanged)
@@ -219,7 +223,8 @@ final class MCPSettingsPane: NSView {
         cliRow.widthAnchor.constraint(equalTo: guideStack.widthAnchor).isActive = true
         configStack.widthAnchor.constraint(equalTo: guideStack.widthAnchor).isActive = true
 
-        SettingsLayout.group("配置 AI Agent 客户端", symbol: "cpu", in: list, rows: [guideStack])
+        SettingsLayout.group("配置 AI 工具", symbol: "cpu.fill", tint: .systemBlue, in: guide, rows: [guideStack])
+        clientPicker.widthAnchor.constraint(equalTo: guideStack.widthAnchor).isActive = true
 
         // Card 3: Example prompt & tools overview
         let promptField = NSTextField(wrappingLabelWithString: Self.samplePrompt)
@@ -230,7 +235,7 @@ final class MCPSettingsPane: NSView {
         let promptBox = makeCodeBox(label: promptField)
         let copyPrompt = makeButton("复制示例", symbol: "doc.on.doc", action: #selector(copySamplePrompt))
         copyPrompt.setAccessibilityLabel("复制词库生成示例提示词")
-        let promptHeader = makeHeaderRow(title: "对话示例（以《暗黑破坏神4》装备词库为例）", trailing: copyPrompt)
+        let promptHeader = makeHeaderRow(title: "可以这样对 AI 说", trailing: copyPrompt)
         let promptStack = NSStackView(views: [promptHeader, promptBox])
         promptStack.orientation = .vertical
         promptStack.alignment = .leading
@@ -239,11 +244,12 @@ final class MCPSettingsPane: NSView {
         promptBox.widthAnchor.constraint(equalTo: promptStack.widthAnchor).isActive = true
 
         let toolsHint = SettingsLayout.caption(
-            "内置工具：import_words（批量导入并支持自动补全拼音）、list_personal_words（检索个人词库）、remove_words（删除词条）、get_lexicon_info（词库概览）、list_domain_lexicons / set_domain_lexicon（管理内置专业词库）。导入后立即生效，无需重启输入法。"
+            "AI 能做的事：批量导入词条（可自动补全拼音）、查找和删除个人词库中的词、查看词库概况、开关专业词库。导入后立即生效，不用重启输入法。"
         )
+        toolsHint.toolTip = "工具：import_words、list_personal_words、remove_words、get_lexicon_info、list_domain_lexicons、set_domain_lexicon"
         toolsHint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        SettingsLayout.group("AI 生成词库用法", symbol: "sparkles", in: list, rows: [promptStack, toolsHint], spacingAfter: 8)
+        SettingsLayout.group("用 AI 生成词库", symbol: "sparkles", tint: .systemPurple, in: list, rows: [promptStack, toolsHint], spacingAfter: 8)
 
         feedbackLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         list.addArrangedSubview(feedbackLabel)

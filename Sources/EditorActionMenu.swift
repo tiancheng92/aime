@@ -4,31 +4,27 @@ import Carbon
 /// Actions on committed host text. Pinyin composition keeps its own marked-text lifecycle.
 @MainActor
 final class EditorActionMenu {
-    private enum Action: Int, CaseIterable {
-        case convert, polish, explain, translate
-        var title: String { ["转换", "润色", "解释", "翻译"][rawValue] }
-        var scope: ActionTextScope {
-            switch self {
-            case .convert: return .precedingSentence
-            case .polish: return .paragraph
-            case .explain, .translate: return .sentence
-            }
-        }
+    private enum Action: Equatable {
+        case convert, polish, explain, translate, custom(Int)
+    }
+    /// A menu row: 恢复原文 is always 0 and 转换 always 1; the user orders the rest from 2.
+    private enum MenuEntry: Equatable {
+        case restore, action(Action)
     }
     enum PreviewCommand { case dismiss, pick(Int) }
     enum Display {
         case closed, menu, waiting, verifyingWrite, message
         case explanation(String), translation(AITranslation)
 
-        func shortcuts(canRestore: Bool = false) -> [(ShortcutKey, PreviewCommand)] {
+        /// `numbers` are the menu rows' numbers, in row order.
+        func shortcuts(numbers: [Int] = []) -> [(ShortcutKey, PreviewCommand)] {
             let escape = ShortcutKey(kVK_Escape, "Esc")
             switch self {
             case .closed, .verifyingWrite: return []
             case .translation, .explanation: return [(ShortcutKey(kVK_Return, "↩"), .pick(0)), (escape, .dismiss)]
             case .menu:
-                let count = Action.allCases.count + (canRestore ? 1 : 0)
-                return [(escape, .dismiss)] + (1...count).map { number in
-                    (ShortcutAction.candidate(number).standard, .pick(number - 1))
+                return [(escape, .dismiss)] + numbers.enumerated().map { slot, number in
+                    (number == 0 ? ShortcutKey(kVK_ANSI_0, "0") : ShortcutAction.candidate(number).standard, .pick(slot))
                 }
             case .waiting, .message: return [(escape, .dismiss)]
             }
@@ -97,7 +93,9 @@ final class EditorActionMenu {
     private var inputSourceObserver: NSObjectProtocol?
     var isVisible: Bool { panel?.isVisible == true }
 
-    init(settings: ShortcutSettings, service: AIService, engine: PinyinEngine, pasteboard: NSPasteboard) {
+    init(settings: ShortcutSettings, service: AIService, engine: PinyinEngine, pasteboard: NSPasteboard,
+         actions: AIActionStore = .shared) {
+        self.actionStore = actions
         self.pasteboard = pasteboard
         self.settings = settings
         self.service = service
@@ -207,7 +205,7 @@ final class EditorActionMenu {
                 existingChords.insert(key.chord)
             }
         }
-        let keys = display.shortcuts(canRestore: canRestore).map(\.0).filter { !existingChords.contains($0.chord) }
+        let keys = display.shortcuts(numbers: menuNumbers).map(\.0).filter { !existingChords.contains($0.chord) }
         transientKeys = transientKeys.filter { chord, _ in keys.contains { $0.chord == chord } }
         for key in keys {
             let registration = transientKeys[key.chord] ?? ModeSwitchHotKey(requiresCommand: false) { [weak self] _ in
@@ -305,6 +303,7 @@ final class EditorActionMenu {
         afterHostKey(in: client) { menu in
             guard client.selection == initial else { menu.close(); return }
             guard menu.prepare(in: client) else { return }
+            menu.actionSettings = menu.actionStore.load()
             menu.display = .menu
             menu.draw()
         }
@@ -373,7 +372,7 @@ final class EditorActionMenu {
 
     func handlePreviewShortcut(_ chord: String, in client: CompositionTarget, fromHostKey: Bool = true) -> Bool {
         guard let target, target.isSameClient(as: client),
-              let command = display.shortcuts(canRestore: canRestore).first(where: { $0.0.chord == chord })?.1 else { return false }
+              let command = display.shortcuts(numbers: menuNumbers).first(where: { $0.0.chord == chord })?.1 else { return false }
         switch command {
         case .pick(let slot):
             if fromHostKey { pickFromKey(slot) } else { pick(slot) }
@@ -407,8 +406,8 @@ final class EditorActionMenu {
         if case .menu = display {
             // A numeric keypad or another layout may supply the same digit on a different key.
             if event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-               let number = Int(event.charactersIgnoringModifiers ?? ""), (1...menuCount).contains(number) {
-                pickFromKey(number - 1)
+               let number = Int(event.charactersIgnoringModifiers ?? ""), let slot = menuNumbers.firstIndex(of: number) {
+                pickFromKey(slot)
                 return true
             }
         }
@@ -431,7 +430,44 @@ final class EditorActionMenu {
     private var message = ""
     private var pendingActionTitle = "处理"
     private var canRestore: Bool { conversion?.results.isEmpty == false }
-    private var menuCount: Int { Action.allCases.count + (canRestore ? 1 : 0) }
+    /// Read from disk each time the menu opens, so changes in the settings window apply at once.
+    private var actionSettings = AIActionSettings()
+    private let actionStore: AIActionStore
+    /// The card title for a custom action's result; nil for 解释.
+    private var resultTitle: String?
+    private var menuEntries: [MenuEntry] {
+        (canRestore ? [.restore] : []) + [.action(.convert)] + actionSettings.menu.map { item in
+            switch item {
+            case .polish: return .action(.polish)
+            case .explain: return .action(.explain)
+            case .translate: return .action(.translate)
+            case .custom(let index): return .action(.custom(index))
+            }
+        }
+    }
+    /// 恢复原文 is 0 and 转换 1; the rest count on from 2, up to 9.
+    private var menuNumbers: [Int] {
+        menuEntries.enumerated().map { slot, entry in
+            entry == .restore ? 0 : (canRestore ? slot : slot + 1)
+        }
+    }
+    private func title(of action: Action) -> String {
+        switch action {
+        case .convert: return "转换"
+        case .polish: return "润色"
+        case .explain: return "解释"
+        case .translate: return "翻译"
+        case .custom(let index): return actionSettings.title(of: .custom(index))
+        }
+    }
+    private func scope(of action: Action) -> ActionTextScope {
+        switch action {
+        case .convert: return .precedingSentence
+        case .polish: return .paragraph
+        case .explain, .translate: return .sentence
+        case .custom(let index): return actionSettings.custom[index].paragraph ? .paragraph : .sentence
+        }
+    }
     private func draw() {
         defer { updateTransientKeys() }
         guard let target else { return }
@@ -444,13 +480,20 @@ final class EditorActionMenu {
         switch display {
         case .closed, .verifyingWrite: panel?.dismiss(); return
         case .menu:
-            buttons = Action.allCases.map(\.title)
-            labels = ["1", "2", "3", "4"]
-            symbols = ["arrow.triangle.2.circlepath", "wand.and.stars", "book.closed", "globe"]
-            if canRestore {
-                buttons.append("恢复原文（⌥Esc）")
-                labels.append("5")
-                symbols.append("arrow.uturn.backward")
+            buttons = menuEntries.map { entry in
+                if case .action(let action) = entry { return title(of: action) }
+                return "恢复原文（⌥Esc）"
+            }
+            labels = menuNumbers.map(String.init)
+            symbols = menuEntries.map { entry in
+                switch entry {
+                case .restore: return "arrow.uturn.backward"
+                case .action(.convert): return "arrow.triangle.2.circlepath"
+                case .action(.polish): return "wand.and.stars"
+                case .action(.explain): return "book.closed"
+                case .action(.translate): return "globe"
+                case .action(.custom): return "sparkles"
+                }
             }
             style = .actionMenu
             selectedSlot = -1
@@ -467,7 +510,7 @@ final class EditorActionMenu {
             style = .message
             selectedSlot = -1
         case .explanation(let value):
-            buttons = ["复制解释", "关闭"]
+            buttons = [resultTitle == nil ? "复制解释" : "复制结果", "关闭"]
             labels = ["↩", "Esc"]
             symbols = ["doc.on.doc", "xmark"]
             text = value
@@ -485,6 +528,7 @@ final class EditorActionMenu {
         let caret = selection?.location ?? 0
         let (rect, level) = target.placement(caret: caret < NSNotFound ? caret + 1 : 0)
         if panel == nil { panel = CandidateWindow() }
+        panel?.resultTitle = resultTitle.map { "AI " + $0 }
         panel?.show(words: buttons[...], at: rect, clientLevel: level, target: target,
                     settings: settings, detail: text, labels: labels, symbols: symbols,
                     detailStyle: style, selectedSlot: selectedSlot,
@@ -545,8 +589,11 @@ final class EditorActionMenu {
         guard let target, stillCurrent(checkFocus: true, observedFocus: observedFocus) else { close(); return }
         switch display {
         case .menu:
-            if let action = Action(rawValue: slot) { run(action, in: target) }
-            else if slot == Action.allCases.count { restoreOriginal(in: target) }
+            guard menuEntries.indices.contains(slot) else { close(); return }
+            switch menuEntries[slot] {
+            case .restore: restoreOriginal(in: target)
+            case .action(let action): run(action, in: target)
+            }
         case .explanation(let text):
             if slot == 0 {
                 pasteboard.clearContents()
@@ -602,7 +649,7 @@ final class EditorActionMenu {
                 conversion = nil
                 if action == .convert, let typed = recentSource(in: client) { input = typed }
                 else if let dictation { input = dictation }
-                else { input = try client.actionSource(action.scope) }
+                else { input = try client.actionSource(scope(of: action)) }
             }
             source = input
             let context = client.context(for: input)
@@ -623,9 +670,9 @@ final class EditorActionMenu {
             }
             recent = nil
             correction = nil
-            pendingActionTitle = action.title
+            pendingActionTitle = title(of: action)
             display = .waiting
-            message = "正在" + action.title + "…　按 Esc 取消"
+            message = "正在" + title(of: action) + "…　按 Esc 取消"
             panel?.dismiss()
             updateTransientKeys()
             work = Task { @MainActor [weak self] in
@@ -666,6 +713,7 @@ final class EditorActionMenu {
                     case .explain:
                         let value = try await service.explain(input.original, before: context.before, after: context.after)
                         guard !Task.isCancelled, stillCurrent(checkFocus: true) else { return }
+                        resultTitle = nil
                         display = .explanation(value)
                     case .translate:
                         let value = try await service.translate(input.original, targetLanguage: language, before: context.before, after: context.after)
@@ -675,6 +723,13 @@ final class EditorActionMenu {
                             return
                         }
                         display = .translation(value)
+                    case .custom(let index):
+                        let action = actionSettings.custom[index]
+                        let value = try await service.custom(action, text: input.original, before: context.before, after: context.after)
+                        guard !Task.isCancelled, stillCurrent(checkFocus: true) else { return }
+                        if action.output == .replace { replace(input, with: value, in: client); return }
+                        resultTitle = title(of: .custom(index))
+                        display = .explanation(value)
                     }
                     draw()
                 } catch {

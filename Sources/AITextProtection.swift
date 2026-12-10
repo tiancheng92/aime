@@ -11,12 +11,13 @@ final class AITextProtection: Sendable {
     private static let marker = try! NSRegularExpression(pattern: #"⟦P[^⟧\r\n]*⟧|⟦P"#)
     private static let keyBlock = try! NSRegularExpression(pattern: #"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----[\s\S]*?-----END \1-----"#)
     private static let keyBoundary = try! NSRegularExpression(pattern: #"-----\s*(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?:-----|$)"#)
-    private static let identifier = try! NSRegularExpression(pattern: #"\b[a-z]+[A-Z][a-zA-Z0-9]*\b"#)
+    // Product names such as iPhone, iCloud, eBay, macOS and iOS read like camelCase but are prose.
+    private static let identifier = try! NSRegularExpression(pattern: #"\b(?![ie][A-Z][a-z]|[a-z]+OS\b)[a-z]+[A-Z][a-zA-Z0-9]*\b"#)
     private static let credentialToken = try! NSRegularExpression(pattern: #"[A-Za-z0-9_+/.~=%-]+"#)
     private static let fenceLine = try! NSRegularExpression(pattern: #"(?m)^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$"#)
     private static let credentials = [
         #"(?i)(?<![A-Za-z0-9_])(?:authorization\s*:\s*)?bearer[ \t]+([a-z0-9+/_.~=-]+)"#,
-        #"(?i)(?<![A-Za-z0-9_])(?:["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|private[_-]?key|secret(?:[_-]?key)?|password|passwd|client[_-]?secret)["']?[ \t]*[:=][ \t]*)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s,;，。；）)\]}]+))"#,
+        #"(?i)(?<![A-Za-z0-9_])(?:["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|private[_-]?key|secret(?:[_-]?key)?|password|passwd|client[_-]?secret)["']?[ \t]*[:=][ \t]*)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|((?:(?![,;)\]}"'])[\x21-\x7E])+))"#,
         #"(?<![A-Za-z0-9_])((?:sk-(?:proj-)?[a-zA-Z0-9_-]{12,}|gh[pousr]_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[a-zA-Z0-9-]{10,}|eyJ[a-zA-Z0-9_-]+\.eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+))"#
     ].map { try! NSRegularExpression(pattern: $0) }
     private static let fencedCode = try! NSRegularExpression(pattern: #"(?ms)^[ \t]{0,3}(`{3,}|~{3,})[^\r\n]*\R.*?(?:^[ \t]{0,3}\1[ \t]*(?=\r?$)|\z)"#)
@@ -34,8 +35,9 @@ final class AITextProtection: Sendable {
         let standalone = #"(?<![^\s"'(\[{<=,:（【「《“‘，：；])"#
         return try! NSRegularExpression(pattern: #"(?<![a-zA-Z0-9])(?:\#(explicit)\#(rest)|\#(standalone)\#(root)\#(rest)|\#(root)\#(segment)+[/\\]\#(rest))"#)
     }()
-    // Plain lowercase word pairs (qianduan/houduan, a/b) are prose; require a technical trait.
-    private static let relativePath = try! NSRegularExpression(pattern: #"(?<![\w./-])(?=[a-zA-Z0-9_./-]*?(?:[0-9._A-Z-]|/[a-zA-Z0-9_.-]+/))[a-zA-Z0-9_.-]+/(?:[a-zA-Z0-9_.-]+/)*[a-zA-Z0-9_.-]+"#)
+    // Slash pairs are usually prose (qianduan/houduan, A/B, CI/CD, I/O, 1/2, 24/7): a relative path needs two
+    // slashes, an underscore, or a file extension on its last segment.
+    private static let relativePath = try! NSRegularExpression(pattern: #"(?<![\w./-])(?=[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+/|[a-zA-Z0-9_./-]*_|(?:[a-zA-Z0-9_.-]+/)+[a-zA-Z0-9_-]*\.[a-zA-Z][a-zA-Z0-9]{0,9}(?![a-zA-Z0-9_.-]))[a-zA-Z0-9_.-]+/(?:[a-zA-Z0-9_.-]+/)*[a-zA-Z0-9_.-]+"#)
     // Pinyin typed after a command is a run of plain lowercase words, so plain words only extend the
     // command when a technical argument (flag, path, digits, quotes…) follows within three words.
     // A single value right after a flag (`-n staging`) is kept too.
@@ -53,44 +55,81 @@ final class AITextProtection: Sendable {
     private static let identifierWithUnderscore = try! NSRegularExpression(pattern: #"\b[a-zA-Z][a-zA-Z0-9]*(?:_[a-zA-Z0-9]+)+\b"#)
     private static let patterns = [fencedCode, inlineCode, url, email, quotedPath, absolutePath, relativePath, command, identifierWithUnderscore]
 
-    init(fields: [String], adjacent: [String] = []) throws {
-        if adjacent.count > 1 {
-            let combined = adjacent.joined()
-            let all = NSRange(location: 0, length: combined.utf16.count)
-            var offset = 0
-            let boundaries = adjacent.dropLast().map { part in offset += part.utf16.count; return offset }
-            // A selection may start halfway through a URL, a quoted value or a private key.
-            // Avoid sending disconnected fragments of a token whose extent crosses fields. Commands are
-            // exempt: they hold no secrets, each field still masks its own part, and pinyin typed right
-            // after `git clone ` would otherwise be refused.
-            for rule in [Self.keyBlock, Self.keyBoundary] + Self.credentials + Self.patterns where rule !== Self.command {
-                if rule.matches(in: combined, range: all).contains(where: { match in
-                    boundaries.contains { $0 > match.range.location && $0 < NSMaxRange(match.range) }
-                }) { throw AIError("受保护内容跨越选区边界，请选中完整片段后重试。") }
-            }
-        }
+    /// Nothing is refused: anything that may be code or a credential is masked instead. `typed` is the
+    /// spelling being typed, whose plain letters right after a URL, path or identifier are pinyin, not part of it.
+    init(fields: [String], adjacent: [String] = [], typed: String? = nil) throws {
         var salt: String
-        repeat { salt = "⟦P" + UUID().uuidString + ":" } while fields.contains(where: { $0.contains(salt) })
+        repeat { salt = "⟦P" + String(UUID().uuidString.prefix(8)) + ":" } while fields.contains(where: { $0.contains(salt) })
         prefix = salt
         var values = Set<String>()
         var sensitive = Set<String>()
+        func protect(_ part: String, secret: Bool) {
+            // A fragment this short reveals nothing, while masking it everywhere would hide ordinary words.
+            guard part.trimmingCharacters(in: .whitespacesAndNewlines).count >= 3 else { return }
+            if secret { sensitive.insert(part) } else { values.insert(part) }
+        }
+        let secretRules = [Self.keyBlock, Self.keyBoundary] + Self.credentials
+        if adjacent.count > 1 {
+            let combined = adjacent.joined()
+            let whole = combined as NSString
+            let all = NSRange(location: 0, length: whole.length)
+            var offset = 0
+            let parts = adjacent.map { part in
+                defer { offset += part.utf16.count }
+                return (range: NSRange(location: offset, length: part.utf16.count), text: part)
+            }
+            let cuts = parts.dropFirst().map(\.range.location)
+            func protectAcross(_ region: NSRange, secret: Bool, sparing: (String, String) -> Bool = { _, _ in false }) {
+                for part in parts {
+                    let overlap = NSIntersectionRange(region, part.range)
+                    guard overlap.length > 0 else { continue }
+                    let value = whole.substring(with: overlap)
+                    if !sparing(part.text, value) { protect(value, secret: secret) }
+                }
+            }
+            // A selection or context window may start halfway through a URL, a quoted value or a private key:
+            // each field's share of such a token is masked. Commands hold no secrets and are left to each field.
+            for rule in secretRules + Self.patterns where rule !== Self.command {
+                let secret = secretRules.contains { $0 === rule }
+                for match in rule.matches(in: combined, range: all)
+                where cuts.contains(where: { $0 > match.range.location && $0 < NSMaxRange(match.range) }) {
+                    protectAcross(match.range, secret: secret) { field, value in
+                        !secret && field == typed && value.allSatisfy { $0.isASCII && ($0.isLetter || $0 == "'") }
+                    }
+                }
+            }
+            // Key material cut by a boundary: everything after an unmatched BEGIN, or before an unmatched END.
+            let blocks = Self.keyBlock.matches(in: combined, range: all)
+            for marker in Self.keyBoundary.matches(in: combined, range: all)
+            where !blocks.contains(where: { NSIntersectionRange($0.range, marker.range) == marker.range }) {
+                let begins = whole.substring(with: marker.range).contains("BEGIN")
+                protectAcross(begins ? NSRange(location: marker.range.location, length: whole.length - marker.range.location)
+                               : NSRange(location: 0, length: NSMaxRange(marker.range)), secret: true)
+            }
+        }
         for field in fields {
             let text = field as NSString
             let all = NSRange(location: 0, length: text.length)
-            var fence: String?
+            var fence: (delimiter: String, line: NSRange, labeled: Bool)?
             for line in Self.fenceLine.matches(in: field, range: all) {
                 let delimiter = text.substring(with: line.range(at: 1))
+                let label = text.substring(with: line.range(at: 2)).trimmingCharacters(in: .whitespaces)
                 if let open = fence {
-                    if delimiter.hasPrefix(open), text.substring(with: line.range(at: 2)).trimmingCharacters(in: .whitespaces).isEmpty {
-                        fence = nil
-                    }
-                } else { fence = delimiter }
+                    if delimiter.hasPrefix(open.delimiter), label.isEmpty { fence = nil }
+                } else { fence = (delimiter, line.range, !label.isEmpty) }
             }
-            guard fence == nil else { throw AIError("代码围栏边界不完整，已在本机取消请求。") }
+            if let fence {
+                // An unmatched fence. A language label marks an opening, so the code runs to the end; a bare fence
+                // may instead close a block whose start was cut off, so the whole field is treated as code.
+                let start = fence.labeled ? fence.line.location : 0
+                protect(text.substring(from: start), secret: false)
+            }
             let blocks = Self.keyBlock.matches(in: field, range: all)
             for marker in Self.keyBoundary.matches(in: field, range: all)
             where !blocks.contains(where: { NSIntersectionRange($0.range, marker.range) == marker.range }) {
-                throw AIError("私钥边界不完整，已在本机取消请求。")
+                let begins = text.substring(with: marker.range).contains("BEGIN")
+                protect(begins ? text.substring(from: marker.range.location) : text.substring(to: NSMaxRange(marker.range)),
+                        secret: true)
             }
             // The same code or PEM body may occur without its delimiters in the model's excluded history.
             for match in blocks {
@@ -127,9 +166,10 @@ final class AITextProtection: Sendable {
                 }
             }
         }
-        values.formUnion(sensitive)
-        guard values.count <= 256 else { throw AIError("需要保护的凭据过多，请缩小选区。") }
-        knownValues = Array(values)
+        // Credentials are always kept. Code lines only matter where they reappear in another field, so a long
+        // block keeps its longest lines instead of refusing the request.
+        let code = values.subtracting(sensitive).sorted { $0.utf16.count > $1.utf16.count }
+        knownValues = Array(sensitive) + code.prefix(max(0, 256 - sensitive.count))
         credentialsInRequest = Array(sensitive)
         var windows = Set<UInt64>()
         for value in sensitive {
@@ -178,7 +218,7 @@ final class AITextProtection: Sendable {
             for token in Self.credentialToken.matches(in: text, range: all) {
                 let part = source.substring(with: token.range)
                 let overlaps = part.utf8.count < 8
-                    ? credentialsInRequest.contains { $0.range(of: part, options: .literal) != nil }
+                    ? part.utf8.count >= 4 && credentialsInRequest.contains { $0.range(of: part, options: .literal) != nil }
                     : Self.scanWindows(part, matches: credentialWindows.contains)
                 if overlaps { ranges.append(token.range) }
             }
@@ -214,6 +254,32 @@ final class AITextProtection: Sendable {
     }
 
     func original(for token: String) -> String? { originals.withLock { $0[token] } }
+
+    /// Puts every placeholder back, or returns nil when the text holds an unknown or broken one.
+    func restoringMarkers(in text: String) -> String? {
+        let source = text as NSString
+        var result = "", end = 0
+        for match in Self.marker.matches(in: text, range: NSRange(location: 0, length: source.length)) {
+            guard let value = original(for: source.substring(with: match.range)) else { return nil }
+            result += source.substring(with: NSRange(location: end, length: match.range.location - end)) + value
+            end = NSMaxRange(match.range)
+        }
+        return result + source.substring(from: end)
+    }
+
+    /// The last `count` characters of masked text, never starting inside a placeholder.
+    static func suffix(_ text: String, _ count: Int) -> String {
+        var part = Substring(text.suffix(count))
+        if let close = part.firstIndex(of: "⟧"), !part[..<close].contains("⟦") { part = part[part.index(after: close)...] }
+        return String(part)
+    }
+
+    /// The first `count` characters of masked text, never ending inside a placeholder.
+    static func prefix(_ text: String, _ count: Int) -> String {
+        var part = Substring(text.prefix(count))
+        if let open = part.lastIndex(of: "⟦"), !part[open...].contains("⟧") { part = part[..<open] }
+        return String(part)
+    }
     func hasMarker(_ text: String) -> Bool {
         text.contains("⟦P")
     }

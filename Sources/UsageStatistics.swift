@@ -47,8 +47,15 @@ struct DailyUsage {
         if cnyRequests > 0 { amounts.append("¥" + amount(cnyNanounits)) }
         if usdRequests > 0 { amounts.append("$" + amount(usdNanounits)) }
         guard !amounts.isEmpty else { return "未知" }
-        return amounts.joined(separator: " + ") + (cnyRequests + usdRequests < requests ? "（部分）" : "")
+        // Each currency gets its own line; the two are never added together.
+        return amounts.joined(separator: "\n") + (costCoverageIsPartial ? "（部分）" : "")
     }
+
+    /// Some responses in this row carry no price, so the cost is a lower bound.
+    var costCoverageIsPartial: Bool { cnyRequests + usdRequests < requests }
+
+    /// Responses that should have reported tokens but reported some of them missing.
+    var hasMissingTokens: Bool { missingInput + missingOutput + missingTotal > 0 }
 
     func tokenText(_ tokens: Int, missing: Int) -> String {
         if missing == 0 { return String(tokens) }
@@ -101,12 +108,19 @@ final class UsageStatistics: @unchecked Sendable {
         append(DailyUsage(day: Self.day(for: date), localHits: 1))
     }
 
+    /// - Parameter billedByTokens: false for responses that are not metered in tokens at all (such as
+    ///   transcriptions billed by duration); their missing token counts are not "incomplete usage".
     func recordRequest(input: Int?, output: Int?, total: Int?, cachedInput: Int? = nil,
-                       estimatedCNY: Double? = nil, estimatedUSD: Double? = nil, at date: Date = Date()) {
-        let input = input.flatMap { $0 >= 0 ? $0 : nil }
-        let output = output.flatMap { $0 >= 0 ? $0 : nil }
+                       estimatedCNY: Double? = nil, estimatedUSD: Double? = nil, billedByTokens: Bool = true,
+                       at date: Date = Date()) {
+        var input = input.flatMap { $0 >= 0 ? $0 : nil }
+        var output = output.flatMap { $0 >= 0 ? $0 : nil }
         var total = total.flatMap { $0 >= 0 ? $0 : nil }
+        // Any two of the three determine the third.
         if total == nil, let input, let output, input <= Int.max - output { total = input + output }
+        if input == nil, let output, let total, output <= total { input = total - output }
+        if output == nil, let input, let total, input <= total { output = total - input }
+        let metered = billedByTokens || input != nil || output != nil || total != nil
         let hits = cachedInput.flatMap { hits in input.flatMap { (0...$0).contains(hits) ? hits : nil } }
         func nanounits(_ amount: Double?) -> Int? {
             guard let amount, amount >= 0, amount.isFinite else { return nil }
@@ -115,9 +129,10 @@ final class UsageStatistics: @unchecked Sendable {
         let cny = estimatedUSD == nil ? nanounits(estimatedCNY) : nil
         let usd = estimatedCNY == nil ? nanounits(estimatedUSD) : nil
         append(DailyUsage(day: Self.day(for: date), inputTokens: input ?? 0, outputTokens: output ?? 0,
-                          totalTokens: total ?? 0, incompleteRequests: input == nil || output == nil || total == nil ? 1 : 0,
-                          requests: 1, missingInput: input == nil ? 1 : 0, missingOutput: output == nil ? 1 : 0,
-                          missingTotal: total == nil ? 1 : 0, trackedRequests: 1, cacheRequests: hits == nil ? 0 : 1,
+                          totalTokens: total ?? 0,
+                          incompleteRequests: metered && (input == nil || output == nil || total == nil) ? 1 : 0,
+                          requests: 1, missingInput: metered && input == nil ? 1 : 0, missingOutput: metered && output == nil ? 1 : 0,
+                          missingTotal: metered && total == nil ? 1 : 0, trackedRequests: 1, cacheRequests: hits == nil ? 0 : 1,
                           cacheInputTokens: hits == nil ? 0 : (input ?? 0), cachedInputTokens: hits ?? 0,
                           cnyRequests: cny == nil ? 0 : 1, usdRequests: usd == nil ? 0 : 1,
                           cnyNanounits: cny ?? 0, usdNanounits: usd ?? 0))

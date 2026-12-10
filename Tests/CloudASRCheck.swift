@@ -292,13 +292,13 @@ enum CloudASRCheck {
         precondition(routerText == "下午开会")
         let stats = UsageStatistics(databaseURL: settings.databaseURL)
         let today = try stats.days().first!
-        // Previous 2xx ASR calls without token counts (1 text + 1 empty-text) count as incomplete,
+        // Previous 2xx ASR calls without token counts (1 text + 1 empty-text) are billed by duration, not incomplete,
         // while this OpenRouter response records exact tokens and USD cost; HTTP 4xx/5xx errors are excluded.
         precondition(today.inputTokens == 120 && today.outputTokens == 18 && today.totalTokens == 138,
                      "云端听写返回的 token 未计入统计：in=\(today.inputTokens) out=\(today.outputTokens) total=\(today.totalTokens)")
         precondition(today.usdRequests == 1 && today.usdNanounits == 1_200_000,
                      "OpenRouter 云端听写费用未计入统计：\(today.usdRequests) / \(today.usdNanounits)")
-        precondition(today.requests == 3 && today.incompleteRequests == 2,
+        precondition(today.requests == 3 && today.incompleteRequests == 0,
                      "仅 2xx 云端听写响应应计入请求数，HTTP 错误不应计入：req=\(today.requests) inc=\(today.incompleteRequests)")
         MockASR.reply = { $0.finish(429, "sensitive") }
         try await expectError("OpenRouter")

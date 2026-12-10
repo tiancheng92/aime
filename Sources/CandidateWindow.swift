@@ -821,6 +821,8 @@ private final class CandidateGrid: NSView {
 
 /// A non-activating panel keeps clicks on a candidate in the original editing session.
 final class CandidateWindow: NSPanel {
+    /// The result card's title for a custom action; nil shows 「AI 解释」.
+    var resultTitle: String?
     private let row = NSStackView()
     private let rowSelectionPill = CALayer()
     private let grid = CandidateGrid()
@@ -1512,8 +1514,8 @@ final class CandidateWindow: NSPanel {
         if isCard {
             switch detailStyle {
             case .explanation:
-                cardHeader.configure(title: "AI 解释", symbol: "book.closed.fill", tint: .controlAccentColor,
-                                     spinning: false, trailing: "⌘C 复制")
+                cardHeader.configure(title: resultTitle ?? "AI 解释", symbol: resultTitle == nil ? "book.closed.fill" : "sparkles",
+                                     tint: .controlAccentColor, spinning: false, trailing: "⌘C 复制")
             case .translation:
                 cardHeader.configure(title: "AI 翻译", symbol: "globe", tint: .controlAccentColor,
                                      spinning: false, trailing: "↩ 替换")

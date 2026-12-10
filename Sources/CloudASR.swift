@@ -42,9 +42,10 @@ enum CloudASR {
             throw AIError("\(provider) 语音识别返回的数据格式无效。")
         }
         let usage = parseUsage(data, route: route)
+        // Transcription is usually billed by audio length; a reply without token counts is complete.
         UsageStatistics(databaseURL: settings.databaseURL).recordRequest(
             input: usage?.input, output: usage?.output, total: usage?.total,
-            cachedInput: usage?.cachedInput, estimatedUSD: usage?.usd, at: started
+            cachedInput: usage?.cachedInput, estimatedUSD: usage?.usd, billedByTokens: false, at: started
         )
         let text = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw AIError("\(provider) 未识别到文字。") }

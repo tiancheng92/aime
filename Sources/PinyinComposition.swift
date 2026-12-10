@@ -89,7 +89,8 @@ final class PinyinComposition {
             session.vocabulary = { [engine] in DictationTerms.vocabulary(engine: engine) }
             self.voice = session
         }
-        actionMenu = EditorActionMenu(settings: settings, service: service, engine: engine, pasteboard: actionPasteboard)
+        actionMenu = EditorActionMenu(settings: settings, service: service, engine: engine, pasteboard: actionPasteboard,
+                                      actions: AIActionStore(databaseURL: aiSettings.databaseURL))
         englishCounter.didInsert = { [weak actionMenu] text, range, client in
             actionMenu?.noteInsertion(text, at: range.location, in: client)
         }

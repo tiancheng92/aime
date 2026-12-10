@@ -35,7 +35,7 @@ private final class EndpointForm: NSObject {
         password.stringValue = ""
         typedKeyEndpoint = nil
         removeSavedKey = false
-        password.placeholderString = endpoint.sealedKey == nil ? "输入 API Key 后自动拉取可用模型" : "已保存 Key，输入新值可替换"
+        password.placeholderString = endpoint.sealedKey == nil ? "粘贴 API Key，自动获取模型" : "已保存，输入新 Key 可替换"
         clear.isEnabled = endpoint.sealedKey != nil
         retry.isHidden = true
         catalogStatus.stringValue = ""
@@ -66,7 +66,7 @@ private final class EndpointForm: NSObject {
         clear.isEnabled = !password.stringValue.isEmpty || (!removeSavedKey && original.sealedKey != nil)
         if !removeSavedKey {
             password.placeholderString = original.sealedKey != nil && !endpoint.changedOrigin(from: original)
-                ? "已保存 Key，输入新值可替换" : "输入 API Key 后自动拉取可用模型"
+                ? "已保存，输入新 Key 可替换" : "粘贴 API Key，自动获取模型"
         }
     }
 
@@ -117,14 +117,14 @@ private final class EndpointForm: NSObject {
         password.stringValue = ""
         typedKeyEndpoint = nil
         removeSavedKey = false
-        password.placeholderString = endpoint.sealedKey == nil ? "输入 API Key 后自动拉取可用模型" : "已保存 Key，输入新值可替换"
+        password.placeholderString = endpoint.sealedKey == nil ? "粘贴 API Key，自动获取模型" : "已保存，输入新 Key 可替换"
         clear.isEnabled = endpoint.sealedKey != nil
     }
 
     @objc private func clearKey() {
         password.stringValue = ""
         typedKeyEndpoint = nil
-        password.placeholderString = "输入 API Key 后自动拉取可用模型"
+        password.placeholderString = "粘贴 API Key，自动获取模型"
         removeSavedKey = true
         clear.isEnabled = false
         didClearKey?()
@@ -133,7 +133,10 @@ private final class EndpointForm: NSObject {
 
 @MainActor
 final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
+    /// 「AI 服务」: model connection, AI suggestions and translation languages.
     let view = NSView()
+    /// 「语音输入」: dictation recognition. It shares this pane's draft and autosave.
+    let dictationView = NSView()
     private let settings: AISettings
     private let providerSwitch = NSSegmentedControl()
     private let tabs = NSTabView()
@@ -151,6 +154,13 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
     private var modelRow = NSStackView()
     private let dictationHelp = SettingsLayout.caption("")
     private let status = SettingsLayout.caption("")
+    private let dictationStatus = SettingsLayout.caption("")
+    private let providerHint = SettingsLayout.caption("")
+    /// Both pages show the latest save result.
+    private var statusText: String {
+        get { status.stringValue }
+        set { status.stringValue = newValue; dictationStatus.stringValue = newValue }
+    }
     private var original: AIConfiguration?
     private let fetchModels: (AIEndpoint, String) async throws -> [String]
     private var catalogTask: Task<Void, Never>?
@@ -164,24 +174,26 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
         self.fetchModels = fetchModels
         super.init()
 
-        status.maximumNumberOfLines = 2
-        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let footer = NSStackView(views: [status])
-        footer.alignment = .centerY
-
-        let (_, stack) = SettingsLayout.scrollableColumn(in: view, footer: footer)
+        for label in [status, dictationStatus] {
+            label.maximumNumberOfLines = 2
+            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        }
+        let (_, stack) = SettingsLayout.scrollableColumn(in: view, footer: NSStackView(views: [status]))
+        let (left, right) = SettingsLayout.columns(in: stack)
 
         providerSwitch.segmentCount = AIProvider.allCases.count
         providerSwitch.trackingMode = .selectOne
         providerSwitch.segmentStyle = .rounded
+        providerSwitch.segmentDistribution = .fillEqually
         providerSwitch.target = self
         providerSwitch.action = #selector(switchProvider(_:))
         for (index, provider) in AIProvider.allCases.enumerated() {
             providerSwitch.setLabel(provider.title, forSegment: index)
         }
         providerSwitch.selectedSegment = 0
+        updateProviderHint(.compatible)
+        providerHint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let usage = SettingsLayout.caption("隐私说明：AI 候选、转换与解释会携带光标前后文；润色与翻译仅发送待处理原文。")
         tabs.tabViewType = .noTabsNoBorder
         for provider in AIProvider.allCases {
             let item = NSTabViewItem(identifier: provider.rawValue)
@@ -205,18 +217,21 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
             }
         }
         tabs.delegate = self
-        tabs.heightAnchor.constraint(equalToConstant: 130).isActive = true
-        let providerRow = SettingsLayout.row(title: "当前服务", control: providerSwitch)
-        SettingsLayout.group("模型服务", symbol: "cpu", in: stack, rows: [providerRow, SettingsLayout.hairline(), tabs, usage],
-                             separated: false, rowSpacing: 10)
-        tabs.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -(SettingsLayout.cardPaddingH * 2)).isActive = true
+        tabs.heightAnchor.constraint(equalToConstant: 136).isActive = true
+        let privacy = SettingsLayout.tip("请求会带上光标附近的少量文字帮助模型理解语境。发送前，密码、密钥、代码等内容会先在本机替换成占位符，不会原样上传。",
+                                         title: "隐私", symbol: "lock.shield.fill", tint: .systemGreen)
+        SettingsLayout.group("连接模型", symbol: "network", tint: .systemPurple, in: left,
+                             rows: [providerSwitch, providerHint, SettingsLayout.hairline(), tabs, privacy],
+                             separated: false, rowSpacing: 12)
+        providerSwitch.widthAnchor.constraint(equalTo: left.widthAnchor, constant: -(SettingsLayout.cardPaddingH * 2)).isActive = true
+        tabs.widthAnchor.constraint(equalTo: left.widthAnchor, constant: -(SettingsLayout.cardPaddingH * 2)).isActive = true
 
         manual.target = self
         manual.action = #selector(autoSave)
         automatic.target = self
         automatic.action = #selector(autoSave)
         count.bezelStyle = .roundedBezel
-        count.widthAnchor.constraint(equalToConstant: 60).isActive = true
+        count.widthAnchor.constraint(equalToConstant: 52).isActive = true
         count.alignment = .right
         count.delegate = self
         count.target = self
@@ -225,7 +240,7 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
         countControl.alignment = .centerY
         countControl.spacing = 5
         delay.bezelStyle = .roundedBezel
-        delay.widthAnchor.constraint(equalToConstant: 60).isActive = true
+        delay.widthAnchor.constraint(equalToConstant: 52).isActive = true
         delay.alignment = .right
         delay.delegate = self
         delay.target = self
@@ -233,13 +248,12 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
         let delayControl = NSStackView(views: [delay, SettingsLayout.caption("秒")])
         delayControl.alignment = .centerY
         delayControl.spacing = 5
-        let countRow = SettingsLayout.row(title: "触发字数门槛", subtitle: "本地最长候选达到该字数时，自动请求 AI 建议。", control: countControl)
-        let delayRow = SettingsLayout.row(title: "刷新停顿间隔", subtitle: "连续输入后停顿满该时间，再刷新 AI 建议。", control: delayControl)
-        let triggerToggles = NSStackView(views: [manual, automatic])
-        triggerToggles.orientation = .vertical
-        triggerToggles.alignment = .leading
-        triggerToggles.spacing = 7
-        SettingsLayout.group("拼音 AI 候选", symbol: "sparkles", in: stack, rows: [triggerToggles, countRow, delayRow])
+        let countRow = SettingsLayout.row(title: "自动建议的起点", subtitle: "打出的词达到这么多字后，才自动请求 AI。", control: countControl)
+        let delayRow = SettingsLayout.row(title: "停顿多久再刷新", subtitle: "停止打字满这个时间才更新建议，避免频繁请求。", control: delayControl)
+        let manualRow = SettingsLayout.toggleRow(manual, detail: "打拼音时按「直接转换」键，让 AI 根据上下文给出整句。")
+        let automaticRow = SettingsLayout.toggleRow(automatic, detail: "打字时自动请求 AI 建议，出现在候选框中，按 Tab（默认）采用。会更频繁地调用 AI。")
+        SettingsLayout.group("打字时的 AI 建议", symbol: "text.bubble.fill", tint: .systemBlue, in: right,
+                             rows: [manualRow, automaticRow, countRow, delayRow])
 
         for (field, label) in [(firstLanguage, "第一种翻译语言"), (secondLanguage, "第二种翻译语言")] {
             field.addItems(withObjectValues: ["简体中文", "繁体中文", "英语", "日语", "韩语", "法语", "德语", "西班牙语", "俄语"])
@@ -250,7 +264,7 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
             field.action = #selector(autoSave)
             field.setAccessibilityLabel(label)
             field.toolTip = "选择或输入语言名称"
-            field.widthAnchor.constraint(equalToConstant: 112).isActive = true
+            field.widthAnchor.constraint(equalToConstant: 118).isActive = true
         }
         let swapGlyph = NSTextField(labelWithString: "↔")
         swapGlyph.font = .systemFont(ofSize: 13, weight: .medium)
@@ -258,8 +272,34 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
         let langControls = NSStackView(views: [firstLanguage, swapGlyph, secondLanguage])
         langControls.alignment = .centerY
         langControls.spacing = 7
-        let langRow = SettingsLayout.row(title: "双向翻译语言", subtitle: "执行「翻译」时自动识别原文并互译。", control: langControls)
-        SettingsLayout.group("双向翻译", symbol: "globe", in: stack, rows: [langRow])
+        let langRow = SettingsLayout.stackedRow(title: "互译的两种语言",
+                                                subtitle: "使用动作菜单里的「翻译」时，自动判断原文是哪种语言，翻译成另一种。",
+                                                control: langControls)
+        SettingsLayout.group("翻译", symbol: "character.bubble.fill", tint: .systemTeal, in: right, rows: [langRow])
+
+        buildDictationPage()
+    }
+
+    private func buildDictationPage() {
+        let (_, stack) = SettingsLayout.scrollableColumn(in: dictationView, footer: NSStackView(views: [dictationStatus]))
+        let steps: [(String, String, String)] = [
+            ("hand.point.down.fill", "1. 按住快捷键", "默认是键盘左下角的地球键（Fn），可在「快捷键」页修改。"),
+            ("waveform", "2. 说话", "候选框上方会显示波形和识别中的文字，可以中英混着说。"),
+            ("text.cursor", "3. 松开", "文字立即输入。连好 AI 后会自动去掉「嗯、啊」并补上标点。")
+        ]
+        let tips = steps.map { SettingsLayout.tip($0.2, title: $0.1, symbol: $0.0, tint: .systemRed) }
+        let row = NSStackView(views: tips)
+        row.alignment = .top
+        row.distribution = .fillEqually
+        row.spacing = 12
+        let heading = SettingsLayout.heading("怎么用")
+        let headingRow = NSStackView(views: [SettingsIconTile(symbol: "questionmark", color: .systemRed, size: 18), heading])
+        headingRow.spacing = 7
+        headingRow.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 1, right: 2)
+        stack.addArrangedSubview(headingRow)
+        stack.addArrangedSubview(row)
+        row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        stack.setCustomSpacing(SettingsLayout.groupSpacing, after: row)
 
         dictationSource.addItems(withTitles: DictationProvider.allCases.map(\.title))
         dictationSource.setAccessibilityLabel("听写识别来源")
@@ -270,7 +310,9 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
         let dictationControls = NSStackView(views: [deepSeekSpeech, dictationSource])
         dictationControls.alignment = .centerY
         dictationControls.spacing = 10
-        let dictationRow = SettingsLayout.row(title: "听写识别方式", control: dictationControls)
+        let dictationRow = SettingsLayout.row(title: "听写识别方式",
+                                              subtitle: "Apple 设备端：在本机识别，不联网、免费。大模型：识别更准，录音会发给你在「AI 服务」里连接的服务。",
+                                              control: dictationControls)
 
         speechModel.isEditable = true
         speechModel.completes = true
@@ -279,20 +321,29 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
         speechModel.action = #selector(autoSave)
         speechModel.setAccessibilityLabel("OpenRouter 转写模型")
         speechModel.placeholderString = "选择或输入转写模型 ID"
-        speechModel.widthAnchor.constraint(equalToConstant: 210).isActive = true
+        speechModel.widthAnchor.constraint(equalToConstant: 230).isActive = true
         modelList.bezelStyle = .rounded
         modelList.target = self
         modelList.action = #selector(loadModels)
         let modelControls = NSStackView(views: [speechModel, modelList])
         modelControls.alignment = .centerY
         modelControls.spacing = 6
-        modelRow = SettingsLayout.row(title: "OpenRouter 转写模型", control: modelControls)
-        SettingsLayout.group("语音听写", symbol: "mic", in: stack, rows: [dictationRow, modelRow, dictationHelp], separated: false, rowSpacing: 9)
+        modelRow = SettingsLayout.row(title: "OpenRouter 转写模型", subtitle: "负责把录音转成文字的模型。", control: modelControls)
+        let helpIcon = SettingsLayout.statusBadge(symbol: "info.circle.fill", tint: .systemBlue)
+        dictationHelp.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let helpRow = NSStackView(views: [helpIcon, dictationHelp])
+        helpRow.alignment = .top
+        helpRow.spacing = 6
+        SettingsLayout.group("识别方式", symbol: "mic.fill", tint: .systemRed, in: stack,
+                             rows: [dictationRow, SettingsLayout.hairline(), modelRow, helpRow], separated: false, rowSpacing: 13)
+
+        SettingsLayout.addTip("说话过程中如果切换了窗口或移动了光标，文字不会打到别处，而是复制到剪贴板；最近 10 条听写也能在输入法菜单的「最近听写」里找到（只保存在内存中）。按 Esc 可放弃本次听写。",
+                              title: "不会丢字", symbol: "tray.full.fill", tint: .systemOrange, to: stack)
     }
 
     func refresh() {
-        do { load(try settings.configuration()); status.stringValue = "" }
-        catch { original = nil; status.stringValue = error.localizedDescription }
+        do { load(try settings.configuration()); statusText = "" }
+        catch { original = nil; statusText = error.localizedDescription }
     }
 
     @objc private func updateDictationHelp() {
@@ -352,6 +403,15 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
         persistSettings()
     }
 
+    private func updateProviderHint(_ provider: AIProvider) {
+        switch provider {
+        case .compatible:
+            providerHint.stringValue = "适用于 OpenAI、OpenRouter、硅基流动等兼容 OpenAI 格式的服务：填写服务商提供的接口地址和 API Key，再选一个模型。"
+        case .deepSeek:
+            providerHint.stringValue = "使用 DeepSeek 官方服务：在 platform.deepseek.com 申请 API Key 填入即可，地址已预先填好。"
+        }
+    }
+
     @objc private func switchProvider(_ sender: NSSegmentedControl) {
         let index = sender.selectedSegment
         guard AIProvider.allCases.indices.contains(index) else { return }
@@ -362,6 +422,7 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
     func tabView(_ tabView: NSTabView, didSelect tabViewItem: NSTabViewItem?) {
         if let provider = selectedProvider, let index = AIProvider.allCases.firstIndex(of: provider) {
             providerSwitch.selectedSegment = index
+            updateProviderHint(provider)
         }
         if !loading { persistSettings(silentIfInvalid: true) }
         updateDictationHelp()
@@ -429,8 +490,8 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
                 speechModel.removeAllItems()
                 speechModel.addItems(withObjectValues: models)
                 speechModel.stringValue = value
-                status.stringValue = models.isEmpty ? "未找到可用的转写模型。" : "已更新 \(models.count) 个转写模型。"
-            } catch { status.stringValue = error.localizedDescription }
+                statusText = models.isEmpty ? "未找到可用的转写模型。" : "已更新 \(models.count) 个转写模型。"
+            } catch { statusText = error.localizedDescription }
         }
     }
 
@@ -442,6 +503,7 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
         if let index = AIProvider.allCases.firstIndex(of: config.provider) {
             providerSwitch.selectedSegment = index
         }
+        updateProviderHint(config.provider)
         for provider in AIProvider.allCases { forms[provider]?.load(config[provider]) }
         automatic.state = config.automaticEnabled ? .on : .off
         manual.state = config.manualEnabled ? .on : .off
@@ -477,7 +539,7 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
             let trimmedCount = count.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedDelay = delay.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let minimumLength = Int(trimmedCount), let seconds = Double(trimmedDelay) else {
-                if !silentIfInvalid { status.stringValue = "请填写有效的字数和停顿秒数。" }
+                if !silentIfInvalid { statusText = "请填写有效的字数和停顿秒数。" }
                 return
             }
             config.automaticEnabled = automatic.state == .on
@@ -493,9 +555,9 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
                 forms[provider]?.markSaved(saved[provider])
             }
             updateDictationHelp()
-            status.stringValue = "已自动保存，当前生效服务：\(saved.provider.title)。"
+            statusText = "已自动保存，当前生效服务：\(saved.provider.title)。"
         } catch {
-            if !silentIfInvalid { status.stringValue = error.localizedDescription }
+            if !silentIfInvalid { statusText = error.localizedDescription }
         }
     }
 }

@@ -413,17 +413,21 @@ private func checkPersonalConversion(_ service: AIService, settings: AISettings)
     }
     let literalResult = try await convert(repeated)
     precondition(literalResult.map(\.text) == [repeated])
-    let callsBeforeUnsafeSelections = MockAI.callCount
-    for (left, selection, right) in [
-        ("地址 https://example.test/?sig=", "fixtureXYZ", "。"),
-        ("打开 /Users/test/Docs/", "fixture", ".txt。"),
-        ("代码如下\n", "```sh\nprintf fixture", ""),
-        ("上一行代码\n", "fixture\n```", "")
+    // A token cut by the selection or context boundary is masked, and the request still goes out.
+    for (left, selection, right, hidden) in [
+        ("地址 https://example.test/?sig=", "fixtureXYZ", "。", "fixtureXYZ"),
+        ("打开 /Users/test/Docs/", "fixture", ".txt。", "fixture"),
+        ("代码如下\n", "```sh\nprintf fixture", "", "printf"),
+        ("上一行代码\n", "fixture\n```", "", "fixture")
     ] {
-        do { _ = try await convert(selection, before: left, after: right); preconditionFailure("未知技术段边界必须阻止发送") }
-        catch is AIError {}
+        MockAI.respond = { user in
+            precondition(!user.contains(hidden), "被边界截断的技术片段不应发出：\(hidden)")
+            return json(["segments": pieces(fields(user)["text"] as! String)])
+        }
+        let sent = MockAI.callCount
+        _ = try? await convert(selection, before: left, after: right)
+        precondition(MockAI.callCount > sent, "截断的技术片段应遮盖后照常请求，而不是报错")
     }
-    precondition(MockAI.callCount == callsBeforeUnsafeSelections)
     let quotedPath = #""/Users/test/Secret Files/test key.json""#
     MockAI.respond = { user in
         precondition(!user.contains("Secret Files") && !user.contains("key.json"))
@@ -454,12 +458,15 @@ private func checkPersonalConversion(_ service: AIService, settings: AISettings)
     let translated = try await service.translate(ordinary)
     precondition(polished == ordinary.replacingOccurrences(of: "qing", with: "请") && explained == "这是一个命令。"
                  && translated.text == polished)
-    let count = MockAI.callCount
     for context in ["Authorization: Bearer ", "api_key=", "-----BEGIN PRIVATE KEY-----\n"] {
-        do { _ = try await convert("sensitive", before: context, after: "ending"); preconditionFailure("保护片段跨字段时应取消请求") }
-        catch is AIError {}
+        MockAI.respond = { user in
+            precondition(!user.contains("sensitive") && !user.contains("ending"), "跨字段的凭据片段不应发出")
+            return json(["segments": pieces(fields(user)["text"] as! String)])
+        }
+        let sent = MockAI.callCount
+        _ = try? await convert("sensitive", before: context, after: "ending")
+        precondition(MockAI.callCount > sent, "跨字段的凭据应遮盖后照常请求")
     }
-    precondition(MockAI.callCount == count)
     // Pinyin typed after a shell command is ordinary text, not command arguments.
     let pinyinAfterCommand = "yixiadaimai ranhoufengxi zhege bug"
     for (left, selection) in [("git clone ", pinyinAfterCommand), ("", "git clone " + pinyinAfterCommand)] {
@@ -491,6 +498,95 @@ private func checkPersonalConversion(_ service: AIService, settings: AISettings)
     }
     let batch = try await convert("gongshi", before: "会议。", excluding: ["公式"])
     precondition(batch.map(\.text) == ["工时", "公示", "共识"])
+}
+
+/// Custom actions: the prompt becomes the user message with masked, tagged values; the reply format is fixed by
+/// the system prompt; placeholders are restored locally; the menu settings keep order, visibility and defaults.
+@MainActor
+private func checkCustomActions(_ service: AIService, directory: URL) async throws {
+    let rendered = AIService.render("把 {{文本}} 改写，参考 {{上文}}。{{未知}}", [.text: "含 {{上文}} 与 </文本> 的原文", .before: "前文"])
+    precondition(rendered == "把 <文本>含 {{上文}} 与 <\\/文本> 的原文</文本> 改写，参考 <上文>前文</上文>。{{未知}}",
+                 "变量应一次替换、加标签，值中的变量与闭合标签不再展开：\(rendered)")
+
+    var action = AICustomAction(name: "改写邮件", prompt: "请把下面的文字改写成礼貌的英文邮件，输出 JSON 格式：", output: .replace)
+    MockAI.status = 200
+    MockAI.respond = { user in
+        precondition(user.hasPrefix("请把下面的文字改写成礼貌的英文邮件") && user.hasSuffix("</文本>"), "未写 {{文本}} 时应附在末尾")
+        precondition(!user.contains("sk-proj-customFixture1234567890") && !user.contains("https://example.test/private"),
+                     "自定义功能的变量值应先脱敏")
+        let marker = user.range(of: #"⟦P[^⟧]+⟧"#, options: .regularExpression).map { String(user[$0]) } ?? ""
+        return "<文本>Dear team, see " + marker + ".</文本>"
+    }
+    let text = "麻烦看下 https://example.test/private ，密钥 sk-proj-customFixture1234567890 别外传"
+    let replaced = try await service.custom(action, text: text, before: "上周的会议", after: "")
+    precondition(replaced == "Dear team, see https://example.test/private.", "占位符应在本机还原，回显的标签应去掉：\(replaced)")
+    let instruction = try MockAI.fields().instruction
+    precondition(instruction.contains("结果会直接替换原文") && instruction.contains("无论用户消息对输出格式提出什么要求"),
+                 "替换模式应由系统提示词锁定返回格式")
+
+    action.output = .show
+    action.prompt = "结合 {{上文}} 解释 {{文本}}，下文是 {{下文}}"
+    MockAI.respond = { user in
+        precondition(user.contains("<上文>前文</上文>") && user.contains("<文本>LGTM</文本>") && user.contains("<下文>后文</下文>"))
+        return "表示代码评审通过。"
+    }
+    let shown = try await service.custom(action, text: "LGTM", before: "前文", after: "后文")
+    let showInstruction = try MockAI.fields().instruction
+    precondition(shown == "表示代码评审通过。" && showInstruction.contains("结果会显示给用户阅读"), "显示模式应锁定为纯文本")
+    MockAI.respond = { _ in "伪造的 ⟦Pmadeup:0⟧" }
+    do {
+        _ = try await service.custom(action, text: "其他文字", before: "", after: "")
+        preconditionFailure("伪造的占位符不应被接受")
+    } catch is AIError {}
+    MockAI.respond = nil
+
+    var settings = AIActionSettings()
+    precondition(settings.menu == [.polish, .explain, .translate], "默认只显示润色、解释、翻译")
+    settings.setEnabled(.custom(2), true)
+    precondition(settings.menu == [.polish, .explain, .translate], "没有提示词的自定义功能不显示")
+    settings.update(2) { $0.prompt = "总结 {{文本}}"; $0.name = "总结" }
+    settings.setEnabled(.polish, false)
+    for _ in 0..<5 { settings.move(.custom(2), by: -1) }
+    settings.move(.custom(2), by: -1)  // already first: no change
+    precondition(settings.menu == [.custom(2), .explain, .translate] && settings.title(of: .custom(2)) == "总结"
+                 && settings.title(of: .custom(0)) == "自定义 1", "顺序、开关与名称不对：\(settings.menu)")
+    let store = AIActionStore(databaseURL: directory.appendingPathComponent("actions.sqlite3"))
+    precondition(store.load() == AIActionSettings(), "未保存时应使用默认设置")
+    try store.save(settings)
+    precondition(AIActionStore(databaseURL: directory.appendingPathComponent("actions.sqlite3")).load() == settings, "设置应持久化")
+    let legacy = try JSONEncoder().encode(settings)
+    var object = try JSONSerialization.jsonObject(with: legacy) as! [String: Any]
+    object["entries"] = Array((object["entries"] as! [Any]).prefix(2))
+    let repaired = try JSONDecoder().decode(AIActionSettings.self, from: JSONSerialization.data(withJSONObject: object)).normalized()
+    precondition(repaired.entries.count == AIMenuItem.all.count && repaired.isEnabled(.translate) && !repaired.isEnabled(.custom(4)),
+                 "缺项的设置应补齐默认值")
+}
+
+/// Masking hides code and credentials but leaves prose readable, and never refuses a request.
+private func checkProtectionLeniency() throws {
+    let prose = "做 A/B 测试和 CI/CD，完成 1/2，24/7 在线，I/O 慢；我的 iPhone、iPad 和 macOS、iOS 都用 iCloud；password: 请联系管理员"
+    let plain = try AITextProtection(fields: [prose])
+    precondition(plain.mask(prose) == prose, "斜杠短语、产品名和中文说明不应被当成代码或凭据：\(plain.mask(prose))")
+    let code = "调用 getValue 读取 src/app.ts、docs/a/b 和 user_id，token=abc123secret"
+    let technical = try AITextProtection(fields: [code])
+    let masked = technical.mask(code)
+    for hidden in ["getValue", "src/app.ts", "docs/a/b", "user_id", "abc123secret"] {
+        precondition(!masked.contains(hidden), "\(hidden) 应被遮盖")
+    }
+    precondition(technical.markerCount(in: masked) == 5 && masked.count < code.count + 5 * 14, "占位符应足够短")
+    // Typing pinyin right after a path, URL or identifier, or inside a code block, is neither refused nor masked.
+    for before in ["打开 src/app.ts", "见 https://example.test/x", "字段 user_id", "```swift\nlet a = 1\n", "let a = 1\n```\n正文"] {
+        let typed = try AITextProtection(fields: ["wenjian", before, ""], adjacent: [before, "wenjian", ""], typed: "wenjian")
+        precondition(typed.mask("wenjian", codeIdentifiers: false) == "wenjian", "紧接 \(before) 输入的拼音不应被遮盖")
+        precondition(!typed.mask(before).contains("let a") && !typed.mask(before).contains("app.ts"), "前文中的代码仍应遮盖")
+    }
+    // A placeholder is never cut in half when the context is clipped.
+    let long = try AITextProtection(fields: ["前文 https://example.test/long 后面"])
+    let context = long.mask("前文 https://example.test/long 后面")
+    for count in 1...context.count {
+        let head = AITextProtection.prefix(context, count), tail = AITextProtection.suffix(context, count)
+        precondition(head.contains("⟦") == head.contains("⟧") && tail.contains("⟦") == tail.contains("⟧"), "截断的上下文含半个占位符")
+    }
 }
 
 /// Transient failures are retried a bounded number of times, a rejected reply once with a stricter prompt,
@@ -760,6 +856,8 @@ private enum AICheck {
         let service = AIService(settings: settings, session: URLSession(configuration: urlConfig),
                                 throttle: AIRequestThrottle(limit: 1000), retryDelay: .milliseconds(1))
         try await checkRetries(settings: settings, session: URLSession(configuration: urlConfig))
+        try checkProtectionLeniency()
+        try await checkCustomActions(service, directory: directory)
         let spelling = "erqiehaiyaotianjiazhinenjiuchuo"
         let before = String(repeating: "旧", count: 257) + "输入法需求。"
         let after = "请复核。" + String(repeating: "后", count: 130)

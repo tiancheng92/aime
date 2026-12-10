@@ -45,7 +45,7 @@ final class BrowserRulesPane: NSView, NSTableViewDataSource, NSTableViewDelegate
         address.target = self
         address.action = #selector(saveAddress)
         let addressRow = SettingsLayout.row(title: "地址栏", subtitle: "聚焦浏览器地址栏输入网址或搜索时使用的默认模式。", control: address)
-        SettingsLayout.group("地址栏", symbol: "safari", in: column, rows: [addressRow], spacingAfter: 12)
+        SettingsLayout.group("地址栏", symbol: "safari.fill", tint: .systemBlue, in: column, rows: [addressRow], spacingAfter: 12)
 
         let hint = SettingsLayout.caption("按列表从上到下依次匹配，命中第一条规则即生效。")
         let scroll = NSScrollView()
@@ -95,7 +95,7 @@ final class BrowserRulesPane: NSView, NSTableViewDataSource, NSTableViewDelegate
         actions.alignment = .centerY
         actions.spacing = 6
         status.maximumNumberOfLines = 2
-        let (_, siteBox) = SettingsLayout.group("网站规则", symbol: "globe", in: column,
+        let (_, siteBox) = SettingsLayout.group("网站规则", symbol: "globe", tint: .systemGreen, in: column,
                                                 rows: [hint, tableContainer, editor, actions, status],
                                                 separated: false, spacingAfter: 12)
         siteBox.setContentHuggingPriority(.defaultLow, for: .vertical)
@@ -112,7 +112,7 @@ final class BrowserRulesPane: NSView, NSTableViewDataSource, NSTableViewDelegate
         accessSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let permissions = NSStackView(views: [accessLeading, accessSpacer, accessButtons])
         permissions.alignment = .centerY
-        SettingsLayout.group("辅助功能权限", symbol: "lock.shield", in: column, rows: [permissions], spacingAfter: 0)
+        SettingsLayout.group("辅助功能权限", symbol: "lock.shield.fill", tint: .systemOrange, in: column, rows: [permissions], spacingAfter: 0)
 
         column.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14).isActive = true
 

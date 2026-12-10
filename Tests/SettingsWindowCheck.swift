@@ -340,14 +340,23 @@ enum SettingsWindowCheck {
         SettingsWindow.shared.show()
         checkSingleWindow()
         let tabs = views(window.contentView!).compactMap { $0 as? NSTabView }.first!
-        precondition(tabs.tabViewItems.map(\.label) == ["输入", "拼音与词库", "按应用设置", "快捷键", "AI 服务", "MCP 接入", "使用统计"])
+        precondition(tabs.tabViewItems.map(\.label) == ["通用", "拼音", "词库", "按应用设置", "快捷键", "AI 服务", "AI 功能", "语音输入", "MCP 接入", "使用统计"])
+        precondition(window.toolbar == nil && window.contentLayoutRect.width >= 960, "设置窗口应改用侧边栏并放大")
 
         let oldButtons = ["AI 服务…", "拼音与词库…", "快捷键设置…"]
+        let fixedFrame = window.frame
         for item in tabs.tabViewItems {
             tabs.selectTabViewItem(item)
             window.contentView?.layoutSubtreeIfNeeded()
             checkSingleWindow()
             let page = views(item.view!)
+            precondition(SettingsWindow.shared.selectedSidebarTitle == item.label, "侧边栏未跟随选中页：\(item.label)")
+            precondition(window.frame.size == fixedFrame.size, "设置页「\(item.label)」内容过高，撑大了窗口：\(window.frame.size)")
+            for scroll in item.view!.subviews.compactMap({ $0 as? NSScrollView }) {
+                let document = scroll.documentView?.bounds.height ?? 0
+                precondition(document <= scroll.contentView.bounds.height + 1,
+                             "设置页「\(item.label)」需要滚动：内容 \(document)，可见 \(scroll.contentView.bounds.height)")
+            }
             for group in page.compactMap({ $0 as? NSBox }).filter({ $0.boxType == .custom }) {
                 for row in group.contentView?.subviews.compactMap({ $0 as? NSStackView }).first?.arrangedSubviews ?? [] {
                     precondition(group.bounds.contains(row.convert(row.bounds, to: group)), "设置分组没有容纳控件：\(item.label)")
@@ -356,8 +365,7 @@ enum SettingsWindowCheck {
             let buttons = page.compactMap { $0 as? NSButton }
             precondition(!buttons.contains { oldButtons.contains($0.title) }, "设置页仍有跳转到其他设置窗口的按钮")
             switch item.label {
-            case "输入":
-                precondition(window.toolbar?.selectedItemIdentifier?.rawValue == "输入")
+            case "通用":
                 let realToggle = buttons.first { $0.title == "登录后自动选用 AIME" }!
                 precondition(!realToggle.isEnabled, "测试可执行文件不应提供真实登录项注册")
                 precondition(page.compactMap { $0 as? NSTextField }.contains { $0.stringValue.contains("辅助功能") || $0.stringValue.contains("已授权") || $0.stringValue.contains("未授权") })
@@ -378,35 +386,18 @@ enum SettingsWindowCheck {
                     let saved = try lexicon.candidatePageSize()
                     precondition(saved == count)
                 }
-            case "拼音与词库":
-                let emoji = buttons.first { $0.title == "Emoji 词库" }!
-                precondition(emoji.isEnabled && emoji.state == .off)
-                for expected in [true, false] {
-                    emoji.performClick(nil)
-                    let saved = try lexicon.candidateSettings()
-                    precondition(saved.emojiEnabled == expected)
-                }
-                precondition(buttons.contains { $0.title.contains("导入") && $0.isEnabled })
+            case "拼音":
                 let groups = ["z/zh", "c/ch", "s/sh", "n/l", "f/h", "f/hu", "an/ang", "en/eng", "in/ing", "ian/iang", "uan/uang"]
                 precondition(PinyinLexicon.groups == groups)
-                let frame = window.frame
-                window.setContentSize(window.contentMinSize)
-                window.contentView?.layoutSubtreeIfNeeded()
                 let root = item.view!
-                let menus = buttons.compactMap { $0 as? NSPopUpButton }
-                let chooser = menus.first { $0.accessibilityLabel() == "系统词库" }!
-                let learningCount = page.compactMap { $0 as? NSTextField }.first { $0.accessibilityLabel() == "自动收词所需上屏次数" }!
-                let importer = buttons.first { $0.title.contains("导入") }!
-                let manager = buttons.first { $0.title == "管理词库…" }!
                 let naturalRank = buttons.first { $0.title == "允许高频模糊词置顶" }!
                 let neuralRerank = buttons.first { $0.title == "上下文神经重排" }!
                 let correctionHint = buttons.first { $0.title == "拼错时提示正确拼音" }!
-                for control in [chooser as NSView, emoji, correctionHint, neuralRerank, naturalRank, manager, importer, learningCount] {
+                let scheme = buttons.compactMap { $0 as? NSPopUpButton }.first { $0.accessibilityLabel() == "输入方案" }!
+                for control in [scheme as NSView, correctionHint, neuralRerank, naturalRank] {
                     let rect = control.convert(control.bounds, to: root)
-                    precondition(rect.width > 0 && rect.height > 0 && root.visibleRect.contains(rect), "最小窗口中的词库设置不可见")
+                    precondition(rect.width > 0 && rect.height > 0 && root.visibleRect.contains(rect), "拼音设置不可见")
                 }
-                precondition(chooser.accessibilityLabel() == "系统词库")
-                precondition(chooser.itemTitles == ["万象拼音（中英文词库）"] && chooser.indexOfSelectedItem == 0)
                 precondition(correctionHint.isEnabled && correctionHint.state == .on)
                 for expected in [false, true] {
                     correctionHint.performClick(nil)
@@ -425,44 +416,59 @@ enum SettingsWindowCheck {
                     let saved = try lexicon.candidateSettings()
                     precondition(saved.fuzzyNaturalRank == expected)
                 }
-                let scroll = page.compactMap { $0 as? NSScrollView }.first { $0.accessibilityLabel() == "专业词库" }!
-                let list = scroll.documentView!
-                let boxes = domains.map { domain in buttons.first { $0.identifier?.rawValue == "domain." + domain.rawValue }! }
-                var enabledDomains: Set<PinyinDomain> = []
-                let initialPosition = scroll.documentVisibleRect.origin
-                for (domain, box) in zip(domains, boxes) {
-                    box.scrollToVisible(box.bounds)
-                    let rect = box.convert(box.bounds, to: list)
-                    precondition(box.state == .off && box.isEnabled && box.title == domain.title &&
-                                 rect.width > 0 && rect.height > 0 && scroll.documentVisibleRect.contains(rect) &&
-                                 root.visibleRect.contains(box.convert(box.bounds, to: root)), "最小窗口无法滚动访问专业词库「\(domain.title)」")
-                    box.performClick(nil)
-                    enabledDomains.insert(domain)
-                    let saved = try lexicon.candidateSettings()
-                    precondition(saved == PinyinCandidateSettings(dictionary: .wanxiang, fuzzyMask: 5, domains: enabledDomains))
-                }
-                if list.bounds.height > scroll.documentVisibleRect.height {
-                    precondition(scroll.documentVisibleRect.origin != initialPosition, "领域列表未发生滚动")
-                }
-                let disabledBox = boxes[domains.firstIndex(of: disabledDomain)!]
-                disabledBox.scrollToVisible(disabledBox.bounds)
-                disabledBox.performClick(nil)
-                enabledDomains.remove(disabledDomain)
-                chooser.selectItem(withTitle: PinyinDictionary.wanxiang.title)
-                precondition(chooser.sendAction(chooser.action, to: chooser.target))
-                let afterChoose = try lexicon.candidateSettings()
-                precondition(afterChoose == PinyinCandidateSettings(dictionary: .wanxiang, fuzzyMask: 5, domains: enabledDomains),
-                             "选择系统词库后专业词库或模糊音设置有误")
                 for (index, group) in groups.enumerated() {
                     let box = buttons.first { $0.title == group }!
                     let rect = box.convert(box.bounds, to: root)
                     precondition(box.isEnabled && rect.width > 0 && rect.height > 0 && root.visibleRect.contains(rect),
-                                 "最小窗口中的模糊音选项不可见：\(group)")
+                                 "模糊音选项不可见：\(group)")
                     precondition(box.state == ([0, 2].contains(index) ? .on : .off), "旧开关或新组默认值有误")
                     box.performClick(nil)
                     let mask = try lexicon.fuzzyMask()
                     precondition(((mask >> index) & 1 == 1) == (box.state == .on), "设置未存入对应音组")
                 }
+            case "词库":
+                let fuzzyMask = try lexicon.fuzzyMask()
+                let emoji = buttons.first { $0.title == "Emoji 词库" }!
+                precondition(emoji.isEnabled && emoji.state == .off)
+                for expected in [true, false] {
+                    emoji.performClick(nil)
+                    let saved = try lexicon.candidateSettings()
+                    precondition(saved.emojiEnabled == expected)
+                }
+                precondition(buttons.contains { $0.title.contains("导入") && $0.isEnabled })
+                let root = item.view!
+                let menus = buttons.compactMap { $0 as? NSPopUpButton }
+                let chooser = menus.first { $0.accessibilityLabel() == "系统词库" }!
+                let learningCount = page.compactMap { $0 as? NSTextField }.first { $0.accessibilityLabel() == "自动收词所需上屏次数" }!
+                let importer = buttons.first { $0.title.contains("导入") }!
+                let manager = buttons.first { $0.title == "管理词库…" }!
+                for control in [chooser as NSView, emoji, manager, importer, learningCount] {
+                    let rect = control.convert(control.bounds, to: root)
+                    precondition(rect.width > 0 && rect.height > 0 && root.visibleRect.contains(rect), "词库设置不可见")
+                }
+                precondition(chooser.itemTitles == ["万象拼音（中英文词库）"] && chooser.indexOfSelectedItem == 0)
+                let boxes = domains.map { domain in buttons.first { $0.identifier?.rawValue == "domain." + domain.rawValue }! }
+                var enabledDomains: Set<PinyinDomain> = []
+                for (domain, box) in zip(domains, boxes) {
+                    let rect = box.convert(box.bounds, to: root)
+                    precondition(box.state == .off && box.isEnabled && box.title == domain.title &&
+                                 rect.width > 0 && rect.height > 0 && root.visibleRect.contains(rect),
+                                 "专业词库「\(domain.title)」未在页面中完整显示")
+                    box.performClick(nil)
+                    enabledDomains.insert(domain)
+                    let saved = try lexicon.candidateSettings()
+                    precondition(saved == PinyinCandidateSettings(dictionary: .wanxiang, fuzzyMask: fuzzyMask, domains: enabledDomains))
+                }
+                precondition(page.compactMap { $0 as? NSTextField }.contains { $0.stringValue == "已启用 \(domains.count) 个" },
+                             "专业词库未显示已启用数量")
+                let disabledBox = boxes[domains.firstIndex(of: disabledDomain)!]
+                disabledBox.performClick(nil)
+                enabledDomains.remove(disabledDomain)
+                chooser.selectItem(withTitle: PinyinDictionary.wanxiang.title)
+                precondition(chooser.sendAction(chooser.action, to: chooser.target))
+                let afterChoose = try lexicon.candidateSettings()
+                precondition(afterChoose == PinyinCandidateSettings(dictionary: .wanxiang, fuzzyMask: fuzzyMask, domains: enabledDomains),
+                             "选择系统词库后专业词库或模糊音设置有误")
                 let reopened = try PinyinLexicon(url: PinyinLexicon.settingsURL, domainDatabaseURL: catalog)
                 precondition(learningCount.stringValue == "3" && learningCount.isEditable)
                 for input in ["6", "0"] {
@@ -471,12 +477,15 @@ enum SettingsWindowCheck {
                     let saved = try reopened.learningThreshold()
                     precondition(saved == 6 && learningCount.stringValue == "6")
                 }
+                let groupCount = PinyinLexicon.groups.count
                 let settings = try reopened.candidateSettings()
                 let words = try reopened.words(for: "xingqiao", limit: 10)
                 precondition(settings.dictionary == .wanxiang && settings.domains == enabledDomains &&
-                             settings.fuzzyMask == ((1 << groups.count) - 1) ^ 5 && words.contains("星桥"))
-                window.setFrame(frame, display: false)
+                             settings.fuzzyMask == ((1 << groupCount) - 1) ^ 5 && words.contains("星桥"))
                 try checkPersonalLexiconPane(in: root, openButton: manager, window: window, store: reopened)
+            case "语音输入":
+                precondition(page.compactMap { $0 as? NSPopUpButton }.contains { $0.accessibilityLabel() == "听写识别来源" })
+                precondition(page.compactMap { $0 as? NSTextField }.contains { $0.stringValue.contains("按住快捷键") })
             case "按应用设置":
                 try checkAppRules(item.view as! AppRulesPane, in: window, store: lexicon)
             case "MCP 接入":
@@ -515,7 +524,7 @@ enum SettingsWindowCheck {
             case "使用统计":
                 let table = page.compactMap { $0 as? NSTableView }.first { $0.accessibilityLabel() == "每日使用统计" }!
                 precondition(table.numberOfRows >= 1 && table.tableColumns.map(\.title) == [
-                    "本地日期", "输入字数", "输入 token", "输出 token", "总 token", "用量不全"
+                    "本地日期", "输入字数", "AI 请求", "输入 token", "输出 token", "总 token", "费用"
                 ])
                 let stats = UsageStatistics(databaseURL: PinyinLexicon.settingsURL)
                 let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: Date())!
@@ -530,11 +539,11 @@ enum SettingsWindowCheck {
                 let cells = table.tableColumns.map { column in
                     (usage.tableView(table, viewFor: column, row: 0) as! NSTextField).stringValue
                 }
-                precondition(cells == ["今天 " + newest.day, String(newest.characters),
+                precondition(cells == ["今天 " + newest.day, String(newest.characters), String(newest.requests),
                                        newest.tokenText(newest.inputTokens, missing: newest.missingInput),
                                        newest.tokenText(newest.outputTokens, missing: newest.missingOutput),
                                        newest.tokenText(newest.totalTokens, missing: newest.missingTotal),
-                                       String(newest.incompleteRequests)])
+                                       newest.costText])
                 func metric(_ label: String) -> NSTextField {
                     page.compactMap { $0 as? NSTextField }.first { $0.accessibilityLabel() == label }!
                 }
@@ -553,10 +562,25 @@ enum SettingsWindowCheck {
                 table.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
                 precondition(serverRate.stringValue == "未知" && cost.stringValue == "未知")
                 stats.recordRequest(input: 8, output: 1, total: nil, cachedInput: 8, estimatedUSD: 0.003, at: yesterday)
+                stats.recordRequest(input: 4, output: 1, total: 5, estimatedCNY: 0.002, at: yesterday)
                 refresh.performClick(nil)
                 let historical = try stats.days()[1]
                 precondition(table.selectedRow == 1 && serverRate.stringValue == historical.serverCacheText &&
                              cost.stringValue == historical.costText && cost.stringValue.contains("$"))
+                // Two currencies on one day are shown on separate lines, in a taller row.
+                precondition(historical.costText.contains("\n") && !historical.costText.contains("+")
+                             && usage.tableView(table, heightOfRow: 1) > table.rowHeight, "多币种费用未分行显示")
+                let dayDetails = buttons.first { $0.accessibilityLabel() == "查看当天使用详情" }!
+                dayDetails.performClick(nil)
+                let detailText = views(usage.lastPopover!.contentViewController!.view).compactMap { ($0 as? NSTextField)?.stringValue }
+                precondition(detailText.contains { $0.hasPrefix("¥") } && detailText.contains { $0.hasPrefix("$") },
+                             "当天详情未分币种列出费用：\(detailText)")
+                usage.lastPopover?.close()
+                let helpButton = buttons.first { $0.accessibilityLabel() == "查看统计说明" }!
+                helpButton.performClick(nil)
+                precondition(views(usage.lastPopover!.contentViewController!.view).compactMap { $0 as? NSTextField }
+                    .contains { $0.stringValue.contains("≥") }, "统计说明未解释「≥」")
+                usage.lastPopover?.close()
                 let exportBtn = buttons.first { $0.accessibilityLabel() == "导出使用统计图片" }!
                 precondition(exportBtn.isEnabled)
                 let snapshot = usage.snapshotPNGData(scale: 1.0)
@@ -618,12 +642,11 @@ enum SettingsWindowCheck {
                     precondition(row.height > 0 && scroll.documentVisibleRect.contains(row),
                                  "键位不可见：button=\(row), visible=\(scroll.documentVisibleRect), document=\(list.bounds)")
                 }
-                first.scrollToVisible(first.bounds)
+                for button in buttons where button.accessibilityLabel()?.hasPrefix("更改") == true {
+                    checkVisible(button)
+                }
                 checkVisible(first)
-                let initial = scroll.documentVisibleRect
-                last.scrollToVisible(last.bounds)
                 checkVisible(last)
-                precondition(scroll.documentVisibleRect.origin.y != initial.origin.y, "未发生竖向滚动")
                 let original = last.title
                 last.performClick(nil)
                 precondition(last.title == "取消录入")
@@ -634,6 +657,36 @@ enum SettingsWindowCheck {
                 window.sendEvent(key)
                 precondition(last.title == original && ShortcutSettings.shared.label(for: .candidate(9)) == original,
                              "切页后快捷键录入仍在处理按键")
+            case "AI 功能":
+                let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: folder) }
+                let store = AIActionStore(databaseURL: folder.appendingPathComponent("actions.sqlite3"))
+                let pane = AIActionsPane(store: store)
+                let appView = item.view!
+                item.view = pane
+                defer { item.view = appView }
+                window.contentView?.layoutSubtreeIfNeeded()
+                func control(_ id: String) -> NSView? { views(pane).first { $0.identifier?.rawValue == id } }
+                let polish = control("action.polish") as! NSButton
+                precondition(polish.state == .on && (control("action.custom.0") as! NSButton).state == .off,
+                             "默认应开启润色、解释、翻译，自定义功能默认关闭")
+                polish.performClick(nil)
+                precondition(!store.load().isEnabled(.polish), "关闭润色应立即保存")
+                (control("edit.custom.1") as! NSButton).performClick(nil)
+                let name = control("customName") as! NSTextField
+                name.stringValue = "总结"
+                NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: name)
+                let prompt = control("customPrompt") as! NSTextView
+                window.makeFirstResponder(prompt)
+                prompt.insertText("用一句话总结 ", replacementRange: NSRange(location: 0, length: 0))
+                (control("insert.文本") as! NSButton).performClick(nil)
+                (control("action.custom.1") as! NSButton).performClick(nil)
+                (control("up.custom.1") as! NSButton).performClick(nil)
+                let saved = store.load()
+                precondition(saved.custom[1].prompt == "用一句话总结 {{文本}}" && saved.title(of: .custom(1)) == "总结"
+                             && saved.menu == [.explain, .translate, .custom(1)] && saved.entries[3].item == .custom(1),
+                             "自定义功能的名称、提示词、开关或顺序未保存：\(saved.menu)")
+                precondition((control("customSlot") as! NSPopUpButton).indexOfSelectedItem == 1, "编辑按钮未切换到对应功能")
             case "AI 服务":
                 let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                 defer { try? FileManager.default.removeItem(at: folder) }
@@ -649,7 +702,11 @@ enum SettingsWindowCheck {
                 defer { pane.setActive(false); item.view = appView }
                 pane.refresh()
                 pane.setActive(true)
-                let page = views(pane.view)
+                let speechItem = tabs.tabViewItems.first { $0.label == "语音输入" }!
+                let speechView = speechItem.view!
+                speechItem.view = pane.dictationView
+                defer { speechItem.view = speechView }
+                let page = views(pane.view) + views(pane.dictationView)
                 let buttons = page.compactMap { $0 as? NSButton }
                 let providers = page.compactMap { $0 as? NSTabView }.first!
                 let source = page.compactMap { $0 as? NSPopUpButton }.first { $0.accessibilityLabel() == "听写识别来源" }!
@@ -793,20 +850,20 @@ enum SettingsWindowCheck {
                 precondition(cloud.dictationRoute == .openRouter("vendor/transcriber") && routerKey == "fixture-openrouter")
                 precondition(cloud.deepSeek == deep.deepSeek && cloud.compatible.model == "test-compatible")
                 let help = page.compactMap { $0 as? NSTextField }.first { $0.stringValue.contains("发给 OpenRouter 的 vendor/transcriber") }!
-                let originalFrame = window.frame
-                window.setContentSize(window.contentMinSize)
-                window.contentView?.layoutSubtreeIfNeeded()
-                let scroll = page.compactMap { $0 as? NSScrollView }.first!
-                for control in [source as NSView, modelField, help] {
-                    control.scrollToVisible(control.bounds)
-                    let frame = control.convert(control.bounds, to: scroll.documentView)
-                    precondition(!frame.isEmpty && scroll.documentVisibleRect.insetBy(dx: -1, dy: -1).contains(frame),
-                                 "最小窗口可滚动访问听写设置")
-                }
-                let statusLabel = page.compactMap { $0 as? NSTextField }.first { $0.stringValue.contains("已自动保存") }!
+                let statusLabel = views(pane.view).compactMap { $0 as? NSTextField }.first { $0.stringValue.contains("已自动保存") }!
                 let statusRect = statusLabel.convert(statusLabel.bounds, to: item.view!)
                 precondition(!statusRect.isEmpty && item.view!.bounds.contains(statusRect), "自动保存状态栏应固定显示在底部")
-                window.setFrame(originalFrame, display: false)
+                tabs.selectTabViewItem(speechItem)
+                window.contentView?.layoutSubtreeIfNeeded()
+                let scroll = views(pane.dictationView).compactMap { $0 as? NSScrollView }.first!
+                for control in [source as NSView, modelField, help] {
+                    let frame = control.convert(control.bounds, to: scroll.documentView)
+                    precondition(!frame.isEmpty && scroll.documentVisibleRect.insetBy(dx: -1, dy: -1).contains(frame),
+                                 "语音输入页无需滚动即可看到听写设置")
+                }
+                let speechStatus = views(pane.dictationView).compactMap { $0 as? NSTextField }.first { $0.stringValue.contains("已自动保存") }
+                precondition(speechStatus != nil, "语音输入页应同步显示自动保存状态")
+                tabs.selectTabViewItem(item)
                 var invalid = cloud
                 invalid.openRouterDictationModel = "bad\r\nmodel"
                 precondition(invalid.dictationRoute == .apple)
@@ -830,10 +887,10 @@ enum SettingsWindowCheck {
         precondition(settingsWindows().isEmpty)
         SettingsWindow.shared.show()
         checkSingleWindow()
-        let input = tabs.tabViewItems.first { $0.label == "输入" }!
+        let input = tabs.tabViewItems.first { $0.label == "通用" }!
         let inputs = views(input.view!).compactMap { $0 as? NSPopUpButton }
         precondition(inputs.first { $0.accessibilityLabel() == "每页候选数" }?.selectedTag() == 4)
-        let pinyin = tabs.tabViewItems.first { $0.label == "拼音与词库" }!
+        let pinyin = tabs.tabViewItems.first { $0.label == "词库" }!
         tabs.selectTabViewItem(pinyin)
         let menus = views(pinyin.view!).compactMap { $0 as? NSPopUpButton }
         precondition(menus.first { $0.accessibilityLabel() == "系统词库" }?.titleOfSelectedItem == PinyinDictionary.wanxiang.title)

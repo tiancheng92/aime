@@ -759,8 +759,8 @@ private enum AIInteractionCheck {
         let typed = try inputCount()
         try expect(editor.string == "前。gongshi" && typed == beforeTyping + 7, "英文原文上屏的实际字数不符")
         let beforeMenu = InteractionModel.calls.count
-        func chords(_ display: EditorActionMenu.Display, canRestore: Bool = false) -> Set<String> {
-            Set(display.shortcuts(canRestore: canRestore).map { $0.0.chord })
+        func chords(_ display: EditorActionMenu.Display, numbers: [Int] = []) -> Set<String> {
+            Set(display.shortcuts(numbers: numbers).map { $0.0.chord })
         }
         let enter = ShortcutKey(kVK_Return, "↩")
         let escape = ShortcutKey(kVK_Escape, "Esc")
@@ -768,9 +768,9 @@ private enum AIInteractionCheck {
             ShortcutKey.chord(code: $0, modifiers: [])
         }
         let menuChords = Set([escape.chord] + menuNumbers)
-        let restore = ShortcutKey.chord(code: kVK_ANSI_5, modifiers: [])
+        let restore = ShortcutKey.chord(code: kVK_ANSI_0, modifiers: [])
         let translation = AITranslation(from: "英语", to: "简体中文", text: "测试")
-        try expect(chords(.menu) == menuChords && chords(.menu, canRestore: true) == menuChords.union([restore]),
+        try expect(chords(.menu, numbers: [1, 2, 3, 4]) == menuChords && chords(.menu, numbers: [0, 1, 2, 3, 4]) == menuChords.union([restore]),
                    "动作菜单未按可见项注册数字快捷键")
         try expect(chords(.closed).isEmpty && chords(.waiting) == [escape.chord] && chords(.message) == [escape.chord] &&
                    chords(.explanation("说明")) == [enter.chord, escape.chord] &&
@@ -796,6 +796,34 @@ private enum AIInteractionCheck {
         try await checkDelayedWrite("working hours", expectedDocument: "前。working hours", trigger: confirm)
         let afterRewrites = try inputCount()
         try expect(editor.string == "前。working hours" && afterRewrites == typed, "转换、换词或确认翻译重复统计了已输入字符")
+
+        // The user's order and visibility: 润色 hidden, a custom action moved first and numbered from 2.
+        let actionStore = AIActionStore(databaseURL: db)
+        var actionSettings = AIActionSettings()
+        actionSettings.setEnabled(.polish, false)
+        actionSettings.setEnabled(.custom(0), true)
+        actionSettings.update(0) { $0.name = "总结"; $0.prompt = "用一句话总结 {{文本}}" }
+        for _ in 0..<3 { actionSettings.move(.custom(0), by: -1) }
+        try actionStore.save(actionSettings)
+        let customText = "今天发布了新版本。"
+        setText(customText, NSRange(location: 2, length: 0))
+        openMenu()
+        let titles = descendants(panel!.contentView!).compactMap { ($0 as? NSButton)?.accessibilityLabel() }
+        try expect(menuButton("1 转换") != nil && menuButton("2 总结") != nil && menuButton("3 解释") != nil
+                   && menuButton("4 翻译") != nil && !titles.contains { $0.contains("润色") },
+                   "动作菜单未按用户顺序编号，或未隐藏关闭的功能：\(titles)")
+        let beforeCustom = InteractionModel.calls.count
+        key(kVK_ANSI_2, "2")
+        try await wait("自定义功能未显示结果") { InteractionModel.calls.count == beforeCustom + 1 && detail.contains("回复") }
+        try expect(InteractionModel.calls.last!.user == "用一句话总结 <文本>" + customText + "</文本>" && editor.string == customText,
+                   "自定义功能的请求不对，或显示模式改写了原文")
+        cancel()
+        actionSettings.update(0) { $0.output = .replace }
+        try actionStore.save(actionSettings)
+        openMenu()
+        key(kVK_ANSI_2, "2")
+        try await wait("替换模式未写回结果") { editor.string.hasPrefix("回复") }
+        try actionStore.save(AIActionSettings())
         setText("LGTM", NSRange(location: 0, length: 4))
         key(kVK_ANSI_E, "e", .option)
         try expect(editor.composition.inputMode == .english, "试打编辑器未切入英文模式")
@@ -910,7 +938,8 @@ private enum AIInteractionCheck {
         convertGesture()
         try expect(InteractionModel.calls.count == exhaustedCount, "已知耗尽后再次发起请求")
         openMenu()
-        key(kVK_ANSI_5, "5")
+        try expect(menuButton("0 恢复原文（⌥Esc）") != nil && menuButton("1 转换") != nil, "恢复原文应固定为 0、转换固定为 1")
+        key(kVK_ANSI_0, "0")
         try expect(editor.string == prefix + "gongshi" && InteractionModel.calls.count == exhaustedCount, "多轮换词后本地恢复原文失败")
 
         for _ in 0..<3 {
