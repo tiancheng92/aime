@@ -211,15 +211,15 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate {
         Section(title: "通用", symbol: "gearshape.fill", color: .systemGray,
                 summary: "候选框的显示方式、登录后自动选用 AIME，以及需要的系统权限。", group: "输入"),
         Section(title: "拼音", symbol: "keyboard.fill", color: .systemBlue,
-                summary: "选择全拼或双拼；分不清平翘舌、前后鼻音时，可以打开模糊音。", group: "输入"),
+                summary: "选择输入方案，调整整句建议、智能纠错、上屏预测和模糊音。", group: "输入"),
         Section(title: "词库", symbol: "character.book.closed.fill", color: .systemOrange,
                 summary: "决定能打出哪些词：基础词库、行业术语，以及你自己的常用词。", group: "输入"),
         Section(title: "按应用设置", symbol: "macwindow", color: .systemGreen,
-                summary: "让不同的应用或网站默认使用中文或英文，切换过去时不用再手动切换。", group: "输入"),
+                summary: "为应用、浏览器地址栏或指定网站选择默认的中英文输入模式。", group: "输入"),
         Section(title: "快捷键", symbol: "command", color: .systemIndigo,
                 summary: "修改切换中英文、选词、AI 动作和语音输入用到的按键。", group: "输入"),
         Section(title: "AI 服务", symbol: "sparkles", color: .systemPurple,
-                summary: "连接一个大模型服务。连好后，打字时会给出整句建议，也能使用润色、翻译等 AI 功能。", group: "AI"),
+                summary: "连接云端模型，设置整句建议的云端触发方式、润色和翻译服务。", group: "AI"),
         Section(title: "AI 功能", symbol: "wand.and.stars", color: .systemPink,
                 summary: "安排动作菜单里出现哪些功能、按什么顺序，也可以自己写提示词添加新功能。", group: "AI"),
         Section(title: "语音输入", symbol: "mic.fill", color: .systemRed,
@@ -254,6 +254,7 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate {
 
     private override init() {
         super.init()
+        pinyin.didChangeSentenceMode = { [weak ai] in ai?.refresh() }
         window.title = "AIME 设置"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
@@ -529,7 +530,7 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate {
             })
         }
         SettingsLayout.group("按数字选词", symbol: "number", tint: .systemTeal, in: right, rows: [
-            SettingsLayout.caption("候选框里每个词前面有编号 1–9，按下面对应的键即可选中。"), grid
+            SettingsLayout.caption("以下按键用于普通拼音候选。联想词只按高亮行编号 1–9 上屏。"), grid
         ], separated: false, rowSpacing: 11)
         return page
     }
@@ -565,10 +566,10 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate {
     private static func shortcutDetail(_ action: ShortcutAction) -> String? {
         switch action {
         case .toggleEnglish: return "在中文与英文之间切换"
-        case .commit: return "输入排在第一位的候选"
+        case .commit: return "确认当前高亮的拼音候选词"
         case .acceptSuggestion: return "采用 AI 给出的整句建议"
         case .insertRaw: return "不转换，直接输入打出的字母"
-        case .cancel: return "清空正在输入的拼音"
+        case .cancel: return "收起展开的候选，或取消拼音、关闭预测"
         case .previousPage: return "往回翻，或收起更多候选"
         case .nextPage: return "展开更多候选，或往后翻"
         case .candidate: return nil
@@ -603,6 +604,7 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate {
         if tabViewItem?.view === usage { usage.reload() }
         if tabViewItem?.view === mcp { mcp.refresh() }
         if tabViewItem?.view === actions { actions.refresh() }
+        pinyin.refreshShortcutHints()
         ai.setActive(tabViewItem?.view === ai.view || tabViewItem?.view === ai.dictationView)
         if window.capture != nil { resetRecording() }
     }

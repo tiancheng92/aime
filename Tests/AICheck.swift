@@ -403,6 +403,22 @@ private func checkPersonalConversion(_ service: AIService, settings: AISettings)
     let clippedResult = try await convert("nihao", before: "api_key=" + secret + "； https://example.test/?sig=" + signature + "。",
                                           after: "后文 " + clipped[0], excluding: Array(clipped.suffix(2)))
     precondition(clippedResult.map(\.text) == ["你好"])
+    let configuration = #"""
+        {"password":"first987\"last654","label":"可见"}
+        DB_PASSWORD=dbfixture42; OPENAI_API_KEY='api\'fixture73'，保留正文
+        AWS_SECRET_ACCESS_KEY=cloudfixture89
+        """#
+    let tail = " password=\"" + String(repeating: "tail987", count: 40) + "\""
+    MockAI.respond = { user in
+        for fragment in ["first987", "last654", "dbfixture42", "fixture73", "cloudfixture89", "tail987"] {
+            precondition(!user.contains(fragment), "含转义、环境变量前缀或被截断的凭据进入了请求")
+        }
+        let text = fields(user)["text"] as! String
+        precondition(text.contains(#","label":"可见""#) && text.contains("; ") && text.contains("，保留正文"))
+        return json(["segments": pieces(text)])
+    }
+    let roundTrip = try await convert(configuration, after: String(tail.prefix(256)))
+    precondition(roundTrip.first?.text == configuration, "受保护的配置须逐字还原")
     let literal = "⟦PAAAA-BBBB:0⟧"
     let repeated = literal + " 与 " + literal
     MockAI.respond = { user in
@@ -531,6 +547,23 @@ private func checkCustomActions(_ service: AIService, directory: URL) async thro
         _ = try await service.custom(action, text: text, before: "", after: "")
         preconditionFailure("替换模式丢失占位符时应保留原文")
     } catch is AIError {}
+    MockAI.respond = { user in
+        let range = user.range(of: #"⟦P[^⟧]+⟧"#, options: .regularExpression)!
+        let marker = String(user[range])
+        return "查看 " + marker + "，再次查看 " + marker
+    }
+    do {
+        _ = try await service.custom(action, text: "查看 https://example.test/one")
+        preconditionFailure("替换模式不应重复写回同一个受保护片段")
+    } catch is AIError {}
+    MockAI.respond = { user in
+        let markers = try! NSRegularExpression(pattern: #"⟦P[^⟧]+⟧"#)
+            .matches(in: user, range: NSRange(user.startIndex..., in: user))
+            .map { (user as NSString).substring(with: $0.range) }
+        return markers.reversed().joined(separator: " 和 ")
+    }
+    let reordered = try await service.custom(action, text: "https://a.test/path 和 https://b.test/path")
+    precondition(reordered == "https://b.test/path 和 https://a.test/path", "改写时应允许调整受保护片段的顺序")
     let instruction = try MockAI.fields().instruction
     precondition(instruction.contains("结果会直接替换原文") && instruction.contains("无论用户消息对输出格式提出什么要求"),
                  "替换模式应由系统提示词锁定返回格式")

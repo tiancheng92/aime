@@ -1,8 +1,8 @@
-"""Convert Zhiyi zhen-feather-1127 word-choice reranker into CoreML + compact runtime tables."""
+"""Convert Zhiyi zhen-feather-1206 word choice and sentence / next-word decoder into CoreML + compact runtime tables."""
 
 from pathlib import Path
 import json
-import math
+import os
 import struct
 import subprocess
 import sys
@@ -62,17 +62,15 @@ def lookup_pq16(codes: np.ndarray, codebooks: np.ndarray, row: int) -> np.ndarra
 
 def compute_ngram_features(
     input_ids: list[int],
-    unit_ids: list[int],
     marker_pos: list[int],
     idmap: np.ndarray,
     codes: np.ndarray,
     codebooks: np.ndarray,
     seq_len: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Compute tok_ng, slot_ng, cand_mask, full_mask, sliding_mask for padded length seq_len."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute token n-grams, candidate markers and both attention masks."""
     real_len = len(input_ids)
     tok_ng = np.zeros((1, seq_len, 128), dtype=np.float32)
-    slot_ng = np.zeros((1, seq_len, 128), dtype=np.float32)
     cand_mask = np.zeros((1, seq_len), dtype=np.float32)
 
     # First <eos> (1) ends the leading context block: positions 0..n-1.
@@ -113,26 +111,7 @@ def compute_ngram_features(
             tok_ng[0, p, :64] = lookup_pq16(codes, codebooks, r2)
             tok_ng[0, p, 64:] = lookup_pq16(codes, codebooks, r3)
 
-    # 3. Slot keys: every position with unit_id > 0
-    for p in range(real_len):
-        u = unit_ids[p]
-        if u <= 0:
-            continue
-        prev_u = unit_ids[p - 1] if p >= 1 and unit_ids[p - 1] > 0 else 0
-        prev2_u = unit_ids[p - 2] if prev_u > 0 and p >= 2 and unit_ids[p - 2] > 0 else 0
-        if prev_u > 0:
-            bi = hash_ngram(5, (prev_u, u))
-            if prev2_u > 0:
-                tri = hash_ngram(6, (prev2_u, prev_u, u))
-            else:
-                tri = hash_ngram(8, (c1, prev_u, u))
-        else:
-            bi = hash_ngram(7, (c1, u))
-            tri = hash_ngram(9, (c2, c1, u))
-        slot_ng[0, p, :64] = lookup_pq16(codes, codebooks, bi)
-        slot_ng[0, p, 64:] = lookup_pq16(codes, codebooks, tri)
-
-    # 4. Attention masks: prefix mask + padding (+ sliding window)
+    # 3. Attention masks: prefix mask + padding (+ sliding window)
     full_mask = np.full((1, 1, seq_len, seq_len), MASK_FILL, dtype=np.float32)
     sliding_mask = np.full((1, 1, seq_len, seq_len), MASK_FILL, dtype=np.float32)
     for i in range(real_len):
@@ -146,7 +125,7 @@ def compute_ngram_features(
         full_mask[0, 0, i, 0] = 0.0
         sliding_mask[0, 0, i, 0] = 0.0
 
-    return tok_ng, slot_ng, cand_mask, full_mask, sliding_mask
+    return tok_ng, cand_mask, full_mask, sliding_mask
 
 
 class NoBiasLayerNorm(nn.Module):
@@ -249,10 +228,6 @@ class ZhiyiWordChoice(nn.Module):
             self.ng_proj.weight.data.copy_(torch.from_numpy(f.get_tensor("ng_proj.weight").astype(np.float32)))
             self.ng_proj.bias.data.copy_(torch.from_numpy(f.get_tensor("ng_proj.bias").astype(np.float32)))
 
-            self.ng_sproj = nn.Linear(128, 256, bias=True)
-            self.ng_sproj.weight.data.copy_(torch.from_numpy(f.get_tensor("ng_sproj.weight").astype(np.float32)))
-            self.ng_sproj.bias.data.copy_(torch.from_numpy(f.get_tensor("ng_sproj.bias").astype(np.float32)))
-
             self.emb_norm = NoBiasLayerNorm(256)
             self.emb_norm.weight.data.copy_(torch.from_numpy(f.get_tensor("encoder.embeddings.norm.weight").astype(np.float32)))
 
@@ -310,7 +285,6 @@ class ZhiyiWordChoice(nn.Module):
         unit_ids: torch.Tensor,      # (1, L) int32
         cand_mask: torch.Tensor,     # (1, L) float32
         tok_ng: torch.Tensor,        # (1, L, 128) float32
-        slot_ng: torch.Tensor,       # (1, L, 128) float32
         full_mask: torch.Tensor,     # (1, 1, L, L) float32
         sliding_mask: torch.Tensor,  # (1, 1, L, L) float32
         marker_pos: torch.Tensor,    # (1, M) int32
@@ -318,7 +292,8 @@ class ZhiyiWordChoice(nn.Module):
         seq_len = input_ids.shape[1]
         x = self.tok_emb(input_ids) + self.unit_emb(unit_ids)
         x = x + cand_mask.unsqueeze(-1) * self.cand_emb
-        x = x + self.ng_proj(tok_ng) + self.ng_sproj(slot_ng)
+        # The upstream reference projects the whole sequence, including zero rows (bias only).
+        x = x + self.ng_proj(tok_ng)
         x = self.emb_norm(x)
 
         cos = self.rope_cos[:, :, :seq_len, :]
@@ -332,7 +307,208 @@ class ZhiyiWordChoice(nn.Module):
         idx = marker_pos.reshape(-1)  # (M,)
         gathered = h0[0, idx, :]  # (M, 256)
         logits = self.scorer3(F.gelu(self.scorer1(self.scorer0(gathered)), approximate="none"))
-        return logits.reshape(1, -1)
+        return logits.reshape(1, -1), x
+
+
+
+# The encoder is already in ZhiyiReranker. Project its hidden states once per request;
+# only the single-token graph runs inside beam search (one row per active hypothesis).
+BEAM = 8
+PAST = 20
+
+
+def decoder_weights(src_dir: Path) -> dict[str, torch.Tensor]:
+    q4 = json.loads((src_dir / "config.json").read_text())["q4_0"]
+    with safe_open(str(src_dir / "model.safetensors"), framework="numpy") as f:
+        weights = {}
+        for key in f.keys():
+            if key.startswith("next.") or key == "type_emb.weight":
+                raw = f.get_tensor(key)
+                data = unpack_q4_0(raw, *q4[key]) if key in q4 else raw.astype(np.float32)
+                if not np.isfinite(data).all():
+                    raise ValueError(f"Non-finite weights: {key}")
+                weights[key.removeprefix("next.")] = torch.from_numpy(data)
+    return weights
+
+
+def layer(module, weights, prefix):
+    module.load_state_dict({k: weights[f"{prefix}.{k}"] for k in module.state_dict()})
+    return module
+
+
+class ZhiyiMemory(nn.Module):
+    def __init__(self, w):
+        super().__init__()
+        self.register_buffer("type0", w["type_emb.weight"][0])
+        self.mem_in = layer(nn.Sequential(nn.Linear(256, 384), nn.LayerNorm(384)), w, "mem_in")
+        self.mem_proj = layer(nn.Linear(64, 384), w, "mem_proj")
+        self.mem_norm = layer(nn.LayerNorm(384), w, "mem_norm")
+        self.register_buffer("mem_type", w["mem_type"])
+        self.slot_in = layer(nn.Linear(256, 384), w, "slot_in")
+        self.cross = nn.Linear(384, 4 * 2 * 384)
+        for name in ("weight", "bias"):
+            values = [w[f"layers.{i}.multihead_attn.in_proj_{name}"][384:] for i in range(4)]
+            getattr(self.cross, name).data.copy_(torch.cat(values))
+
+    def forward(self, hidden, extra):
+        mem = self.mem_in(hidden + self.type0)
+        rows = self.mem_norm(self.mem_proj(extra) + self.mem_type)
+        memory = torch.cat([mem, rows], dim=1)
+        cross = self.cross(memory).reshape(-1, 4, 2, 6, 64).permute(1, 2, 3, 0, 4)
+        return cross, self.slot_in(hidden)
+
+
+class ZhiyiStep(nn.Module):
+    def __init__(self, w, token_embedding, rows):
+        super().__init__()
+        self.register_buffer("starts", torch.stack([w["start"], w["start_word"], w["start_comp"]]))
+        self.register_buffer("pos", w["pos.weight"])
+        self.register_buffer("bias", w["bias"])
+        # Language-model rescoring uses every row; word and compose modes have distinct vocabularies.
+        mask = torch.zeros(3, 32000)
+        mask[1:] = MASK_FILL
+        mask[1, rows["zh"]] = 0
+        mask[2, rows["han"]] = 0
+        self.register_buffer("mask", mask)
+        self.tok_in = layer(nn.Linear(256, 384), w, "tok_in")
+        self.emb = token_embedding
+        self.blocks = nn.ModuleList([
+            layer(nn.TransformerDecoderLayer(384, 6, 1536, norm_first=True, batch_first=True), w, f"layers.{i}")
+            for i in range(4)
+        ])
+        self.out = layer(nn.Sequential(nn.LayerNorm(384), nn.Linear(384, 256)), w, "out")
+
+    def forward(self, prev, position, mode, first, slots, past, past_mask, cross, cross_mask):
+        x = self.tok_in(self.emb(prev)) * (1.0 - first) + self.starts[mode] * first
+        x = x + self.pos[position] + slots
+        present = []
+        for i, block in enumerate(self.blocks):
+            attn = block.self_attn
+            qkv = F.linear(block.norm1(x), attn.in_proj_weight, attn.in_proj_bias)
+            q, k, v = qkv[:, :384], qkv[:, 384:768], qkv[:, 768:]
+            present.append(torch.stack([k, v]))
+            q = q.reshape(BEAM, 6, 1, 64)
+            k = torch.cat([past[i, 0], k.unsqueeze(1)], 1).reshape(BEAM, PAST + 1, 6, 64)
+            v = torch.cat([past[i, 1], v.unsqueeze(1)], 1).reshape(BEAM, PAST + 1, 6, 64)
+            a = torch.matmul(q, k.permute(0, 2, 3, 1)) * 0.125 + past_mask
+            h = torch.matmul(a.softmax(-1), v.transpose(1, 2)).reshape(BEAM, 384)
+            x = x + attn.out_proj(h)
+
+            attn = block.multihead_attn
+            q = F.linear(block.norm2(x), attn.in_proj_weight[:384], attn.in_proj_bias[:384])
+            q = q.reshape(BEAM, 6, 64).transpose(0, 1)
+            a = torch.matmul(q, cross[i, 0].transpose(-1, -2)) * 0.125 + cross_mask
+            h = torch.matmul(a.softmax(-1), cross[i, 1]).transpose(0, 1).reshape(BEAM, 384)
+            x = x + attn.out_proj(h)
+            x = x + block.linear2(F.relu(block.linear1(block.norm3(x))))
+        logits = F.linear(self.out(x), self.emb.weight, self.bias) + self.mask[mode]
+        # Normalize before syllable filtering, as in the upstream beam search.
+        centered = logits - torch.amax(logits, dim=-1, keepdim=True)
+        logp = centered - torch.log(torch.exp(centered).sum(dim=-1, keepdim=True))
+        return logp, torch.stack(present)
+
+
+def quantize(model):
+    op = cto.OpLinearQuantizerConfig(mode="linear_symmetric", dtype="int8", weight_threshold=2048)
+    config = cto.OptimizationConfig(global_config=op)
+    # The padding embedding and unrestricted LM mask contain all-zero rows. Per-channel
+    # linear quantization would divide by a zero scale. Keep these two constants exact.
+    for name in ("unit_emb_weight_to_fp16", "mask_to_fp16"):
+        config.set_op_name(name, None)
+    return cto.linear_quantize_weights(model, config=config)
+
+
+def convert_decoder(src_dir, out_dir, token_embedding):
+    torch.manual_seed(1206)
+    weights = decoder_weights(src_dir)
+    memory = ZhiyiMemory(weights).eval()
+    rows = json.loads((src_dir / "next_rows.json").read_text())
+    if rows["tokens"] != list(range(32000)) or rows["end"] != 1 or rows["max_word_tokens"] != 6:
+        raise ValueError("Unexpected decoder vocabulary")
+    vocab = json.loads((src_dir / "tokenizer.json").read_text())["model"]["vocab"]
+    texts = [piece.replace("▁", "") for piece, _ in vocab]
+    rows["han"] = [1] + [i for i, s in enumerate(texts) if s and all("一" <= c <= "鿿" for c in s)]
+    if any(texts[i] != rows["text_zh"][i] for i in rows["zh"] if i != 1):
+        raise ValueError("Word and composition token text mismatch")
+    decoder = json.loads((src_dir / "unified_vocab.json").read_text())
+    allowed = {}
+    for char in decoder["chars"][:decoder["ml"]["old_chars"]]:
+        for reading in decoder["readings"][char]:
+            allowed.setdefault("f:" + reading, set()).add(char)
+            for j in range(1, len(reading) + 1):
+                allowed.setdefault("p:" + reading[:j], set()).add(char)
+    han = set(rows["han"][1:])
+    data = {
+        "prefix": decoder["context_prefix"], "zh": rows["zh"],
+        "texts": [s if i in han else "" for i, s in enumerate(texts)],
+        "allowed": {u: "".join(sorted(chars)) for u, chars in allowed.items()},
+    }
+    (out_dir / "zhiyi_decoder.json").write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+    step = ZhiyiStep(weights, token_embedding, rows).eval()
+    length = ct.RangeDim(lower_bound=8, upper_bound=MAX_SEQ_LEN, default=32)
+    mem_len = ct.RangeDim(lower_bound=12, upper_bound=MAX_SEQ_LEN + 4, default=36)
+    mem_inputs = {"hidden": (1, length, 256), "extra": (1, 4, 64)}
+    step_inputs = {
+        "prev": (BEAM,), "position": (1,), "mode": (1,), "first": (1,), "slots": (BEAM, 384),
+        "past": (4, 2, BEAM, PAST, 384), "past_mask": (1, 1, 1, PAST + 1),
+        "cross": (4, 2, 6, mem_len, 64), "cross_mask": (1, 1, mem_len),
+    }
+    for name, model, inputs, outputs in (
+        ("ZhiyiMemory", memory, mem_inputs, ["cross", "slots"]),
+        ("ZhiyiStep", step, step_inputs, ["logp", "present"]),
+    ):
+        tensors, samples = [], []
+        for key, shape in inputs.items():
+            integer = key in {"prev", "position", "mode"}
+            tensors.append(ct.TensorType(name=key, shape=shape, dtype=np.int32 if integer else np.float16))
+            dims = tuple(d.default if isinstance(d, ct.RangeDim) else d for d in shape)
+            samples.append(torch.zeros(dims, dtype=torch.int32) if integer else torch.randn(dims) * 0.25)
+        with torch.no_grad():
+            trace = torch.jit.trace(model, tuple(samples))
+            expected = model(*samples)
+        converted = ct.convert(
+            trace, convert_to="mlprogram", minimum_deployment_target=ct.target.macOS26,
+            compute_precision=ct.precision.FLOAT16, inputs=tensors,
+            outputs=[ct.TensorType(name=k, dtype=np.float16) for k in outputs],
+        )
+        converted = quantize(converted)
+        pkg_path = out_dir / (name + ".mlpackage")
+        converted.save(str(pkg_path))
+        feed = {k: a.numpy().astype(np.int32 if a.dtype == torch.int32 else np.float16) for k, a in zip(inputs, samples)}
+        got = converted.predict(feed)
+        for key, ref in zip(outputs, expected):
+            y = got[key].astype(np.float32)
+            if y.shape != tuple(ref.shape) or not np.isfinite(y).all():
+                raise ValueError(f"{name} invalid {key} output")
+            relative = np.linalg.norm(y - ref.numpy()) / np.linalg.norm(ref.numpy())
+            print(f"{name} {key} relative L2 error {relative:.4f}")
+            if relative > 0.12:
+                raise ValueError(f"{name} {key} differs from PyTorch")
+        compile_model(pkg_path, out_dir)
+
+
+def coreml_compiler() -> Path:
+    """coremlc ships only with Xcode; Command Line Tools may be the selected developer directory."""
+    candidates = []
+    for command in (["xcrun", "--find", "coremlc"], ["xcode-select", "-p"]):
+        found = subprocess.run(command, capture_output=True, text=True)
+        if found.returncode == 0 and found.stdout.strip():
+            path = Path(found.stdout.strip())
+            candidates.append(path if path.name == "coremlc" else path / "usr/bin/coremlc")
+    candidates += sorted(Path("/Applications").glob("Xcode*.app/Contents/Developer/usr/bin/coremlc"))
+    for path in candidates:
+        if path.is_file() and os.access(path, os.X_OK):
+            return path
+    raise SystemExit("Compiling CoreML models requires Xcode (coremlc was not found).")
+
+
+def compile_model(pkg_path, out_dir):
+    import shutil
+    compiled = out_dir / (pkg_path.stem + ".mlmodelc")
+    if compiled.exists():
+        shutil.rmtree(compiled)
+    subprocess.run([str(coreml_compiler()), "compile", str(pkg_path), str(out_dir)], check=True)
+    print("Compiled:", compiled)
 
 
 def export_runtime_tables(src_dir: Path, out_dir: Path) -> None:
@@ -377,6 +553,16 @@ def export_runtime_tables(src_dir: Path, out_dir: Path) -> None:
     )
 
 
+def check_scores(backend: str, cid: int, got: np.ndarray, want: np.ndarray) -> None:
+    if got.shape != want.shape or not np.isfinite(got).all() or not np.isfinite(want).all():
+        raise ValueError(f"{backend} case {cid}: invalid logits or unexpected shape")
+    max_diff = float(np.max(np.abs(got - want)))
+    print(f"  {backend} case {cid}: best={got.argmax()} expected={want.argmax()}, max|diff|={max_diff:.4f}")
+    # The upstream goldens precede Q4 embedding rounding and CoreML's INT8 weight compression.
+    if got.argmax() != want.argmax() or max_diff > 1.0:
+        raise ValueError(f"{backend} case {cid}: logits differ from upstream: {got} vs {want}")
+
+
 def verify_and_convert(src_dir: Path, out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     weights_path = src_dir / "model.safetensors"
@@ -388,48 +574,43 @@ def verify_and_convert(src_dir: Path, out_dir: Path) -> None:
         codebooks = f.get_tensor("ngram.codebooks")
 
     model = ZhiyiWordChoice(weights_path).eval()
+    if not np.isfinite(codebooks).all() or any(not torch.isfinite(t).all() for t in model.state_dict().values()):
+        raise ValueError("Non-finite word-choice weights or n-gram codebook")
 
     print("=== 1. Verifying PyTorch forward pass against upstream test_vectors.safetensors ===")
     with safe_open(str(tv_path), framework="numpy") as tv:
         cases = []
-        for cid in range(5):
+        # 1206 has 13 word-choice cases. next* and comp* exercise the separate decoder.
+        for cid in range(13):
             ids = tv.get_tensor(f"{cid}.input_ids").tolist()
             units = tv.get_tensor(f"{cid}.unit_ids").tolist()
             markers = tv.get_tensor(f"{cid}.marker_pos").tolist()
             want = tv.get_tensor(f"{cid}.logits").astype(np.float32)
             seq_len = min(b for b in SEQ_BUCKETS if b >= len(ids))
-            tok_ng, slot_ng, cand_mask, full_mask, sliding_mask = compute_ngram_features(
-                ids, units, markers, idmap, codes, codebooks, seq_len
+            tok_ng, cand_mask, full_mask, sliding_mask = compute_ngram_features(
+                ids, markers, idmap, codes, codebooks, seq_len
             )
             pad_ids = ids + [0] * (seq_len - len(ids))
             pad_units = units + [0] * (seq_len - len(units))
-            pad_markers = markers + [0] * (MAX_MARKERS - len(markers))
             with torch.no_grad():
                 got = model(
                     torch.tensor([pad_ids], dtype=torch.int32),
                     torch.tensor([pad_units], dtype=torch.int32),
                     torch.from_numpy(cand_mask),
                     torch.from_numpy(tok_ng),
-                    torch.from_numpy(slot_ng),
                     torch.from_numpy(full_mask),
                     torch.from_numpy(sliding_mask),
-                    torch.tensor([pad_markers], dtype=torch.int32),
-                ).numpy()[0, : len(markers)]
-            max_diff = float(np.max(np.abs(got - want)))
-            print(
-                f"  case {cid}: best got={int(np.argmax(got))} want={int(np.argmax(want))}, "
-                f"max|diff|={max_diff:.4f}, got={np.round(got, 3).tolist()}, want={np.round(want, 3).tolist()}"
-            )
-            assert int(np.argmax(got)) == int(np.argmax(want)), f"PyTorch mismatch on case {cid}"
-            cases.append((cid, len(markers), want, seq_len, pad_ids, pad_units, cand_mask, tok_ng, slot_ng, full_mask, sliding_mask, pad_markers))
+                    torch.tensor([markers], dtype=torch.int32),
+                )[0].numpy()[0]
+            check_scores("PyTorch", cid, got, want)
+            cases.append((cid, want, pad_ids, pad_units, cand_mask, tok_ng, full_mask, sliding_mask, markers))
 
-    print("\n=== 2. Tracing & converting to CoreML MLProgram (EnumeratedShapes + INT8 weight compression) ===")
+    print("\n=== 2. Tracing & converting to CoreML MLProgram (RangeDim + INT8 weight compression) ===")
     L = 64
     ex = (
         torch.zeros((1, L), dtype=torch.int32),
         torch.zeros((1, L), dtype=torch.int32),
         torch.zeros((1, L), dtype=torch.float32),
-        torch.zeros((1, L, 128), dtype=torch.float32),
         torch.zeros((1, L, 128), dtype=torch.float32),
         torch.zeros((1, 1, L, L), dtype=torch.float32),
         torch.zeros((1, 1, L, L), dtype=torch.float32),
@@ -443,24 +624,21 @@ def verify_and_convert(src_dir: Path, out_dir: Path) -> None:
     mlmodel = ct.convert(
         traced,
         convert_to="mlprogram",
-        minimum_deployment_target=ct.target.macOS14,
+        minimum_deployment_target=ct.target.macOS26,
         compute_precision=ct.precision.FLOAT16,
         inputs=[
             ct.TensorType(name="input_ids", shape=(1, seq_dim), dtype=np.int32),
             ct.TensorType(name="unit_ids", shape=(1, seq_dim), dtype=np.int32),
             ct.TensorType(name="cand_mask", shape=(1, seq_dim), dtype=np.float16),
             ct.TensorType(name="tok_ng", shape=(1, seq_dim, 128), dtype=np.float16),
-            ct.TensorType(name="slot_ng", shape=(1, seq_dim, 128), dtype=np.float16),
             ct.TensorType(name="full_mask", shape=(1, 1, seq_dim, seq_dim), dtype=np.float16),
             ct.TensorType(name="sliding_mask", shape=(1, 1, seq_dim, seq_dim), dtype=np.float16),
             ct.TensorType(name="marker_pos", shape=(1, MAX_MARKERS), dtype=np.int32),
         ],
-        outputs=[ct.TensorType(name="logits", dtype=np.float32)],
+        outputs=[ct.TensorType(name="logits", dtype=np.float32), ct.TensorType(name="hidden", dtype=np.float16)],
     )
 
-    op_config = cto.OpLinearQuantizerConfig(mode="linear_symmetric", dtype="int8", weight_threshold=2048)
-    quant_config = cto.OptimizationConfig(global_config=op_config)
-    mlmodel = cto.linear_quantize_weights(mlmodel, config=quant_config)
+    mlmodel = quantize(mlmodel)
 
     pkg_path = out_dir / "ZhiyiReranker.mlpackage"
     mlmodel.save(str(pkg_path))
@@ -468,25 +646,25 @@ def verify_and_convert(src_dir: Path, out_dir: Path) -> None:
 
     print("\n=== 3. Verifying CoreML model accuracy & speed on Apple Silicon ===")
     loaded = ct.models.MLModel(str(pkg_path), compute_units=ct.ComputeUnit.ALL)
-    times = []
-    for cid, mcount, want, seq_len, pad_ids, pad_units, cand_mask, tok_ng, slot_ng, full_mask, sliding_mask, pad_markers in cases:
+    for cid, want, pad_ids, pad_units, cand_mask, tok_ng, full_mask, sliding_mask, markers in cases:
         feed = {
             "input_ids": np.array([pad_ids], dtype=np.int32),
             "unit_ids": np.array([pad_units], dtype=np.int32),
             "cand_mask": cand_mask.astype(np.float16),
             "tok_ng": tok_ng.astype(np.float16),
-            "slot_ng": slot_ng.astype(np.float16),
             "full_mask": full_mask.astype(np.float16),
             "sliding_mask": sliding_mask.astype(np.float16),
-            "marker_pos": np.array([pad_markers], dtype=np.int32),
         }
-        out = loaded.predict(feed)["logits"][0, :mcount]
-        max_diff = float(np.max(np.abs(out - want)))
-        print(
-            f"  CoreML case {cid}: best got={int(np.argmax(out))} want={int(np.argmax(want))}, "
-            f"max|diff|={max_diff:.4f}, got={np.round(out, 3).tolist()}"
-        )
-        assert int(np.argmax(out)) == int(np.argmax(want)), f"CoreML mismatch on case {cid}"
+        # Some goldens contain 20 candidates. Split only the final gather, keeping all tokens and markers in attention.
+        scores = []
+        for start in range(0, len(markers), MAX_MARKERS):
+            group = markers[start : start + MAX_MARKERS]
+            feed["marker_pos"] = np.array([group + [0] * (MAX_MARKERS - len(group))], dtype=np.int32)
+            prediction = loaded.predict(feed)
+            if not np.isfinite(prediction["hidden"]).all():
+                raise ValueError(f"Non-finite encoder state for case {cid}")
+            scores.append(prediction["logits"][0, : len(group)])
+        check_scores("CoreML", cid, np.concatenate(scores), want)
 
     # Warmed latency benchmark across 64 and 192 buckets
     for bucket in (64, 128, 192):
@@ -495,7 +673,6 @@ def verify_and_convert(src_dir: Path, out_dir: Path) -> None:
             "unit_ids": np.zeros((1, bucket), dtype=np.int32),
             "cand_mask": np.zeros((1, bucket), dtype=np.float16),
             "tok_ng": np.zeros((1, bucket, 128), dtype=np.float16),
-            "slot_ng": np.zeros((1, bucket, 128), dtype=np.float16),
             "full_mask": np.zeros((1, 1, bucket, bucket), dtype=np.float16),
             "sliding_mask": np.zeros((1, 1, bucket, bucket), dtype=np.float16),
             "marker_pos": np.zeros((1, MAX_MARKERS), dtype=np.int32),
@@ -512,20 +689,8 @@ def verify_and_convert(src_dir: Path, out_dir: Path) -> None:
 
     print("\n=== 4. Exporting runtime tables & compiling .mlmodelc ===")
     export_runtime_tables(src_dir, out_dir)
-    compiled_dir = out_dir / "ZhiyiReranker.mlmodelc"
-    if compiled_dir.exists():
-        import shutil
-        shutil.rmtree(compiled_dir)
-    subprocess.run(
-        [
-            "/Applications/Xcode.app/Contents/Developer/usr/bin/coremlc",
-            "compile",
-            str(pkg_path),
-            str(out_dir),
-        ],
-        check=True,
-    )
-    print("Compiled:", compiled_dir)
+    compile_model(pkg_path, out_dir)
+    convert_decoder(src_dir, out_dir, model.tok_emb)
 
 
 if __name__ == "__main__":

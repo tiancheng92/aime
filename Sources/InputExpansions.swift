@@ -1,5 +1,6 @@
 import Foundation
 import os
+import Synchronization
 
 struct ExpandedCandidate: Equatable {
     let text: String
@@ -7,7 +8,7 @@ struct ExpandedCandidate: Equatable {
 }
 
 enum InputExpansions {
-    private static let readingCache = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
+    private static let readingCache = Mutex<[String: String]>([:])
 
     /// Returns a tone-marked Mandarin pinyin reading for a single CJK character (e.g. "森" -> "sēn").
     static func pinyinReading(for text: String) -> String? {

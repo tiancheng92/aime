@@ -1,5 +1,6 @@
 import Foundation
 import os
+import Synchronization
 
 /// A fresh, collision-free namespace per request. Only masked text crosses the network.
 final class AITextProtection: Sendable {
@@ -7,7 +8,7 @@ final class AITextProtection: Sendable {
     private let knownValues: [String]
     private let credentialsInRequest: [String]
     private let credentialWindows: Set<UInt64>
-    private let originals = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
+    private let originals = Mutex<[String: String]>([:])
     private static let marker = try! NSRegularExpression(pattern: #"⟦P[^⟧\r\n]*⟧|⟦P"#)
     private static let keyBlock = try! NSRegularExpression(pattern: #"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----[\s\S]*?-----END \1-----"#)
     private static let keyBoundary = try! NSRegularExpression(pattern: #"-----\s*(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?:-----|$)"#)
@@ -16,11 +17,18 @@ final class AITextProtection: Sendable {
     private static let identifier = try! NSRegularExpression(pattern: #"\b(?![ie][A-Z][a-z]+\b|[a-z]+OS\b)[a-z]+[A-Z][a-zA-Z0-9]*\b"#)
     private static let credentialToken = try! NSRegularExpression(pattern: #"[A-Za-z0-9_+/.~=%-]+"#)
     private static let fenceLine = try! NSRegularExpression(pattern: #"(?m)^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$"#)
-    private static let credentials = [
-        #"(?i)(?<![A-Za-z0-9_])(?:authorization\s*:\s*)?bearer[ \t]+([a-z0-9+/_.~=-]+)"#,
-        #"(?i)(?<![A-Za-z0-9_])(?:["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|private[_-]?key|secret(?:[_-]?key)?|password|passwd|client[_-]?secret)["']?[ \t]*[:=][ \t]*)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|((?:(?![,;)\]}"'，。；：、）】」』“”‘’])[^\s\p{Han}])+))"#,
-        #"(?<![A-Za-z0-9_])((?:sk-(?:proj-)?[a-zA-Z0-9_-]{12,}|gh[pousr]_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[a-zA-Z0-9-]{10,}|eyJ[a-zA-Z0-9_-]+\.eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+))"#
-    ].map { try! NSRegularExpression(pattern: $0) }
+    private static let credentials: [NSRegularExpression] = {
+        let name = #"(?:[a-z0-9_]*_)?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|private[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?|password|passwd|client[_-]?secret)"#
+        // Escaped quotes belong to the value. A clipped context may end before the closing quote.
+        let doubleQuoted = #""((?:[^"\\\r\n]|\\[^\r\n]?)+)"?"#
+        let singleQuoted = #"'((?:[^'\\\r\n]|\\[^\r\n]?)+)'?"#
+        let bare = #"([^\s\p{Han},;)\]}"'，。；：、）】」』“”‘’]+)"#
+        return [
+            #"(?i)(?<![A-Za-z0-9_])(?:authorization\s*:\s*)?bearer[ \t]+([a-z0-9+/_.~=-]+)"#,
+            #"(?i)(?<![a-z0-9_])["']?\#(name)["']?[ \t]*[:=][ \t]*(?:\#(doubleQuoted)|\#(singleQuoted)|\#(bare))"#,
+            #"(?<![A-Za-z0-9_])((?:sk-(?:proj-)?[a-zA-Z0-9_-]{12,}|gh[pousr]_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[a-zA-Z0-9-]{10,}|eyJ[a-zA-Z0-9_-]+\.eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+))"#
+        ].map { try! NSRegularExpression(pattern: $0) }
+    }()
     private static let fencedCode = try! NSRegularExpression(pattern: #"(?ms)^[ \t]{0,3}(`{3,}|~{3,})[^\r\n]*\R.*?(?:^[ \t]{0,3}\1[ \t]*(?=\r?$)|\z)"#)
     private static let inlineCode = try! NSRegularExpression(pattern: #"(`+)[^`\r\n]+?\1"#)
     private static let url = try! NSRegularExpression(pattern: #"(?i)(?<![A-Za-z0-9_])(?:https?|ftps?|sftp|ssh|postgres(?:ql)?|mysql|redis(?:s)?|mongodb(?:\+srv)?)://[^\s<>`"'，。！？；：、（）【】《》「」]+"#)

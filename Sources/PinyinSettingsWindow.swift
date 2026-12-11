@@ -35,6 +35,14 @@ final class PinyinSettingsPane: NSObject {
     private let pageSizeMenu = NSPopUpButton(frame: .zero, pullsDown: false)
     private lazy var emojiToggle = NSButton(checkboxWithTitle: "Emoji 词库", target: self, action: #selector(changeEmoji))
     private lazy var correctionHintToggle = NSButton(checkboxWithTitle: "拼错时提示正确拼音", target: self, action: #selector(changeCorrectionHint))
+    private lazy var correctionToggle = NSButton(checkboxWithTitle: "智能纠错", target: self, action: #selector(changePredictionSetting(_:)))
+    private let sentenceModeMenu = NSPopUpButton()
+    var didChangeSentenceMode: (() -> Void)?
+    private lazy var predictionToggle = NSButton(checkboxWithTitle: "上屏预测", target: self, action: #selector(changePredictionSetting(_:)))
+    private lazy var continuationToggle = NSButton(checkboxWithTitle: "连续预测", target: self, action: #selector(changePredictionSetting(_:)))
+    private let predictionCountMenu = NSPopUpButton()
+    private let predictionHint = SettingsLayout.caption("")
+    private lazy var clearHabitsButton = NSButton(title: "清除…", target: self, action: #selector(clearPredictionHabits))
     private lazy var neuralRerankToggle = NSButton(checkboxWithTitle: "上下文神经重排", target: self, action: #selector(changeNeuralRerank))
     private let learningCount = NSTextField(string: "3")
     private var savedDictionary = PinyinDictionary.wanxiang
@@ -138,7 +146,7 @@ final class PinyinSettingsPane: NSObject {
 
         let guide: [(String, String, NSColor, String)] = [
             ("keyboard.fill", "打字", .systemBlue, "直接输入拼音，按空格或数字键选词；按中英文切换键可随时切到英文。"),
-            ("sparkles", "AI 整句建议", .systemPurple, "在「AI 服务」连好模型后，打字时候选框会多出一条 AI 给的整句建议，按 Tab（默认）采用。"),
+            ("sparkles", "整句建议", .systemPurple, "在「拼音」里选择本机或云端建议。打拼音时，按 Tab（默认）采用整句。"),
             ("wand.and.stars", "动作菜单", .systemPink, "选中一段文字后按动作菜单快捷键，可以一键润色、解释或翻译。"),
             ("mic.fill", "语音输入", .systemRed, "按住听写快捷键（默认地球键）说话，松开就把语音转成文字。")
         ]
@@ -169,17 +177,41 @@ final class PinyinSettingsPane: NSObject {
         schemeMenu.target = self
         schemeMenu.action = #selector(changeScheme)
         schemeMenu.toolTip = "双拼与全拼共用系统词库、用户词频和个人词库。双拼下 V/U 快捷输入与日期缩写自动关闭，按键顺序打反（如小鹤 inhc）会自动纠正。"
-        let schemeRow = SettingsLayout.row(title: "输入方案",
-                                           subtitle: "全拼：按完整拼音输入，最容易上手。双拼：每个字只按两个键，更快但需要记键位。切换后词库和打字习惯都保留。",
-                                           control: schemeMenu)
-        SettingsLayout.group("输入方案", symbol: "character.cursor.ibeam", tint: .systemBlue, in: content, rows: [schemeRow])
+        let (left, right) = SettingsLayout.columns(in: content)
+        let schemeRow = SettingsLayout.row(title: "输入方案", control: schemeMenu)
+        sentenceModeMenu.setAccessibilityLabel("整句建议")
+        sentenceModeMenu.addItems(withTitles: SentenceMode.allCases.map(\.title))
+        sentenceModeMenu.target = self
+        sentenceModeMenu.action = #selector(changeSentenceMode)
+        let sentenceRow = SettingsLayout.row(title: "整句建议", control: sentenceModeMenu)
+        let sentenceHint = SettingsLayout.caption("只转换当前拼音。「本机优先」自动在本机转换，可手动请求云端。「云端优先」仅在云端请求（含重试）失败后采用本机结果。")
+        SettingsLayout.group("拼音与整句", symbol: "character.cursor.ibeam", tint: .systemBlue, in: left,
+                             rows: [schemeRow, sentenceRow, sentenceHint], separated: false, rowSpacing: 9)
 
         neuralRerankToggle.toolTip = "使用内置知意 CoreML 模型结合光标前文实时优化候选顺序，完全离线运行于 Apple 神经网络引擎。"
-        let rerankRow = SettingsLayout.toggleRow(neuralRerankToggle,
-                                                 detail: "根据你前面写的内容，把更合适的词排到前面。完全在本机运行，不联网。")
-        let correctionRow = SettingsLayout.toggleRow(correctionHintToggle,
-                                                     detail: "打错或按错键时，候选词旁边会标出正确读音，例如「角色 jué sè」，顺便纠正读音。")
-        SettingsLayout.group("候选更聪明", symbol: "brain.head.profile", tint: .systemPurple, in: content, rows: [rerankRow, correctionRow])
+        let rerankRow = SettingsLayout.toggleRow(neuralRerankToggle, detail: "根据前文在本机优化候选顺序。")
+        let correctionRow = SettingsLayout.toggleRow(correctionToggle, detail: "拼音打错时，在本机尝试纠正并推荐候选。")
+        let hintRow = SettingsLayout.toggleRow(correctionHintToggle, detail: "在候选词旁标出读音，例如「角色 jué sè」。")
+        SettingsLayout.group("候选与纠错", symbol: "brain.head.profile", tint: .systemPurple, in: left,
+                             rows: [rerankRow, correctionRow, hintRow], separated: false, rowSpacing: 10)
+
+        predictionCountMenu.setAccessibilityLabel("预测数量")
+        for count in PinyinCandidateSettings.predictionCounts {
+            predictionCountMenu.addItem(withTitle: String(count))
+            predictionCountMenu.lastItem?.tag = count
+        }
+        predictionCountMenu.target = self
+        predictionCountMenu.action = #selector(changePredictionSetting(_:))
+        let predictionRow = SettingsLayout.toggleRow(predictionToggle, detail: "所有应用的中文模式都可使用。选词上屏后，本机会预测下一个词。")
+        let countRow = SettingsLayout.row(title: "预测数量", subtitle: "最多显示几个，默认 3 个。没把握的词不会凑数。", control: predictionCountMenu)
+        let continuationRow = SettingsLayout.toggleRow(continuationToggle, detail: "接受预测词后，继续提示下一个词。")
+        clearHabitsButton.setAccessibilityLabel("清除预测习惯")
+        let habitsRow = SettingsLayout.row(title: "预测习惯",
+                                           subtitle: "记住你选过的预测和常接着打的词，下次优先显示。只保存在本机。",
+                                           control: clearHabitsButton)
+        refreshShortcutHints()
+        SettingsLayout.group("上屏预测", symbol: "text.bubble.fill", tint: .systemTeal, in: right,
+                             rows: [predictionRow, countRow, continuationRow, habitsRow, predictionHint], rowSpacing: 9)
 
         let options = NSGridView()
         options.columnSpacing = 22
@@ -361,14 +393,28 @@ final class PinyinSettingsPane: NSObject {
         }
     }
 
+    /// The grid keys follow the page shortcuts chosen under 快捷键.
+    func refreshShortcutHints() {
+        let shortcuts = ShortcutSettings.shared
+        let next = shortcuts.label(for: .nextPage), previous = shortcuts.label(for: .previousPage)
+        predictionHint.stringValue = "每行最多显示「通用」中的「每页候选数」。按 \(next) 展开或下移，展开后按 \(previous) 上移或在首行收起。"
+            + "按高亮行编号或点击选词。Esc 关闭，空格、方向键和其他按键正常输入。"
+    }
+
     func refresh() {
         refreshSystemIntegration()
+        refreshShortcutHints()
+        refreshSentenceMode()
         do {
             let connection = try store ?? PinyinLexicon(url: PinyinLexicon.settingsURL)
             let settings = try connection.candidateSettings()
             pageSizeMenu.selectItem(withTag: settings.pageSize)
             emojiToggle.state = settings.emojiEnabled ? .on : .off
             correctionHintToggle.state = settings.pinyinCorrectionHintEnabled ? .on : .off
+            correctionToggle.state = settings.offlineCorrectionEnabled ? .on : .off
+            predictionToggle.state = settings.predictionEnabled ? .on : .off
+            predictionCountMenu.selectItem(withTag: settings.predictionCount)
+            continuationToggle.state = settings.continuousPredictionEnabled ? .on : .off
             neuralRerankToggle.state = settings.neuralRerankEnabled ? .on : .off
             learningCount.stringValue = String(try connection.learningThreshold())
             store = connection
@@ -395,6 +441,9 @@ final class PinyinSettingsPane: NSObject {
         pageSizeMenu.isEnabled = store != nil
         emojiToggle.isEnabled = store != nil
         correctionHintToggle.isEnabled = store != nil
+        correctionToggle.isEnabled = store != nil
+        predictionToggle.isEnabled = store != nil
+        updatePredictionControls()
         neuralRerankToggle.isEnabled = store != nil
         fuzzyNaturalToggle.isEnabled = store != nil
         learningCount.isEnabled = store != nil
@@ -536,6 +585,79 @@ final class PinyinSettingsPane: NSObject {
         do {
             try store.setPinyinCorrectionHintEnabled(correctionHintToggle.state == .on)
             if !busy && pendingPreview == nil { messageText = "已保存拼错提示正确拼音设置。" }
+        } catch {
+            refresh()
+            messageText = error.localizedDescription
+        }
+    }
+
+    private func refreshSentenceMode() {
+        do {
+            sentenceModeMenu.selectItem(withTitle: try AISettings.shared.configuration().sentenceMode.title)
+            sentenceModeMenu.isEnabled = true
+        } catch {
+            sentenceModeMenu.isEnabled = false
+            messageText = error.localizedDescription
+        }
+    }
+
+    @objc private func changeSentenceMode() {
+        guard let mode = SentenceMode.allCases.first(where: { $0.title == sentenceModeMenu.titleOfSelectedItem }) else { return }
+        do {
+            let original = try AISettings.shared.configuration()
+            var updated = original
+            updated.sentenceMode = mode
+            try AISettings.shared.save(updated, replacing: original, keys: [:])
+            didChangeSentenceMode?()
+            messageText = mode.usesCloudForAutomaticSuggestions && !updated.isConfigured
+                ? "已选择「\(mode.title)」，请在「AI 服务」中配置模型。" : "整句建议已设为「\(mode.title)」。"
+        } catch {
+            refreshSentenceMode()
+            messageText = error.localizedDescription
+        }
+    }
+
+    private func updatePredictionControls() {
+        for control in [predictionCountMenu, continuationToggle] {
+            control.isEnabled = store != nil && predictionToggle.state == .on
+        }
+        let habits = (try? store?.predictionHabitCount()) ?? 0
+        clearHabitsButton.title = habits > 0 ? "清除 \(habits) 条…" : "清除…"
+        clearHabitsButton.isEnabled = store != nil && habits > 0
+    }
+
+    @objc private func clearPredictionHabits() {
+        // The button lives on the pinyin page; `inputView` is not in the window while that page is shown.
+        guard let store, let window = clearHabitsButton.window, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "清除预测习惯？"
+        alert.informativeText = "已学习的下一词会被删除，预测恢复为只使用本机模型。个人词库和词频不受影响。"
+        alert.addButton(withTitle: "清除")
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            do {
+                let removed = try store.clearPredictionHabits()
+                messageText = "已清除 \(removed) 条预测习惯。"
+            } catch {
+                messageText = error.localizedDescription
+            }
+            updatePredictionControls()
+        }
+    }
+
+    @objc private func changePredictionSetting(_ sender: NSButton) {
+        guard let store else { return }
+        do {
+            switch sender {
+            case correctionToggle: try store.setOfflineCorrectionEnabled(sender.state == .on)
+            case predictionToggle: try store.setPredictionEnabled(sender.state == .on)
+            case predictionCountMenu: try store.setPredictionCount(predictionCountMenu.selectedTag())
+            case continuationToggle: try store.setContinuousPredictionEnabled(sender.state == .on)
+            default: return
+            }
+            updatePredictionControls()
+            if !busy && pendingPreview == nil { messageText = "已保存拼音设置。" }
         } catch {
             refresh()
             messageText = error.localizedDescription

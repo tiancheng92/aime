@@ -8,7 +8,10 @@ frameworks="$app/Contents/Frameworks"
 mkdir -p .build/checks
 # A failed precondition should end the check at once; the runtime backtracer can take minutes to symbolicate.
 export SWIFT_BACKTRACE=enable=no
-flags=(-swift-version 6 -target arm64-apple-macos14.0 -I Engine/CRime -L "$frameworks"
+bash Tests/ModelDependenciesCheck.sh
+xcrun swiftc -typecheck scripts/install.swift
+cat scripts/install.swift Tests/InstallRollbackCheck.swift | xcrun swift -D AIME_INSTALL_CHECK -
+flags=(-swift-version 6 -target arm64-apple-macos27.0 -I Engine/CRime -L "$frameworks"
        -lrime -Xlinker -rpath -Xlinker "$frameworks")
 sources=()
 for source in Sources/*.swift; do
@@ -29,7 +32,8 @@ check AICheck Sources/AISettings.swift Sources/AIActions.swift Sources/AIService
 speech=(Sources/AISettings.swift Sources/AIHTTP.swift Sources/CloudASR.swift Sources/UsageStatistics.swift)
 check CloudASRCheck "${speech[@]}"
 check DictationCheck "${speech[@]}" Sources/DictationSession.swift Sources/ModernTranscription.swift Sources/DictationText.swift
-check PinyinEngineCheck Sources/PinyinEngine.swift Sources/PinyinCorrectionHints.swift Sources/NeuralReranker.swift Sources/InputExpansions.swift "${conversion[@]}"
+check ZhiyiDecoderCheck -O Sources/NeuralReranker.swift Sources/ZhiyiDecoder.swift Sources/OfflineInput.swift
+check PinyinEngineCheck Sources/PinyinEngine.swift Sources/PinyinTypoCorrection.swift Sources/PinyinCorrectionHints.swift Sources/NeuralReranker.swift Sources/ZhiyiDecoder.swift Sources/InputExpansions.swift Sources/UsageStatistics.swift "${conversion[@]}"
 check MCPCheck Sources/MCPServer.swift "${conversion[@]}"
 check AppInputModeCheck "${sources[@]}"
 check BrowserFocusCheck Sources/BrowserFocus.swift

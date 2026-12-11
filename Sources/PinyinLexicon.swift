@@ -27,6 +27,12 @@ struct PinyinCandidateSettings: Hashable {
     var emojiEnabled = false
     var neuralRerankEnabled = true
     var pinyinCorrectionHintEnabled = true
+    var offlineCorrectionEnabled = true
+    var predictionEnabled = false
+    static let predictionCounts = 1...20
+    var predictionCount = 3
+    var continuousPredictionEnabled = true
+
     var fuzzyGroups: [String] {
         PinyinLexicon.groups.enumerated().compactMap { fuzzyMask & (1 << $0.offset) != 0 ? $0.element : nil }
     }
@@ -38,6 +44,7 @@ struct PinyinCandidateSettings: Hashable {
             && fuzzyNaturalRank == other.fuzzyNaturalRank
             && domains == other.domains
             && neuralRerankEnabled == other.neuralRerankEnabled
+            && offlineCorrectionEnabled == other.offlineCorrectionEnabled
     }
 }
 
@@ -217,51 +224,119 @@ final class PinyinLexicon {
     private(set) var availableDomains = [PinyinDomain]()
     private var domainsByID = [String: PinyinDomain]()
     private var dataVersionStmt: OpaquePointer?
-    private var lastDataVersion: Int64 = -1
-    private var cachedCandidateSettings: PinyinCandidateSettings?
-    private var cachedPersonalIndex: PersonalWordIndex?
+    private var wordVersionStmt: OpaquePointer?
+    private var cachedCandidateSettings: (version: Int64, value: PinyinCandidateSettings)?
+    private var cachedPersonalIndex: (version: Int64, value: PersonalWordIndex)?
     private typealias MixedRow = (domain: PinyinDomain, code: [UInt8], word: MixedDomainWord)
     private var mixedByPrefix = [String: [MixedRow]]()
+    private var habitWrites = 0
 
-    private final class PersonalWordIndex {
-        struct Entry {
+    final class PersonalWordIndex {
+        /// Entries are shared by every bucket, so a use count changed in place reorders all of them consistently.
+        final class Entry {
             let word: PinyinWord
-            let rank: Int
             let codeLen: Int
+            /// Insertion order: breaks ties between equal use counts, like `ORDER BY uses DESC, rowid`.
+            let order: Int
+            fileprivate(set) var uses: Int
+
+            init(word: PinyinWord, uses: Int, order: Int) {
+                self.word = word
+                self.uses = uses
+                self.order = order
+                codeLen = word.code.utf8.count
+            }
+
+            /// Whether this entry ranks ahead of `other`: more uses first, then the earlier entry.
+            func precedes(_ other: Entry) -> Bool { uses != other.uses ? uses > other.uses : order < other.order }
         }
 
-        let entries: [Entry]
-        let exactByCode: [String: [Entry]]
+        private(set) var entries: [Entry]
+        private(set) var exactByCode: [String: [Entry]]
         let hasPrefixEntries: Bool
-        private var fuzzyByMask: [Int: [String: [Entry]]] = [:]
+        private var cachedFuzzy: (mask: Int, index: [String: [Entry]])?
+        private var cachedSorted = [Int: [(code: String, entry: Entry)]]()
+        /// Chinese words of three or more characters by their first two characters, for continuations.
+        private(set) lazy var byOpening: [String: [Entry]] = {
+            var map = [String: [Entry]]()
+            for entry in entries where entry.word.text.count >= 3
+                && entry.word.text.unicodeScalars.allSatisfy(\.properties.isIdeographic) {
+                map[String(entry.word.text.prefix(2)), default: []].append(entry)
+            }
+            return map
+        }()
 
-        init(words: [PinyinWord]) {
+        /// `words` most used first.
+        init(words: [(word: PinyinWord, uses: Int, order: Int)]) {
             var list = [Entry]()
             list.reserveCapacity(words.count)
             var exact = [String: [Entry]]()
             exact.reserveCapacity(words.count)
             var anyPrefix = false
-            for (rank, word) in words.enumerated() {
-                let len = word.code.utf8.count
-                let entry = Entry(word: word, rank: rank, codeLen: len)
+            for item in words {
+                let entry = Entry(word: item.word, uses: item.uses, order: item.order)
                 list.append(entry)
-                exact[word.code, default: []].append(entry)
-                if len >= 4 && word.text.count >= 2 { anyPrefix = true }
+                exact[item.word.code, default: []].append(entry)
+                if entry.codeLen >= 4 && item.word.text.count >= 2 { anyPrefix = true }
             }
             entries = list
             exactByCode = exact
             hasPrefixEntries = anyPrefix
         }
 
+        /// Counts one more use of a word and moves it within every list it belongs to. Returns false when the
+        /// word is not indexed, so the caller reloads instead.
+        func noteUse(of word: PinyinWord) -> Bool {
+            guard let entry = exactByCode[word.code]?.first(where: { $0.word.text == word.text }),
+                  let from = entries.firstIndex(where: { $0 === entry }) else { return false }
+            entry.uses += 1
+            // A higher count only ever moves the entry forward.
+            var to = from
+            while to > 0, entry.precedes(entries[to - 1]) { to -= 1 }
+            if to != from { entries.remove(at: from); entries.insert(entry, at: to) }
+            exactByCode[word.code]?.sort { $0.precedes($1) }
+            if var fuzzy = cachedFuzzy {
+                let key = PinyinLexicon.fuzzyCanonical(word.code, mask: fuzzy.mask)
+                fuzzy.index[key]?.sort { $0.precedes($1) }
+                cachedFuzzy = fuzzy
+            }
+            for (mask, var sorted) in cachedSorted {
+                let key = mask == 0 ? word.code : PinyinLexicon.fuzzyCanonical(word.code, mask: mask)
+                var low = 0, high = sorted.count
+                while low < high {
+                    let middle = (low + high) / 2
+                    if sorted[middle].code < key { low = middle + 1 } else { high = middle }
+                }
+                var upper = low
+                while upper < sorted.count, sorted[upper].code == key { upper += 1 }
+                sorted[low..<upper].sort { $0.entry.precedes($1.entry) }
+                cachedSorted[mask] = sorted
+            }
+            return true
+        }
+
+        /// Readings in sorted order (canonical under a fuzzy mask), so every reading with a given prefix is one range.
+        func sortedCodes(fuzzyMask mask: Int) -> [(code: String, entry: Entry)] {
+            if let cached = cachedSorted[mask] { return cached }
+            var sorted = entries.map { entry -> (code: String, entry: Entry) in
+                (mask == 0 ? entry.word.code : PinyinLexicon.fuzzyCanonical(entry.word.code, mask: mask), entry)
+            }
+            sorted.sort { $0.code == $1.code ? $0.entry.precedes($1.entry) : $0.code < $1.code }
+            // Exact readings plus the current fuzzy mask; older masks are dropped.
+            cachedSorted = cachedSorted.filter { $0.key == 0 }
+            cachedSorted[mask] = sorted
+            return sorted
+        }
+
         func fuzzyIndex(for mask: Int) -> [String: [Entry]] {
-            if let cached = fuzzyByMask[mask] { return cached }
+            if let cachedFuzzy, cachedFuzzy.mask == mask { return cachedFuzzy.index }
             var index = [String: [Entry]]()
             index.reserveCapacity(entries.count)
             for entry in entries {
                 let canonical = PinyinLexicon.fuzzyCanonical(entry.word.code, mask: mask)
                 index[canonical, default: []].append(entry)
             }
-            fuzzyByMask[mask] = index
+            cachedFuzzy = (mask, index)
             return index
         }
     }
@@ -284,7 +359,21 @@ final class PinyinLexicon {
             )
             """)
         try run("CREATE TABLE IF NOT EXISTS pinyin_words (code TEXT NOT NULL, term TEXT NOT NULL, uses INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(code, term))")
+        // Usage statistics share this database. Only committed word changes affect the index, across all connections.
+        for event in ["INSERT", "DELETE", "UPDATE"] {
+            let changed = event == "UPDATE"
+                ? "WHEN OLD.code != NEW.code OR OLD.term != NEW.term OR OLD.uses != NEW.uses OR OLD.rowid != NEW.rowid" : ""
+            try run("""
+                CREATE TRIGGER IF NOT EXISTS pinyin_words_\(event) AFTER \(event) ON pinyin_words \(changed)
+                BEGIN
+                    INSERT INTO pinyin_preferences(name,value) VALUES('personal_words_version',1)
+                    ON CONFLICT(name) DO UPDATE SET value=value+1;
+                END
+                """)
+        }
         try run("CREATE TABLE IF NOT EXISTS pinyin_word_confirmations (code TEXT NOT NULL, term TEXT NOT NULL, confirmations INTEGER NOT NULL, PRIMARY KEY(code,term)) WITHOUT ROWID")
+        // Learned next words: what the user chose or typed right after a commit. Local only, never sent anywhere.
+        try run("CREATE TABLE IF NOT EXISTS prediction_habits (previous TEXT NOT NULL, next TEXT NOT NULL, uses INTEGER NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(previous,next)) WITHOUT ROWID")
         try run("""
             CREATE TABLE IF NOT EXISTS ai_word_forms (
                 spelling TEXT NOT NULL COLLATE NOCASE, form TEXT NOT NULL,
@@ -320,45 +409,41 @@ final class PinyinLexicon {
     }
     deinit {
         sqlite3_finalize(dataVersionStmt)
+        sqlite3_finalize(wordVersionStmt)
         sqlite3_close(systemWords)
         sqlite3_close(domainDB)
         sqlite3_close(db)
     }
 
-    private func invalidateCache() {
-        cachedCandidateSettings = nil
-        cachedPersonalIndex = nil
+    private func version(_ sql: String, statement: inout OpaquePointer?) throws -> Int64 {
+        if statement == nil {
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+                throw PinyinDataError(String(cString: sqlite3_errmsg(db)))
+            }
+        }
+        defer { sqlite3_reset(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else {
+            throw PinyinDataError(String(cString: sqlite3_errmsg(db)))
+        }
+        return sqlite3_column_int64(statement, 0)
     }
 
-    private func ensureFreshCache() {
-        guard let db else { return }
-        if dataVersionStmt == nil {
-            _ = sqlite3_prepare_v2(db, "PRAGMA data_version", -1, &dataVersionStmt, nil)
-        }
-        guard let stmt = dataVersionStmt else {
-            invalidateCache()
-            return
-        }
-        let rc = sqlite3_step(stmt)
-        let version = rc == SQLITE_ROW ? sqlite3_column_int64(stmt, 0) : -1
-        sqlite3_reset(stmt)
-        if version != lastDataVersion || version < 0 {
-            lastDataVersion = version
-            invalidateCache()
-        }
+    private func personalWordsVersion() throws -> Int64 {
+        try version("SELECT COALESCE((SELECT value FROM pinyin_preferences WHERE name='personal_words_version'),0)",
+                    statement: &wordVersionStmt)
     }
 
-    private func personalWordIndex() throws -> PersonalWordIndex {
-        ensureFreshCache()
-        if let cachedPersonalIndex { return cachedPersonalIndex }
-        var words = [PinyinWord]()
-        try run("SELECT code, term FROM pinyin_words ORDER BY uses DESC, rowid") { row in
+    func personalWordIndex() throws -> PersonalWordIndex {
+        let revision = try personalWordsVersion()
+        if let cachedPersonalIndex, cachedPersonalIndex.version == revision { return cachedPersonalIndex.value }
+        var words = [(word: PinyinWord, uses: Int, order: Int)]()
+        try run("SELECT code, term, uses, rowid FROM pinyin_words ORDER BY uses DESC, rowid") { row in
             let code = String(cString: sqlite3_column_text(row, 0))
             let term = String(cString: sqlite3_column_text(row, 1))
-            words.append(PinyinWord(text: term, code: code))
+            words.append((PinyinWord(text: term, code: code), Int(sqlite3_column_int64(row, 2)), Int(sqlite3_column_int64(row, 3))))
         }
         let index = PersonalWordIndex(words: words)
-        cachedPersonalIndex = index
+        cachedPersonalIndex = (revision, index)
         return index
     }
 
@@ -368,11 +453,14 @@ final class PinyinLexicon {
     static let groups = initials + finals
 
     func candidateSettings() throws -> PinyinCandidateSettings {
-        ensureFreshCache()
-        if let cachedCandidateSettings { return cachedCandidateSettings }
+        let revision = try version("PRAGMA data_version", statement: &dataVersionStmt)
+        if let cachedCandidateSettings, cachedCandidateSettings.version == revision { return cachedCandidateSettings.value }
         var result = PinyinCandidateSettings()
         try run("""
-            SELECT name, value FROM pinyin_preferences WHERE name IN ('system_dictionary','input_scheme','candidate_page_size','emoji_enabled','fuzzy_natural_rank','neural_rerank_enabled','pinyin_correction_hint_enabled')
+            SELECT name, value FROM pinyin_preferences WHERE name IN (
+                'system_dictionary','input_scheme','candidate_page_size','emoji_enabled','fuzzy_natural_rank',
+                'neural_rerank_enabled','pinyin_correction_hint_enabled','offline_correction_enabled',
+                'prediction_enabled','prediction_count','continuous_prediction_enabled')
             UNION ALL SELECT 'option', name FROM pinyin_options WHERE enabled=1
             """) { row in
             let key = String(cString: sqlite3_column_text(row, 0))
@@ -391,13 +479,21 @@ final class PinyinLexicon {
                 result.neuralRerankEnabled = value != "0"
             } else if key == "pinyin_correction_hint_enabled" {
                 result.pinyinCorrectionHintEnabled = value != "0"
+            } else if key == "offline_correction_enabled" {
+                result.offlineCorrectionEnabled = value != "0"
+            } else if key == "prediction_enabled" {
+                result.predictionEnabled = value == "1"
+            } else if key == "prediction_count" {
+                if let count = Int(value), PinyinCandidateSettings.predictionCounts.contains(count) { result.predictionCount = count }
+            } else if key == "continuous_prediction_enabled" {
+                result.continuousPredictionEnabled = value != "0"
             } else if value.hasPrefix("domain."), let domain = domainsByID[String(value.dropFirst("domain.".count))] {
                 result.domains.insert(domain)
             } else if let index = Self.groups.firstIndex(of: value) {
                 result.fuzzyMask |= 1 << index
             }
         }
-        cachedCandidateSettings = result
+        cachedCandidateSettings = (revision, result)
         return result
     }
 
@@ -456,12 +552,111 @@ final class PinyinLexicon {
         notify(.pinyinCandidateSettingsChanged)
     }
 
+    func setOfflineCorrectionEnabled(_ enabled: Bool) throws {
+        try setPreference("offline_correction_enabled", enabled ? "1" : "0")
+        notify(.pinyinCandidateSettingsChanged)
+    }
+
+    func setPredictionEnabled(_ enabled: Bool) throws {
+        try setPreference("prediction_enabled", enabled ? "1" : "0")
+        notify(.pinyinCandidateSettingsChanged)
+    }
+
+    func setPredictionCount(_ count: Int) throws {
+        guard PinyinCandidateSettings.predictionCounts.contains(count) else { throw PinyinDataError("预测数量须为 1 到 20。") }
+        try setPreference("prediction_count", String(count))
+        notify(.pinyinCandidateSettingsChanged)
+    }
+
+    static let maxPredictionHabits = 20_000
+
+    /// The context a learned next word follows: the trailing Chinese characters of the previous commit.
+    /// A word of up to four characters is its own key; a longer commit keys on its last two characters.
+    static func predictionKey(after text: String) -> String? {
+        let run = String(String.UnicodeScalarView(text.unicodeScalars.reversed().prefix { $0.properties.isIdeographic }.reversed()))
+        guard !run.isEmpty else { return nil }
+        return run.count <= 4 ? run : String(run.suffix(2))
+    }
+
+    static func isPredictableWord(_ text: String) -> Bool {
+        (2...6).contains(text.count) && text.unicodeScalars.allSatisfy(\.properties.isIdeographic)
+    }
+
+    /// `weight` 2 for an accepted prediction (offered from then on), 1 for a word typed right after a commit
+    /// (offered from the second time).
+    func recordPredictionHabit(after previous: String, next: String, weight: Int) throws {
+        guard weight > 0, let key = Self.predictionKey(after: previous), Self.isPredictableWord(next) else { return }
+        try run("""
+            INSERT INTO prediction_habits(previous,next,uses,updated) VALUES(?,?,?,?)
+            ON CONFLICT(previous,next) DO UPDATE SET uses=uses+excluded.uses, updated=excluded.updated
+            """, [key, next, String(weight), String(Int(Date().timeIntervalSince1970))])
+        habitWrites += 1
+        if habitWrites % 100 == 0 { try prunePredictionHabits() }
+    }
+
+    /// Keep the store bounded: forget the least used, oldest pairs first.
+    func prunePredictionHabits(keeping limit: Int = PinyinLexicon.maxPredictionHabits) throws {
+        try run("""
+            DELETE FROM prediction_habits WHERE (previous,next) IN (
+                SELECT previous,next FROM prediction_habits ORDER BY uses ASC, updated ASC
+                LIMIT max(0, (SELECT count(*) FROM prediction_habits) - ?))
+            """, [String(limit)])
+    }
+
+    func predictionHabits(after previous: String, limit: Int) throws -> [String] {
+        guard limit > 0, let key = Self.predictionKey(after: previous) else { return [] }
+        var words = [String]()
+        try run("SELECT next FROM prediction_habits WHERE previous=? AND uses>=2 ORDER BY uses DESC, updated DESC, next LIMIT ?",
+                [key, String(limit)]) { row in words.append(String(cString: sqlite3_column_text(row, 0))) }
+        return words
+    }
+
+    /// The rest of personal words that the end of `context` begins with, two characters or more of it:
+    /// after 乔丹, 之石 for 乔丹之石. Longer overlaps first, then the most used.
+    func personalContinuations(after context: String, limit: Int) throws -> [String] {
+        guard limit > 0 else { return [] }
+        let run = Array(String(String.UnicodeScalarView(context.unicodeScalars.reversed()
+            .prefix { $0.properties.isIdeographic }.prefix(8).reversed())))
+        guard run.count >= 2 else { return [] }
+        let index = try personalWordIndex()
+        var result = [String](), seen = Set<String>()
+        for overlap in stride(from: run.count, through: 2, by: -1) where result.count < limit {
+            let typed = String(run.suffix(overlap))
+            let found = (index.byOpening[String(typed.prefix(2))] ?? [])
+                .filter { $0.word.text.count > overlap && $0.word.text.hasPrefix(typed) }
+                .sorted { $0.precedes($1) }
+            for entry in found where result.count < limit {
+                let rest = String(entry.word.text.dropFirst(overlap))
+                if seen.insert(rest).inserted { result.append(rest) }
+            }
+        }
+        return result
+    }
+
+    func predictionHabitCount() throws -> Int {
+        var count = 0
+        try run("SELECT count(*) FROM prediction_habits") { row in count = Int(sqlite3_column_int64(row, 0)) }
+        return count
+    }
+
+    @discardableResult
+    func clearPredictionHabits() throws -> Int {
+        let count = try predictionHabitCount()
+        try run("DELETE FROM prediction_habits")
+        return count
+    }
+
+    func setContinuousPredictionEnabled(_ enabled: Bool) throws {
+        try setPreference("continuous_prediction_enabled", enabled ? "1" : "0")
+        notify(.pinyinCandidateSettingsChanged)
+    }
+
     private func setPreference(_ name: String, _ value: String) throws {
         try run("""
             INSERT INTO pinyin_preferences(name,value) VALUES(?,?)
             ON CONFLICT(name) DO UPDATE SET value=excluded.value
             """, [name, value])
-        invalidateCache()
+        cachedCandidateSettings = nil
     }
 
     func appRules() throws -> [AppInputRule] {
@@ -660,7 +855,7 @@ final class PinyinLexicon {
     private func setOption(_ name: String, enabled: Bool) throws {
         try run("INSERT INTO pinyin_options(name,enabled) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET enabled=excluded.enabled",
                 [name, enabled ? "1" : "0"])
-        invalidateCache()
+        cachedCandidateSettings = nil
     }
 
     /// Personal words, most used first: the recognizer vocabulary and the pool for dictation hints.
@@ -841,6 +1036,34 @@ final class PinyinLexicon {
         return result
     }
 
+    /// Personal words (two or more characters) whose reading continues the typed letters, for completion:
+    /// `qiaodan` → 乔丹之石 (qiaodanzhishi). The input must cover at least half of the reading so that short
+    /// prefixes do not flood ordinary words. Most used first.
+    func personalCompletions(for input: String, fuzzyMask: Int, limit: Int) throws -> [(word: PinyinWord, missing: Int)] {
+        guard limit > 0, input.count >= 4, input.utf8.allSatisfy({ (97...122).contains($0) }) else { return [] }
+        let index = try personalWordIndex()
+        var found = [(entry: PersonalWordIndex.Entry, missing: Int)]()
+        var seen = Set<String>()
+        for mask in fuzzyMask == 0 ? [0] : [0, fuzzyMask] {
+            let key = mask == 0 ? input : Self.fuzzyCanonical(input, mask: mask)
+            let sorted = index.sortedCodes(fuzzyMask: mask)
+            var low = 0, high = sorted.count
+            while low < high {
+                let middle = (low + high) / 2
+                if sorted[middle].code < key { low = middle + 1 } else { high = middle }
+            }
+            while low < sorted.count, sorted[low].code.hasPrefix(key) {
+                let (code, entry) = sorted[low]
+                low += 1
+                guard code.count > key.count, key.count * 2 >= code.count, entry.word.text.count >= 2,
+                      entry.word.code != input, seen.insert(entry.word.text).inserted else { continue }
+                found.append((entry, code.count - key.count))
+            }
+        }
+        found.sort { $0.entry.precedes($1.entry) }
+        return found.prefix(limit).map { ($0.entry.word, $0.missing) }
+    }
+
     /// Matches multi-character personal phrases that cover a prefix of a longer input (e.g. "qiaodanzhishizhenhao").
     func personalPrefixMatches(for input: String, fuzzyMask: Int, limit: Int) throws -> [(word: PinyinWord, rest: String)] {
         guard limit > 0, input.count >= 5 else { return [] }
@@ -874,7 +1097,7 @@ final class PinyinLexicon {
         }
         candidates.sort { lhs, rhs in
             if lhs.entry.codeLen != rhs.entry.codeLen { return lhs.entry.codeLen > rhs.entry.codeLen }
-            return lhs.entry.rank < rhs.entry.rank
+            return lhs.entry.precedes(rhs.entry)
         }
         for (entry, canonicalCode) in candidates {
             guard result.count < limit else { break }
@@ -956,13 +1179,11 @@ final class PinyinLexicon {
             try? run("ROLLBACK")
             throw error
         }
-        invalidateCache()
         notify(.pinyinCandidateSettingsChanged)
     }
 
     func deletePersonalWord(code: String, term: String) throws {
         try run("DELETE FROM pinyin_words WHERE code=? AND term=?", [code, term])
-        invalidateCache()
         notify(.pinyinCandidateSettingsChanged)
     }
 
@@ -976,7 +1197,6 @@ final class PinyinLexicon {
             try? run("ROLLBACK")
             throw error
         }
-        invalidateCache()
         notify(.pinyinCandidateSettingsChanged)
     }
 
@@ -990,8 +1210,13 @@ final class PinyinLexicon {
     }
 
     func learn(_ word: PinyinWord) throws {
+        let before = try personalWordsVersion()
         try run("UPDATE pinyin_words SET uses=uses+1 WHERE code=? AND term=?", [word.code, word.text])
-        invalidateCache()
+        // Choosing a personal word is frequent; with tens of thousands of words a reload would stall the next
+        // keystroke. When this update is the only change since the index was loaded, apply it in place.
+        guard let cached = cachedPersonalIndex, cached.version == before, sqlite3_changes(db) == 1 else { return }
+        let after = try personalWordsVersion()
+        if after == before + 1, cached.value.noteUse(of: word) { cachedPersonalIndex = (after, cached.value) }
     }
 
     func recordNewWord(_ word: PinyinWord, alternateCodes: [String] = []) throws {
@@ -1032,7 +1257,6 @@ final class PinyinLexicon {
             }
             if known { try run("DELETE FROM pinyin_word_confirmations WHERE code=? AND term=?", pair) }
             try run("COMMIT")
-            if known { invalidateCache() }
         } catch {
             try? run("ROLLBACK")
             throw error
@@ -1211,7 +1435,6 @@ final class PinyinLexicon {
             try? run("ROLLBACK")
             throw error
         }
-        invalidateCache()
         notify(.pinyinCandidateSettingsChanged)
         return summary
     }
@@ -1235,7 +1458,6 @@ final class PinyinLexicon {
             throw error
         }
         if removed > 0 {
-            invalidateCache()
             notify(.pinyinCandidateSettingsChanged)
         }
         return removed
@@ -1254,7 +1476,6 @@ final class PinyinLexicon {
             }
             try run("COMMIT")
             if added > 0 {
-                invalidateCache()
                 notify(.pinyinCandidateSettingsChanged)
             }
         } catch {

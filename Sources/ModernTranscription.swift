@@ -1,10 +1,9 @@
 import AVFoundation
 import Speech
 
-/// macOS 26+ on-device recognition with SpeechAnalyzer and SpeechTranscriber, which handles Chinese mixed with
-/// English terms much better than SFSpeechRecognizer. It is used only when the Mandarin model is already
-/// installed; otherwise the caller uses the legacy recognizer and the model downloads for next time.
-@available(macOS 26.0, *)
+/// On-device recognition with SpeechAnalyzer and SpeechTranscriber, which handles Chinese mixed with English
+/// terms much better than SFSpeechRecognizer. It is used only when the Mandarin model is already installed;
+/// otherwise the caller uses the legacy recognizer and the model downloads for next time.
 @MainActor
 enum ModernTranscription {
     static let locale = Locale(identifier: "zh-CN")
@@ -95,8 +94,10 @@ enum ModernTranscription {
             }
             /// Nonisolated so the tap block is not inferred to be main-actor isolated: it runs on the audio
             /// thread, and an isolation check there crashes the input method.
-            nonisolated func install(on node: AVAudioInputNode, format: AVAudioFormat) {
-                node.installTap(onBus: 0, bufferSize: 4096, format: format) { [self] buffer, _ in push(buffer) }
+            nonisolated func install(on node: AVAudioInputNode, format: AVAudioFormat) throws {
+                try node.installAudioTap(onBus: 0, bufferSize: 4096, format: format) { [self] buffer, _ in
+                    push(AVAudioPCMBuffer(copying: buffer))
+                }
             }
             nonisolated func push(_ buffer: AVAudioPCMBuffer) {
                 guard let converter else { input.yield(AnalyzerInput(buffer: buffer)); return }
@@ -128,7 +129,7 @@ enum ModernTranscription {
             let (stream, input) = AsyncStream<AnalyzerInput>.makeStream()
             self.input = input
             let converter = Converter(from: natural, to: format, input: input)
-            converter.install(on: node, format: natural)
+            try converter.install(on: node, format: natural)
             let analyzer = SpeechAnalyzer(modules: [module])
             self.analyzer = analyzer
             work = Task { @MainActor [weak self] in

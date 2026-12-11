@@ -272,7 +272,8 @@ final class MCPServer {
                                 "type": "object",
                                 "properties": [
                                     "text": ["type": "string", "description": "要删除的词条内容。"],
-                                    "code": ["type": "string", "description": "可选：指定只删除该拼音编码下的词条。"]
+                                    "code": ["type": "string", "description": "可选：指定只删除该拼音编码下的词条。"],
+                                    "weight": ["type": "integer", "description": "可选：list_personal_words 返回的使用次数，删除时忽略，便于原样传回列表结果。"]
                                 ],
                                 "required": ["text"],
                                 "additionalProperties": false
@@ -388,12 +389,22 @@ final class MCPServer {
                     return toolError("参数 words 必须为非空数组。")
                 }
                 var parsed = [(term: String, code: String?)]()
-                for item in rawItems {
-                    guard let rawText = item["text"] as? String else { continue }
-                    let term = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !term.isEmpty else { continue }
-                    let code = (item["code"] as? String).flatMap(Self.normalizePinyinCode)
-                    parsed.append((term: term, code: code))
+                for (index, item) in rawItems.enumerated() {
+                    // `weight` comes back from list_personal_words and is ignored. Any other key, such as a
+                    // misspelled `code`, is rejected so it cannot widen the deletion to every reading.
+                    guard item.keys.allSatisfy({ ["text", "code", "weight"].contains($0) }),
+                          let term = (item["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !term.isEmpty, term.rangeOfCharacter(from: .controlCharacters) == nil else {
+                        return toolError("words[\(index)] 仅支持非空词条 text、可选的拼音编码 code 与被忽略的 weight。")
+                    }
+                    if let value = item["code"] {
+                        guard let rawCode = value as? String, let code = Self.normalizePinyinCode(rawCode) else {
+                            return toolError("words[\(index)].code 必须是有效的非空拼音编码。")
+                        }
+                        parsed.append((term, code))
+                    } else {
+                        parsed.append((term, nil))
+                    }
                 }
                 let removed = try lexicon.batchRemovePersonalWords(parsed)
                 let total = try lexicon.personalWords().count

@@ -227,9 +227,8 @@ final class AppRulesPane: NSView {
         let name = (app.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
             ?? (app.object(forInfoDictionaryKey: "CFBundleName") as? String)
             ?? url.deletingPathExtension().lastPathComponent
-        let existing = try store.appRules().first { $0.bundleID.caseInsensitiveCompare(bundleID) == .orderedSame }
-        let mode = try existing?.mode ?? store.defaultInputMode()
-        try store.setAppRule(AppInputRule(bundleID: bundleID, name: name, mode: mode))
+        let modes = try store.inputModes(for: bundleID)
+        try store.setAppRule(AppInputRule(bundleID: bundleID, name: name, mode: modes.rule ?? modes.defaultMode))
         refresh()
     }
 

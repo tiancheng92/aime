@@ -239,6 +239,8 @@ enum SettingsWindowCheck {
         }
         let defaults = try store.appRules()
         precondition(defaults.count == 2 && defaults.allSatisfy { $0.name == "同名应用" && $0.mode == .chinese })
+        precondition(!views(pane).compactMap { $0 as? NSButton }.contains { $0.title.contains("预测") },
+                     "上屏预测应由拼音页统一设置")
         selectMode("英文", for: firstID)
         try pane.addApplication(at: first)
         selectMode("英文", for: secondID)
@@ -293,9 +295,148 @@ enum SettingsWindowCheck {
         field.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: field))
     }
 
+    private static func checkSuggestionMigration() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("legacy.sqlite3")
+        var db: OpaquePointer?
+        precondition(sqlite3_open(url.path, &db) == SQLITE_OK)
+        precondition(sqlite3_exec(db, """
+            CREATE TABLE app_input_rules(bundle_id TEXT PRIMARY KEY COLLATE NOCASE,name TEXT NOT NULL,mode TEXT NOT NULL,
+                                         prediction_disabled INTEGER NOT NULL DEFAULT 0);
+            INSERT INTO app_input_rules VALUES('example.legacy','旧应用','english',1);
+            """, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+        let store = try PinyinLexicon(url: url, domainDatabaseURL: nil)
+        let rules = try store.appRules()
+        precondition(rules == [AppInputRule(bundleID: "example.legacy", name: "旧应用", mode: .english)])
+        let initial = try store.candidateSettings()
+        precondition(!initial.predictionEnabled, "旧配置未保存全局预测偏好时应默认关闭")
+        for invalid in [0, 21] {
+            do { try store.setPredictionCount(invalid); preconditionFailure("越界预测数量被保存") }
+            catch is PinyinDataError {}
+        }
+        var data = try JSONSerialization.jsonObject(with: JSONEncoder().encode(AIConfiguration())) as! [String: Any]
+        data.removeValue(forKey: "savedSentenceMode")
+        for (manual, automatic) in [(true, false), (false, true), (true, true), (false, false)] {
+            data["manualEnabled"] = manual
+            data["automaticEnabled"] = automatic
+            let old = try JSONDecoder().decode(AIConfiguration.self, from: JSONSerialization.data(withJSONObject: data))
+            precondition(old.sentenceMode == (manual || automatic ? .cloudOnly : .off))
+            precondition(old.manualEnabled == manual && old.automaticEnabled == automatic)
+        }
+        let cloud = AISettings(databaseURL: directory.appendingPathComponent("cloud.sqlite3"))
+        let original = try cloud.configuration()
+        precondition(original.sentenceMode == .localFirst)
+        var automatic = original
+        automatic.manualEnabled = false
+        automatic.automaticEnabled = true
+        for mode in [SentenceMode.cloudOnly, .cloudFirst] {
+            automatic.sentenceMode = mode
+            do {
+                try cloud.save(automatic, replacing: original, keys: [:])
+                preconditionFailure("未选择模型时不应开启「\(mode.title)」的自动建议")
+            } catch let error as AIError {
+                precondition(error.localizedDescription.contains("选择模型"))
+            }
+        }
+        automatic.sentenceMode = .cloudFirst
+        automatic.compatible.model = "test-model"
+        automatic.minimumLength = 6
+        automatic.delay = 0.8
+        try cloud.save(automatic, replacing: original, keys: [:])
+        let reloaded = try AISettings(databaseURL: cloud.databaseURL).configuration()
+        precondition(reloaded == automatic && reloaded.sentenceMode.allowsLocal && reloaded.sentenceMode.allowsCloud)
+    }
+
+    private static func checkSuggestionControls(in root: NSView, aiView: NSView, store: PinyinLexicon) throws {
+        let buttons = views(root).compactMap { $0 as? NSButton }
+        func menu(_ label: String) -> NSPopUpButton {
+            buttons.compactMap { $0 as? NSPopUpButton }.first { $0.accessibilityLabel() == label }!
+        }
+        func choose(_ popup: NSPopUpButton, _ title: String) {
+            popup.selectItem(withTitle: title)
+            precondition(popup.sendAction(popup.action, to: popup.target))
+        }
+        let sentence = menu("整句建议"), count = menu("预测数量")
+        let correction = buttons.first { $0.title == "智能纠错" }!
+        let prediction = buttons.first { $0.title == "上屏预测" }!
+        let continuous = buttons.first { $0.title == "连续预测" }!
+        for control in [sentence, count, correction, prediction, continuous] {
+            let rect = control.convert(control.bounds, to: root)
+            precondition(!rect.isEmpty && root.visibleRect.contains(rect))
+        }
+        precondition(sentence.isEnabled && correction.isEnabled && prediction.isEnabled && prediction.state == .off)
+        precondition(!count.isEnabled && !continuous.isEnabled && continuous.state == .on)
+        precondition(sentence.itemTitles == ["关闭", "仅本机", "仅云端", "本机优先", "云端优先"] && sentence.titleOfSelectedItem == "本机优先")
+        let cloud = views(aiView).compactMap { $0 as? NSButton }
+        let manual = cloud.first { $0.title == "允许通过「直接转换」手势请求 AI 候选" }!
+        let automatic = cloud.first { $0.title == "达到字数门槛时自动触发 AI 联想" }!
+        let fields = views(aiView).compactMap { $0 as? NSTextField }.filter(\.isEditable)
+        let threshold = fields.first { $0.accessibilityLabel() == "自动建议的起点" }!
+        let delay = fields.first { $0.accessibilityLabel() == "停顿多久再刷新" }!
+        for mode in SentenceMode.allCases {
+            choose(sentence, mode.title)
+            let saved = try AISettings(databaseURL: AISettings.shared.databaseURL).configuration()
+            precondition(saved.sentenceMode == mode && saved.manualEnabled && !saved.automaticEnabled)
+            let automaticCloud = mode == .cloudOnly || mode == .cloudFirst
+            precondition(manual.isEnabled == (automaticCloud || mode == .localFirst))
+            precondition(automatic.isEnabled == automaticCloud && threshold.isEnabled == automaticCloud && delay.isEnabled == automaticCloud)
+        }
+        choose(sentence, SentenceMode.localFirst.title)
+        let initial = try store.candidateSettings()
+        precondition(initial.offlineCorrectionEnabled && !initial.predictionEnabled && initial.continuousPredictionEnabled)
+        precondition(initial.predictionCount == 3 && count.selectedTag() == 3)
+        precondition(PinyinCandidateSettings.predictionCounts == 1...20)
+        precondition(count.itemTitles == PinyinCandidateSettings.predictionCounts.map { String($0) })
+        let clearHabits = buttons.first { $0.accessibilityLabel() == "清除预测习惯" }!
+        try store.recordPredictionHabit(after: "请", next: "查收", weight: 2)
+        prediction.performClick(nil)
+        precondition(prediction.state == .on && count.isEnabled && continuous.isEnabled)
+        precondition(clearHabits.isEnabled && clearHabits.title == "清除 1 条…", "预测习惯按钮未显示条数：\(clearHabits.title)")
+        let window = root.window!
+        clearHabits.performClick(nil)
+        guard let sheet = window.attachedSheet else { preconditionFailure("点击清除预测习惯后没有弹出确认") }
+        let confirm = views(sheet.contentView!).compactMap { $0 as? NSButton }.first { $0.title == "清除" }!
+        confirm.performClick(nil)
+        let deadline = Date().addingTimeInterval(2)
+        var remaining = try store.predictionHabitCount()
+        while (remaining > 0 || window.attachedSheet != nil) && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            remaining = try store.predictionHabitCount()
+        }
+        precondition(remaining == 0 && window.attachedSheet == nil, "确认后未清除预测习惯")
+        precondition(!clearHabits.isEnabled && clearHabits.title == "清除…")
+        choose(count, "20")
+        let maximum = try store.candidateSettings()
+        precondition(maximum.predictionEnabled && maximum.predictionCount == 20 && maximum.pageSize == initial.pageSize)
+        correction.performClick(nil)
+        let corrected = try store.candidateSettings()
+        precondition(!corrected.offlineCorrectionEnabled && corrected.pinyinCorrectionHintEnabled && corrected.neuralRerankEnabled)
+        precondition(!initial.matchesConversionSettings(corrected))
+        correction.performClick(nil)
+        choose(count, "1")
+        continuous.performClick(nil)
+        prediction.performClick(nil)
+        let disabled = try store.candidateSettings()
+        precondition(!disabled.predictionEnabled && !disabled.continuousPredictionEnabled)
+        precondition(disabled.predictionCount == 1 && initial.matchesConversionSettings(disabled))
+        precondition(!count.isEnabled && !continuous.isEnabled)
+        prediction.performClick(nil)
+        precondition(count.isEnabled && continuous.isEnabled && continuous.state == .off)
+        continuous.performClick(nil)
+        choose(count, "3")
+        prediction.performClick(nil)
+        precondition(!count.isEnabled && !continuous.isEnabled)
+        let restored = try store.candidateSettings()
+        precondition(initial == restored)
+    }
+
     static func checkWindow(resources: URL) throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
+        try checkSuggestionMigration()
         let catalog = resources.appendingPathComponent("domain-lexicons.sqlite3")
         let lexicon = try PinyinLexicon(url: PinyinLexicon.settingsURL, domainDatabaseURL: catalog)
         let domains = lexicon.availableDomains
@@ -387,6 +528,8 @@ enum SettingsWindowCheck {
                     precondition(saved == count)
                 }
             case "拼音":
+                let aiView = tabs.tabViewItems.first { $0.label == "AI 服务" }!.view!
+                try checkSuggestionControls(in: item.view!, aiView: aiView, store: lexicon)
                 let groups = ["z/zh", "c/ch", "s/sh", "n/l", "f/h", "f/hu", "an/ang", "en/eng", "in/ing", "ian/iang", "uan/uang"]
                 precondition(PinyinLexicon.groups == groups)
                 let root = item.view!
@@ -883,6 +1026,8 @@ enum SettingsWindowCheck {
         }
         try lexicon.setCandidatePageSize(4)
         try lexicon.setEmojiEnabled(true)
+        try lexicon.setPredictionEnabled(true)
+        try lexicon.setPredictionCount(20)
         window.close()
         precondition(settingsWindows().isEmpty)
         SettingsWindow.shared.show()
@@ -890,6 +1035,12 @@ enum SettingsWindowCheck {
         let input = tabs.tabViewItems.first { $0.label == "通用" }!
         let inputs = views(input.view!).compactMap { $0 as? NSPopUpButton }
         precondition(inputs.first { $0.accessibilityLabel() == "每页候选数" }?.selectedTag() == 4)
+        let typing = tabs.tabViewItems.first { $0.label == "拼音" }!
+        let typingButtons = views(typing.view!).compactMap { $0 as? NSButton }
+        let predictionCount = typingButtons.compactMap { $0 as? NSPopUpButton }.first { $0.accessibilityLabel() == "预测数量" }
+        precondition(typingButtons.first { $0.title == "上屏预测" }?.state == .on)
+        precondition(typingButtons.first { $0.title == "连续预测" }?.isEnabled == true)
+        precondition(predictionCount?.isEnabled == true && predictionCount?.selectedTag() == 20)
         let pinyin = tabs.tabViewItems.first { $0.label == "词库" }!
         tabs.selectTabViewItem(pinyin)
         let menus = views(pinyin.view!).compactMap { $0 as? NSPopUpButton }

@@ -55,15 +55,17 @@ enum CompositionTarget {
         }
     }
 
-    func placement(caret: Int) -> (NSRect, Int) {
+    /// The caret rectangle and the client's window level. Each is a round trip to the client; pass a
+    /// `knownLevel` when the level is already known or not needed.
+    func placement(caret: Int, knownLevel: Int? = nil) -> (NSRect, Int) {
         switch self {
         case .system(let target):
             var rect = NSRect.zero
             _ = target.attributes(forCharacterIndex: max(0, caret - 1), lineHeightRectangle: &rect)
-            return (rect, Int(target.windowLevel()))
+            return (rect, knownLevel ?? Int(target.windowLevel()))
         case .trial(let editor):
             let rect = editor.firstRect(forCharacterRange: editor.selectedRange(), actualRange: nil)
-            return (rect, editor.window?.level.rawValue ?? 0)
+            return (rect, knownLevel ?? editor.window?.level.rawValue ?? 0)
         }
     }
 }
@@ -249,12 +251,12 @@ extension CompositionTarget {
         case unavailable(AXError)
         case untrusted
 
-        func matches(_ expected: AXUIElement) -> Bool {
+        func matches(_ expected: AXUIElement, allowTransientTimeout: Bool = true) -> Bool {
             switch self {
             case .element(let current): return CFEqual(expected, current)
             // Transient AX IPC timeout (common in Electron/Chromium when busy);
             // keep relying on the IMK client anchor check.
-            case .unavailable(.cannotComplete): return true
+            case .unavailable(.cannotComplete): return allowTransientTimeout
             case .unavailable, .untrusted: return false
             }
         }
@@ -513,6 +515,19 @@ extension CompositionTarget {
     private func focusedActionField(timeout: Float = 0.15) throws -> AccessibleTextField? {
         guard allowsAssistance, let element = focusedElement(timeout: timeout) else { return nil }
         return try accessibleActionField(from: element)
+    }
+
+    /// IMK supplies the document anchor even without Accessibility permission. A focused element that is not
+    /// a plain text field (a web area or custom editor) is treated the same way: only the anchor is checked.
+    /// Secure fields never get predictions.
+    func predictionFocus() -> FocusedElementLookup {
+        let focus = focusedElementLookup(timeout: 0.025)
+        guard case .element(let element) = focus else { return focus }
+        do {
+            return try accessibleActionField(from: element) == nil ? .untrusted : focus
+        } catch {
+            return .unavailable(.invalidUIElement)
+        }
     }
 
     func isCurrent(_ source: PolishSource, allowTransientTimeout: Bool = false,

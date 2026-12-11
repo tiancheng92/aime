@@ -231,6 +231,7 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
         automatic.target = self
         automatic.action = #selector(autoSave)
         count.bezelStyle = .roundedBezel
+        count.setAccessibilityLabel("自动建议的起点")
         count.widthAnchor.constraint(equalToConstant: 52).isActive = true
         count.alignment = .right
         count.delegate = self
@@ -240,6 +241,7 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
         countControl.alignment = .centerY
         countControl.spacing = 5
         delay.bezelStyle = .roundedBezel
+        delay.setAccessibilityLabel("停顿多久再刷新")
         delay.widthAnchor.constraint(equalToConstant: 52).isActive = true
         delay.alignment = .right
         delay.delegate = self
@@ -250,9 +252,9 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
         delayControl.spacing = 5
         let countRow = SettingsLayout.row(title: "自动建议的起点", subtitle: "打出的词达到这么多字后，才自动请求 AI。", control: countControl)
         let delayRow = SettingsLayout.row(title: "停顿多久再刷新", subtitle: "停止打字满这个时间才更新建议，避免频繁请求。", control: delayControl)
-        let manualRow = SettingsLayout.toggleRow(manual, detail: "打拼音时按「直接转换」键，让 AI 根据上下文给出整句。")
-        let automaticRow = SettingsLayout.toggleRow(automatic, detail: "打字时自动请求 AI 建议，出现在候选框中，按 Tab（默认）采用。会更频繁地调用 AI。")
-        SettingsLayout.group("打字时的 AI 建议", symbol: "text.bubble.fill", tint: .systemBlue, in: right,
+        let manualRow = SettingsLayout.toggleRow(manual, detail: "「仅云端」「云端优先」和「本机优先」均可手动请求云端。")
+        let automaticRow = SettingsLayout.toggleRow(automatic, detail: "「仅云端」和「云端优先」支持自动请求，会增加模型调用次数。")
+        SettingsLayout.group("整句建议的云端触发方式", symbol: "text.bubble.fill", tint: .systemBlue, in: right,
                              rows: [manualRow, automaticRow, countRow, delayRow])
 
         for (field, label) in [(firstLanguage, "第一种翻译语言"), (secondLanguage, "第二种翻译语言")] {
@@ -507,6 +509,8 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
         for provider in AIProvider.allCases { forms[provider]?.load(config[provider]) }
         automatic.state = config.automaticEnabled ? .on : .off
         manual.state = config.manualEnabled ? .on : .off
+        manual.isEnabled = config.sentenceMode.allowsCloud
+        for control in [automatic, count, delay] { control.isEnabled = config.sentenceMode.usesCloudForAutomaticSuggestions }
         count.stringValue = String(config.minimumLength)
         delay.stringValue = String(config.delay)
         firstLanguage.stringValue = config.translationLanguages.first
@@ -542,6 +546,7 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
                 if !silentIfInvalid { statusText = "请填写有效的字数和停顿秒数。" }
                 return
             }
+            config.sentenceMode = original.sentenceMode
             config.automaticEnabled = automatic.state == .on
             config.manualEnabled = manual.state == .on
             config.minimumLength = minimumLength

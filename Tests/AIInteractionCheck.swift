@@ -66,7 +66,7 @@ private final class InteractionModel: URLProtocol, @unchecked Sendable {
         var nextResponses: [String] = []
         var holdNext = false
         var timeoutNext = false
-        var held: (@Sendable () -> Void)?
+        var held: (@Sendable (Int) -> Void)?
     }
     private static let state = OSAllocatedUnfairLock(initialState: State())
     static var calls: [Call] { state.withLock { $0.recorded } }
@@ -76,15 +76,16 @@ private final class InteractionModel: URLProtocol, @unchecked Sendable {
     static func timeOutOnce() { state.withLock { $0.timeoutNext = true } }
     static func holdNextReply() { state.withLock { $0.holdNext = true } }
     static var isReplyHeld: Bool { state.withLock { $0.held != nil } }
-    static func releaseReply() {
-        let work = state.withLock { s -> (@Sendable () -> Void)? in let result = s.held; s.held = nil; return result }
-        work?()
+    static func releaseReply(status: Int = 200) {
+        let work = state.withLock { s -> (@Sendable (Int) -> Void)? in let result = s.held; s.held = nil; return result }
+        work?(status)
     }
     private let cancelled = OSAllocatedUnfairLock(initialState: false)
 
     private static func segments(for input: Conversion) -> [(String, String)] {
         switch input.spelling {
         case "ni": return [("ni", "泥")]
+        case "womenmingtianjian": return [("women", "我们"), ("mingtian", "明天"), ("jian", "建")]
         case "nihao": return [("ni", "你"), ("hao", "好")]
         case "nihaoshijie": return [("nihao", "你好"), ("shijie", "世界")]
         case "shijie": return [("shi", "视"), ("jie", "界")]
@@ -167,13 +168,13 @@ private final class InteractionModel: URLProtocol, @unchecked Sendable {
                                        time: ProcessInfo.processInfo.systemUptime))
             return value
         }
-        let deliver: @Sendable () -> Void = { [weak self] in
+        let deliver: @Sendable (Int) -> Void = { [weak self] status in
             guard let self, !self.cancelled.withLock({ $0 }) else { return }
             if Self.state.withLock({ s -> Bool in let fail = s.timeoutNext; s.timeoutNext = false; return fail }) {
                 self.client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
                 return
             }
-            let response = HTTPURLResponse(url: self.request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let response = HTTPURLResponse(url: self.request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
             let bytes = try! JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": reply]]]])
             self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             self.client?.urlProtocol(self, didLoad: bytes)
@@ -185,7 +186,7 @@ private final class InteractionModel: URLProtocol, @unchecked Sendable {
             state.held = deliver
             return true
         }
-        if !paused { DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: deliver) }
+        if !paused { DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { deliver(200) } }
     }
 
     override func stopLoading() { cancelled.withLock { $0 = true } }
@@ -232,6 +233,7 @@ private enum AIInteractionCheck {
         let policy = AISettings(databaseURL: db)
         let base = try policy.configuration()
         var config = base
+        config.sentenceMode = .cloudOnly
         config.compatible = AIEndpoint(baseURL: "https://input-test.invalid/v1", model: "fixture")
         try policy.save(config, replacing: base, keys: [:])
         let http = URLSessionConfiguration.ephemeral
@@ -334,7 +336,7 @@ private enum AIInteractionCheck {
         try await wait("缓存中的选区润色未自动替换") { editor.string == replaced && panel == nil }
         try expect(InteractionModel.calls.count == 1, "相同选区重复请求模型")
 
-        func checkDelayedWrite(_ value: String, expectedDocument: String, trigger: () -> Void) async throws {
+        func checkDelayedWrite(_ value: String, expectedDocument: String, expectedRequests: Int = 0, trigger: () -> Void) async throws {
             let before = InteractionModel.calls.count
             var reportedFailure = false
             let host = RewriteHost(expecting: value) { view, range, value in
@@ -356,11 +358,11 @@ private enum AIInteractionCheck {
             // Verification may hide its progress panel before it has finished checking the host.
             try await Task.sleep(for: .milliseconds(350))
             try expect(!reportedFailure && panel == nil && editor.string == expectedDocument &&
-                       host.attempts == 1 && InteractionModel.calls.count == before,
+                       host.attempts == 1 && InteractionModel.calls.count == before + expectedRequests,
                        "宿主完整写回后误报失败，或重复提交了相同的替换")
         }
 
-        func checkTruncatedWrite(_ value: String, expectedDocument: String, trigger: () -> Void) async throws {
+        func checkTruncatedWrite(_ value: String, expectedDocument: String, expectedRequests: Int = 0, trigger: () -> Void) async throws {
             let before = InteractionModel.calls.count
             let host = RewriteHost(expecting: value) { view, range, replacement in
                 let accepted = String(replacement.prefix(1))
@@ -377,7 +379,7 @@ private enum AIInteractionCheck {
             try expect(detail.contains("宿主未确认替换"), "宿主截断替换后错误提示被自动关闭")
             cancel()
             try expect(panel == nil && editor.string == expectedDocument, "关闭错误提示后宿主接受的文字发生变化")
-            try expect(host.attempts == 1 && InteractionModel.calls.count == before, "宿主截断替换后自动重试了写回或模型请求")
+            try expect(host.attempts == 1 && InteractionModel.calls.count == before + expectedRequests, "宿主截断替换后自动重试了写回或模型请求")
         }
 
         setText(original, portion)
@@ -769,12 +771,10 @@ private enum AIInteractionCheck {
         }
         let menuChords = Set([escape.chord] + menuNumbers)
         let restore = ShortcutKey.chord(code: kVK_ANSI_0, modifiers: [])
-        let translation = AITranslation(from: "英语", to: "简体中文", text: "测试")
         try expect(chords(.menu, numbers: [1, 2, 3, 4]) == menuChords && chords(.menu, numbers: [0, 1, 2, 3, 4]) == menuChords.union([restore]),
                    "动作菜单未按可见项注册数字快捷键")
         try expect(chords(.closed).isEmpty && chords(.waiting) == [escape.chord] && chords(.message) == [escape.chord] &&
-                   chords(.explanation("说明")) == [enter.chord, escape.chord] &&
-                   chords(.translation(translation)) == [enter.chord, escape.chord],
+                   chords(.explanation("说明")) == [enter.chord, escape.chord],
                    "各预览状态注册的按键不符")
         openMenu()
         try expect(menuButton("1 转换") != nil && menuButton("4 翻译") != nil && InteractionModel.calls.count == beforeMenu,
@@ -786,16 +786,19 @@ private enum AIInteractionCheck {
         try await wait("再次转换没有用原始拼音换词") { editor.string == "前。工时" }
         editor.setSelectedRange((editor.string as NSString).range(of: "工时"))
         openMenu()
+        InteractionModel.holdNextReply()
         key(kVK_ANSI_4, "4")
-        try await wait("未预览已换词的译文") { detail.contains("working hours") }
+        try await wait("翻译请求未到达模拟服务") { InteractionModel.isReplyHeld }
         cancel()
-        try expect(editor.string == "前。工时" && panel == nil, "Esc 取消翻译改写了原文")
+        InteractionModel.releaseReply()
+        try await Task.sleep(for: .milliseconds(300))
+        try expect(editor.string == "前。工时" && panel == nil, "取消翻译后仍然写回了译文")
         openMenu()
-        key(kVK_ANSI_4, "4")
-        try await wait("重新翻译未显示预览") { detail.contains("working hours") }
-        try await checkDelayedWrite("working hours", expectedDocument: "前。working hours", trigger: confirm)
+        try await checkDelayedWrite("working hours", expectedDocument: "前。working hours", expectedRequests: 1) {
+            key(kVK_ANSI_4, "4")
+        }
         let afterRewrites = try inputCount()
-        try expect(editor.string == "前。working hours" && afterRewrites == typed, "转换、换词或确认翻译重复统计了已输入字符")
+        try expect(editor.string == "前。working hours" && afterRewrites == typed, "转换、换词或翻译重复统计了已输入字符")
 
         // The user's order and visibility: 润色 hidden, a custom action moved first and numbered from 2.
         let actionStore = AIActionStore(databaseURL: db)
@@ -849,13 +852,8 @@ private enum AIInteractionCheck {
                    "回车复制解释改写了正文或丢失了选区")
         setText("ship", NSRange(location: 0, length: 4))
         openMenu()
-        key(kVK_ANSI_4, "4")
-        try await wait("翻译未显示方向及预览") { detail.contains("英语 → 简体中文") && detail.contains("可发布") }
-        try expect(editor.string == "ship", "翻译预览提前写回")
-        menuButton("调换方向")?.performClick(nil)
-        try await wait("翻译未切换方向") { detail.contains("简体中文 → 英语") && detail.contains("ready") }
-        confirm()
-        try await wait("确认翻译未替换选区") { editor.string == "ready" && panel == nil }
+        menuButton("4 翻译")?.performClick(nil)
+        try await wait("点击翻译未直接替换选区") { editor.string == "可发布" && panel == nil }
 
         let explainDoc = "保留前段。\n评审结束。LGTM\n保留后段。"
         setText(explainDoc, NSRange(location: (explainDoc as NSString).range(of: "LGTM").location + 1, length: 0))
@@ -869,15 +867,23 @@ private enum AIInteractionCheck {
         setText(translateDoc, NSRange(location: (translateDoc as NSString).range(of: "ship").location + 1, length: 0))
         openMenu()
         key(kVK_ANSI_4, "")
-        try await wait("无选区时按 4 未显示译文") { detail.contains("可发布") }
-        try expect(editor.string == translateDoc, "无选区翻译预览提前写回")
-        confirm()
         try await wait("无选区翻译未仅替换光标所在句子") { editor.string == "保留前段。\n同段前句。可发布\n保留后段。" && panel == nil }
         setText(translateDoc, (translateDoc as NSString).range(of: "ship"))
         openMenu()
+        try await checkTruncatedWrite("可发布", expectedDocument: "保留前段。\n同段前句。可\n保留后段。") {
+            key(kVK_ANSI_4, "4")
+        }
+
+        setText("new draft", NSRange(location: 0, length: 9))
+        InteractionModel.holdNextReply()
+        openMenu()
         key(kVK_ANSI_4, "4")
-        try await wait("截断用例未显示翻译预览") { detail.contains("可发布") }
-        try await checkTruncatedWrite("可发布", expectedDocument: "保留前段。\n同段前句。可\n保留后段。", trigger: confirm)
+        try await wait("延迟翻译未到达模拟服务") { InteractionModel.isReplyHeld }
+        editor.textStorage!.replaceCharacters(in: editor.selectedRange(), with: "user edit")
+        editor.setSelectedRange(NSRange(location: 0, length: 9))
+        InteractionModel.releaseReply()
+        try await Task.sleep(for: .milliseconds(300))
+        try expect(editor.string == "user edit", "等待翻译时修改的原文被过期译文覆盖")
 
         window.makeFirstResponder(editor)
         let savedPrefix = "🙂草稿 A"
@@ -1062,9 +1068,411 @@ private enum AIInteractionCheck {
         try expect(DictationHistory.shared.items.first == "改天再聊吧。" && !DictationHistory.shared.items.contains(orphan),
                    "切走后的听写应以润色后的文字记入最近听写")
         try expect(editor.string == spokenPrefix + "旧后文", "切走后的听写不得上屏")
+        func checkOffline() async throws {
+            // Exercise the real decoder with an isolated lexicon and an intercepted cloud transport.
+            let offlineDB = temp.appendingPathComponent("offline.sqlite3")
+            let localPolicy = AISettings(databaseURL: offlineDB)
+            let localStore = try PinyinLexicon(url: offlineDB)
+            let localEngine = PinyinEngine(resources: URL(fileURLWithPath: CommandLine.arguments[1]),
+                                           userDirectory: temp.appendingPathComponent("rime"), databaseURL: offlineDB)
+            let localService = AIService(settings: localPolicy, session: URLSession(configuration: http),
+                                         throttle: AIRequestThrottle(limit: 1000), retryDelay: .milliseconds(20))
+            let localShortcuts = ShortcutSettings(databaseURL: offlineDB)
+            editor.composition = PinyinComposition(engine: localEngine, settings: localShortcuts,
+                                                   aiSettings: localPolicy, service: localService, actionPasteboard: clipboard)
+            let initialCalls = InteractionModel.calls.count
+            let resources = URL(fileURLWithPath: CommandLine.arguments[1])
+            for input in ["fuwuqideCPUshiyonglvyouyichang", "fuwuqidecpushiyonglvyouyichang"] {
+                let parts = localEngine.sentenceSegments(input)
+                let mixed = await OfflineInput.shared.sentence(resources: resources, context: "检查", parts: parts,
+                                                               syllables: localEngine.offlineSyllables)
+                try expect(mixed?.contains("CPU") == true && mixed?.count == 13, "混输丢失缩写或扩写：\(input) → \(mixed ?? "空")")
+            }
+            let follow = await OfflineInput.shared.predictions(resources: resources, context: "数据库连接", limit: 3)
+            try expect(!follow.isEmpty && !follow.contains("数据库"), "预测词重复了刚输入的内容")
+            for existing in NSApp.windows.compactMap({ $0 as? CandidateWindow }) { existing.dismiss() }
+            let defaults = try localPolicy.configuration()
+            try expect(!defaults.isConfigured && defaults.sentenceMode == .localFirst, "新用户应可直接离线组句")
+            try localStore.setPredictionEnabled(true)
+            try localStore.upsertPersonalWord(code: "womenmingtianjian", term: "我门名田见", uses: 99)
+            setText("")
+            pinyin("womenmingtianjian")
+            let initialWords = visibleWords()
+            try expect(initialWords.first == "我门名田见", "个人词应稳居首选，实际为 \(initialWords)，编辑区为 \(editor.string)")
+            try await wait("本机整句未就绪") { detail.contains("本机 AI") && detail.contains("我们明天见") }
+            try expect(visibleWords() == initialWords && editor.string == "womenmingtianjian", "异步结果移动了候选或提前上屏")
+            key(kVK_Tab, "\t")
+            try expect(editor.string == "我们明天见" && !editor.hasMarkedText(), "本机整句应严格覆盖当前拼音")
+            try await wait("上屏后没有预测") { visibleWords().count == 3 }
+            func checkPredictionSpace(_ stage: String) throws {
+                let before = editor.string
+                key(kVK_Space, " ")
+                try expect(editor.string == before + " " && !editor.hasMarkedText() && panel == nil,
+                           "\(stage)按空格应关闭预测并输入一个空格")
+            }
+            try checkPredictionSpace("本机整句上屏后")
+            // Most checks compare with the model's own order, so start each from no learned habits.
+            func commitForPrediction(_ prefix: String = "", keepHabits: Bool = false) {
+                if !keepHabits { _ = try? localStore.clearPredictionHabits() }
+                setText(prefix, NSRange(location: prefix.utf16.count, length: 0))
+                pinyin("mingtian")
+                key(kVK_Space, " ")
+            }
+            func showPrediction(_ prefix: String = "", keepHabits: Bool = false, line: Int = #line) async throws {
+                commitForPrediction(prefix, keepHabits: keepHabits)
+                try await wait("第 \(line) 行确认「\(editor.string)」后没有显示预测") { !visibleWords().isEmpty && !editor.hasMarkedText() }
+            }
+            func handled(_ code: Int, _ text: String, _ flags: NSEvent.ModifierFlags = []) -> Bool {
+                let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: window.windowNumber,
+                                             context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: UInt16(code))!
+                return editor.composition.handle(event, client: .trial(editor))
+            }
+            let original = "明天"
+            let digits = [(kVK_ANSI_1, "1"), (kVK_ANSI_2, "2"), (kVK_ANSI_3, "3")]
+            // A prediction request is pending until the main actor yields. Digits and spaces still belong to the host.
+            for (code, text) in [(kVK_Space, " ")] + digits {
+                commitForPrediction()
+                try expect(editor.string == original && panel == nil && !editor.hasMarkedText(), "普通拼音未用空格确认首选")
+                key(code, text)
+                try expect(editor.string == original + text, "预测未显示时吞掉了按键 \(code)")
+            }
+            try await showPrediction()
+            let allPredictions = visibleWords()
+            try expect(allPredictions.count == 3, "默认应显示三个预测，实际为 \(allPredictions)")
+            func checkPredictionLayout(_ expected: [String], selected: Int = 0, columns: Int? = nil, line: Int = #line) throws {
+                try expect(visibleWords() == expected && editor.string == original && panel?.selectedSlot == selected,
+                           "第 \(line) 行预测或高亮错误，实际为 \(visibleWords())，高亮为 \(panel?.selectedSlot ?? -1)")
+                let width = columns ?? expected.count
+                try expect(panel?.columnCount == width, "预测列数应为 \(width)")
+                for (slot, word) in expected.enumerated() {
+                    guard let button = findSegment(word) else { throw CheckFailure("找不到预测「\(word)」") }
+                    let label = slot / width == selected / width ? "\(slot % width + 1) \(word)" : word
+                    try expect((button.enclosingScrollView != nil) == (columns != nil) && button.accessibilityLabel() == label,
+                               "第 \(line) 行预测布局错误或未仅对高亮行编号，应为「\(label)」")
+                }
+            }
+            key(kVK_ANSI_Equal, "=")
+            try checkPredictionLayout(allPredictions, columns: 3)
+            key(kVK_ANSI_Minus, "-")
+            try checkPredictionLayout(allPredictions)
+            try checkPredictionSpace("普通拼音选词后")
+            for (slot, digit) in digits.enumerated() {
+                try await showPrediction()
+                let words = visibleWords()
+                try expect(words.count == 3, "数字选词前应显示三个预测")
+                key(digit.0, digit.1)
+                try expect(editor.string == original + words[slot] && !editor.hasMarkedText(), "数字 \(digit.1) 未选择对应预测")
+            }
+            try await wait("数字选词后没有连续预测") { visibleWords().count == 3 }
+            let continuation = editor.string + visibleWords()[1]
+            key(kVK_ANSI_2, "2")
+            try expect(editor.string == continuation, "数字 2 未接受第二个连续预测")
+            try await wait("再次数字选词后没有连续预测") { !visibleWords().isEmpty }
+            try checkPredictionSpace("连续预测时")
+            try await showPrediction()
+            cancel()
+            try expect(panel == nil && editor.string == original, "Esc 未关闭预测或改动了原文")
+            key(kVK_ANSI_1, "1")
+            key(kVK_Space, " ")
+            try expect(editor.string == original + "1 " && panel == nil, "Esc 收起后仍拦截数字或空格")
+            for (code, text, flags) in [(kVK_Tab, "\t", NSEvent.ModifierFlags()), (kVK_ANSI_1, "¡", .option),
+                                        (kVK_ANSI_2, "™", .option), (kVK_ANSI_3, "£", .option),
+                                        (kVK_ANSI_2, "2", .command)] {
+                try await showPrediction()
+                try expect(!handled(code, text, flags) && editor.string == original && panel == nil,
+                           "预测拦截了 Tab 或带修饰键的数字 \(code)")
+            }
+            try await showPrediction()
+            key(kVK_ANSI_1, "!", .shift)
+            try expect(editor.string == original + "！" && panel == nil, "Shift+1 应正常输入中文标点，不能选中预测")
+            // A single row of predictions leaves the arrow keys to the document.
+            for code in [kVK_RightArrow, kVK_LeftArrow, kVK_DownArrow, kVK_UpArrow] {
+                try await showPrediction()
+                try expect(!handled(code, "") && editor.string == original && panel == nil && !editor.hasMarkedText(),
+                           "单行预测拦截了方向键 \(code)")
+            }
+            for (code, bracket, symbol) in [(kVK_ANSI_LeftBracket, "[", "【"), (kVK_ANSI_RightBracket, "]", "】")] {
+                try await showPrediction()
+                key(code, bracket)
+                try expect(editor.string == original + symbol && panel == nil, "按 \(bracket) 应输入标点，不能从预测取字")
+            }
+            let previousPageSize = try localStore.candidatePageSize()
+            try localStore.setCandidatePageSize(2)
+            let firstRow = Array(allPredictions.prefix(2))
+            try await showPrediction()
+            try checkPredictionLayout(firstRow)
+            // Nothing to collapse yet: the previous-page key is typed as usual.
+            key(kVK_ANSI_Minus, "-")
+            try expect(panel == nil && editor.string.hasPrefix(original) && editor.string.count == original.count + 1,
+                       "单行预测吞掉了 -，实际为「\(editor.string)」")
+            try await showPrediction()
+            key(kVK_ANSI_Equal, "=")
+            try checkPredictionLayout(allPredictions, columns: 2)
+            for (code, text, slot) in [(kVK_ANSI_Equal, "=", 2), (kVK_ANSI_Equal, "=", 2), (kVK_ANSI_Minus, "-", 0),
+                                       (kVK_DownArrow, "", 2), (kVK_UpArrow, "", 0)] {
+                try expect(handled(code, text), "预测网格未处理按键 \(code)")
+                try checkPredictionLayout(allPredictions, selected: slot, columns: 2)
+            }
+            key(kVK_ANSI_Minus, "-")
+            try checkPredictionLayout(firstRow)
+            func moveToLastRow() throws {
+                key(kVK_ANSI_Equal, "=")
+                key(kVK_ANSI_Equal, "=")
+                try checkPredictionLayout(allPredictions, selected: 2, columns: 2)
+            }
+            try moveToLastRow()
+            key(kVK_ANSI_1, "1")
+            try expect(editor.string == original + allPredictions[2] && !editor.hasMarkedText(), "第二行按 1 未选择第三个预测")
+            let nextWords = await OfflineInput.shared.predictions(resources: resources, context: editor.string, limit: 3)
+            try await wait("跨行选词后连续预测未恢复单行首项高亮") {
+                guard let first = nextWords.first else { return false }
+                return visibleWords() == Array(nextWords.prefix(2)) && panel?.selectedSlot == 0 && findSegment(first)?.enclosingScrollView == nil
+            }
+            try checkPredictionSpace("跨行选词后的连续预测中")
+            for (code, text) in [(kVK_ANSI_2, "2"), (kVK_ANSI_3, "3"), (kVK_Space, " ")] {
+                try await showPrediction()
+                try moveToLastRow()
+                key(code, text)
+                try expect(editor.string == original + text && panel == nil, "预测末行应透传空格或无对应候选的数字 \(code)")
+            }
+            try localShortcuts.set(ShortcutKey(kVK_ANSI_Equal, "=", modifiers: .control), for: .nextPage)
+            try localShortcuts.set(ShortcutKey(kVK_ANSI_Minus, "-", modifiers: .control), for: .previousPage)
+            try await showPrediction()
+            for (code, text, slot) in [(kVK_ANSI_Equal, "=", 0), (kVK_ANSI_Equal, "=", 2), (kVK_ANSI_Minus, "-", 0)] {
+                try expect(handled(code, text, .control), "预测网格未处理自定义翻页键 \(code)")
+                try checkPredictionLayout(allPredictions, selected: slot, columns: 2)
+            }
+            key(kVK_ANSI_Minus, "-", .control)
+            try checkPredictionLayout(firstRow)
+            key(kVK_ANSI_Equal, "=", .control)
+            try checkPredictionLayout(allPredictions, columns: 2)
+            cancel()
+            try expect(panel == nil && editor.string == original, "展开预测后按 Esc 应直接关闭且不改动原文")
+            for action in [ShortcutAction.previousPage, .nextPage] {
+                try localShortcuts.set(action.standard, for: action)
+            }
+            try localStore.setCandidatePageSize(previousPageSize)
+            try await showPrediction()
+            let beforeHover = editor.string
+            guard let predictionPanel = panel, let hoveredWord = visibleWords().last,
+                  let hovered = findSegment(hoveredWord) else { throw CheckFailure("找不到可悬停的预测") }
+            predictionPanel.contentView?.layoutSubtreeIfNeeded()
+            let center = NSPoint(x: hovered.bounds.midX, y: hovered.bounds.midY)
+            let motion = NSEvent.mouseEvent(with: .mouseMoved, location: hovered.convert(center, to: nil), modifierFlags: [],
+                                            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: predictionPanel.windowNumber,
+                                            context: nil, eventNumber: 1, clickCount: 0, pressure: 0)!
+            predictionPanel.sendEvent(motion)
+            try expect(hovered.isAccessibilitySelected() && editor.string == beforeHover, "悬停未高亮预测或提前上屏")
+            try checkPredictionSpace("鼠标悬停后")
+            try await showPrediction()
+            guard let clicked = visibleWords().last, let button = findSegment(clicked) else { throw CheckFailure("找不到预测按钮") }
+            button.performClick(nil)
+            try expect(editor.string == original + clicked && !editor.hasMarkedText(), "鼠标点击未选择对应预测")
+            try await showPrediction()
+            try localShortcuts.set(ShortcutKey(kVK_Return, "↩", modifiers: .control), for: .commit)
+            try expect(!handled(kVK_Return, "\r", .control) && editor.string == original && panel == nil,
+                       "自定义拼音确认键不应接受预测")
+            try localShortcuts.set(ShortcutAction.commit.standard, for: .commit)
+            try localShortcuts.set(ShortcutKey(kVK_ANSI_7, "7", modifiers: .control), for: .candidate(2))
+            try await showPrediction()
+            try expect(!handled(kVK_ANSI_7, "7", .control) && editor.string == original && panel == nil,
+                       "改绑的拼音第二候选键不应接受预测")
+            try await showPrediction()
+            try checkPredictionLayout(allPredictions)
+            key(kVK_ANSI_2, "2")
+            try expect(editor.string == original + allPredictions[1], "改绑拼音候选后数字 2 仍应选择第二个预测")
+            try localShortcuts.set(ShortcutAction.candidate(2).standard, for: .candidate(2))
+            try await showPrediction()
+            pinyin("ni")
+            try expect(editor.hasMarkedText() && editor.string == original + "ni", "新拼音未替换预测窗口")
+            for (code, text) in [(kVK_Tab, "\t"), (kVK_Space, " "), (kVK_ANSI_1, "1")] {
+                try await showPrediction()
+                editor.setSelectedRange(NSRange(location: 0, length: 0))
+                try expect(!handled(code, text) && editor.string == original && panel == nil, "移动光标后误收预测按键 \(code)")
+            }
+            for (code, text) in [(kVK_ANSI_4, "4"), (kVK_ANSI_0, "0"), (kVK_Return, "\r"), (kVK_Delete, "\u{7f}"), (kVK_LeftArrow, "")] {
+                try await showPrediction()
+                try expect(!handled(code, text) && panel == nil && editor.string == original, "预测拦截了宿主按键 \(code)")
+            }
+            try await showPrediction()
+            editor.composition.applyInputMode(.english, client: .trial(editor))
+            try expect(!handled(kVK_Space, " ") && panel == nil && editor.string == original, "切到英文后仍可接受旧预测")
+            editor.composition.applyInputMode(.chinese, client: .trial(editor))
+            do {
+                final class SecureField: NSSecureTextField, NSTextViewDelegate {}
+                let secure = SecureField(frame: .zero)
+                let previous = editor.delegate
+                defer { editor.delegate = previous; withExtendedLifetime(secure) {} }
+                try await showPrediction()
+                editor.delegate = secure
+                try expect(!handled(kVK_ANSI_1, "1") && panel == nil && editor.string == original, "安全输入框接收了先前的预测")
+            }
+            do {
+                let previous = editor.isFieldEditor
+                defer { editor.isFieldEditor = previous }
+                editor.isFieldEditor = true
+                try await showPrediction()
+                try expect(!handled(kVK_Tab, "\t") && editor.string == original, "单行输入框应保留 Tab 焦点导航")
+            }
+            // Habits: an accepted prediction leads next time; a word typed right after needs two repetitions.
+            try await showPrediction()
+            let modelOrder = visibleWords()
+            key(kVK_ANSI_3, "3")
+            try expect(editor.string == original + modelOrder[2], "数字 3 未选择第三个预测")
+            try await showPrediction(keepHabits: true)
+            try expect(visibleWords().first == modelOrder[2] && Set(visibleWords()).isSuperset(of: modelOrder.prefix(2)),
+                       "接受过的预测下次未排在首位：\(visibleWords())")
+            var typedWord = ""
+            for round in 1...3 {
+                try await showPrediction(keepHabits: true)
+                if round == 3 { break }
+                pinyin("huiyi")
+                key(kVK_Space, " ")
+                typedWord = String(editor.string.dropFirst(original.count))
+                try expect(typedWord.count == 2 && !editor.hasMarkedText(), "未能在「明天」后接着输入 huiyi：\(editor.string)")
+                if round == 1 {
+                    try await showPrediction(keepHabits: true)
+                    try expect(visibleWords().first == modelOrder[2] && !visibleWords().prefix(2).contains(typedWord) || modelOrder.contains(typedWord),
+                               "只接着打过一次的词不应马上排到前面")
+                }
+            }
+            try expect(visibleWords().prefix(2).contains(typedWord), "接着打过两次的「\(typedWord)」未进入预测前列：\(visibleWords())")
+            try localStore.setPredictionEnabled(false)
+            _ = try localStore.clearPredictionHabits()
+            commitForPrediction()
+            pinyin("huiyi")
+            key(kVK_Space, " ")
+            let habitsWhileOff = try localStore.predictionHabitCount()
+            try expect(habitsWhileOff == 0, "关闭上屏预测时仍在学习预测习惯")
+            try localStore.setPredictionEnabled(true)
+
+            try localStore.setPredictionCount(2)
+            try localStore.setContinuousPredictionEnabled(false)
+            try await showPrediction()
+            try expect(visibleWords().count == 2, "未应用预测数量设置")
+            key(kVK_ANSI_3, "3")
+            try expect(editor.string == original + "3" && panel == nil, "两个预测时应透传普通数字 3")
+            try await showPrediction()
+            let lastPrediction = visibleWords().last
+            key(kVK_ANSI_2, "2")
+            try await Task.sleep(for: .milliseconds(120))
+            try expect(lastPrediction != nil && editor.string == original + (lastPrediction ?? "") && panel == nil,
+                       "关闭连续预测后未正确选词或又出现候选")
+            for (prefix, code, text, slot) in [("https://example.org/", kVK_ANSI_1, "1", 0),
+                                               ("let x = ", kVK_ANSI_2, "2", 1),
+                                               ("/usr/local/", kVK_ANSI_1, "1", 0)] {
+                try await showPrediction(prefix)
+                let words = visibleWords()
+                try expect(words.count == 2 && editor.string == prefix + original, "中文模式下技术文本阻止了预测或改动了前文")
+                key(code, text)
+                try expect(editor.string == prefix + original + words[slot], "数字无法在技术文本中接受预测")
+            }
+            try localStore.setPredictionEnabled(false)
+            setText("")
+            pinyin("womenmingtianjian")
+            key(kVK_Return, "\r")
+            try await Task.sleep(for: .milliseconds(150))
+            try expect(panel == nil && editor.string == "womenmingtianjian", "旧组句覆盖了已确认的原文")
+            var local = defaults
+            local.compatible = config.compatible
+            local.automaticEnabled = true
+            local.minimumLength = 1
+            local.delay = 0
+            local.sentenceMode = .localOnly
+            try localPolicy.save(local, replacing: defaults, keys: [:])
+            setText("")
+            pinyin("womenmingtianjian")
+            convertGesture()
+            try await wait("仅本机模式没有生成整句") { detail.contains("我们明天见") }
+            var disabled = local
+            disabled.sentenceMode = .off
+            try localPolicy.save(disabled, replacing: local, keys: [:])
+            setText("")
+            pinyin("womenmingtianjian")
+            convertGesture()
+            try await Task.sleep(for: .milliseconds(150))
+            try expect(detail.isEmpty, "关闭整句后仍有建议")
+            var preferred = local
+            preferred.sentenceMode = .localFirst
+            try localPolicy.save(preferred, replacing: disabled, keys: [:])
+            setText("")
+            pinyin("nihao")
+            try await Task.sleep(for: .milliseconds(160))
+            try expect(detail.isEmpty && visibleWords().first == "你好", "与首选相同的建议重复显示")
+            try expect(InteractionModel.calls.count == initialCalls, "离线输入触发了云端请求")
+            _ = try await freshConversion()
+            try expect(InteractionModel.calls.count == initialCalls + 1, "本机优先模式未能手动调用云端")
+            var cloud = preferred
+            cloud.sentenceMode = .cloudFirst
+            cloud.automaticEnabled = false
+            try localPolicy.save(cloud, replacing: preferred, keys: [:])
+            let input = "womenmingtianjian"
+            // Different suffixes bypass the cloud cache without changing the local decoder's preceding context.
+            func holdFinalAttempt(suffix: String, manual: Bool) async throws -> Int {
+                setText(suffix)
+                let start = InteractionModel.calls.count
+                InteractionModel.holdNextReply()
+                pinyin(input)
+                if manual {
+                    try await Task.sleep(for: .milliseconds(150))
+                    try expect(InteractionModel.calls.count == start && detail.isEmpty, "关闭自动触发后云端优先仍自行请求或显示了本机建议")
+                    convertGesture()
+                }
+                for attempt in 0...AIService.transientRetries {
+                    try await wait("云端优先未发起第 \(attempt + 1) 次请求") { InteractionModel.isReplyHeld }
+                    let calls = InteractionModel.calls
+                    try expect(calls.count == start + attempt + 1 && calls.last?.input?.spelling == input &&
+                               calls.last?.input?.after == suffix, "云端重试未使用当前整段拼音和后文")
+                    try expect(!detail.contains("Tab") && !detail.contains("本机 AI"), "云端仍在重试时显示了本机整句")
+                    if attempt == AIService.transientRetries { break }
+                    InteractionModel.holdNextReply()
+                    InteractionModel.releaseReply(status: 503)
+                }
+                try await wait("最后一次重试返回前未保持云端请求状态") { detail.contains("转换中") || detail.contains("Tab") }
+                try expect(!detail.contains("本机 AI") && !detail.contains("Tab") && editor.string == input + suffix &&
+                           editor.hasMarkedText(), "重试尚未耗尽便显示了本机建议或提前上屏")
+                return start + AIService.transientRetries + 1
+            }
+            let successCount = try await holdFinalAttempt(suffix: "。", manual: true)
+            InteractionModel.releaseReply()
+            try await wait("重试成功后没有显示云端结果") { detail.contains("我们明天建") && detail.contains("Tab") }
+            try await Task.sleep(for: .milliseconds(150))
+            try expect(InteractionModel.calls.count == successCount && detail.contains("我们明天建") && !detail.contains("本机 AI"),
+                       "云端重试成功后又请求或被本机结果覆盖")
+            var automaticCloud = cloud
+            automaticCloud.automaticEnabled = true
+            automaticCloud.manualEnabled = false
+            automaticCloud.minimumLength = 5
+            automaticCloud.delay = 0.05
+            try localPolicy.save(automaticCloud, replacing: cloud, keys: [:])
+            for stale in [false, true] {
+                let cancelledCount = try await holdFinalAttempt(suffix: stale ? "？" : "！", manual: false)
+                if stale {
+                    let mark = editor.markedRange()
+                    editor.textStorage!.replaceCharacters(in: NSRange(location: NSMaxRange(mark), length: 1), with: "！")
+                    editor.setMarkedText(input, selectedRange: NSRange(location: mark.length, length: 0), replacementRange: mark)
+                } else { cancel() }
+                InteractionModel.releaseReply(status: 503)
+                try await Task.sleep(for: .milliseconds(200))
+                try expect(detail.isEmpty && editor.string == input + "！" && editor.hasMarkedText() &&
+                           InteractionModel.calls.count == cancelledCount, "取消或后文变更后仍然回退本机、重试或改动组字")
+            }
+            let failedCount = try await holdFinalAttempt(suffix: "", manual: false)
+            InteractionModel.releaseReply(status: 503)
+            try await wait("云端重试耗尽后未回退本机整句") {
+                detail.contains("本机 AI") && detail.contains("我们明天见") && detail.contains("Tab")
+            }
+            try expect(InteractionModel.calls.count == failedCount && editor.string == input && editor.hasMarkedText(),
+                       "本机回退时额外请求或提前上屏")
+            key(kVK_Tab, "\t")
+            try expect(editor.string == "我们明天见" && !editor.hasMarkedText(), "Tab 未确认本机回退整句")
+            setText("")
+            print("离线组句、预测与按键透传通过，本机优先可手动增强，云端优先仅在重试耗尽后回退本机。")
+        }
+        try await checkOffline()
         print("听写原文立即上屏，自动润色仅替换本次转写，继续编辑与超时均保留原文。")
         print("最近听写与切走后复制的内容均为润色后的文字，润色失败保留原文。")
-        print("中英文动作菜单、原地转换与换词、只读解释、双向翻译预览及确认通过")
+        print("中英文动作菜单、原地转换与换词、只读解释、双向翻译直接替换及取消通过")
         print("AI 编辑器验收通过：上下文消歧、本地候选外的整句纠错、完整上屏、分段前缀、拒绝扩写、缓存复用、门槛与去抖、过期请求及选区和段落润色")
 
     }

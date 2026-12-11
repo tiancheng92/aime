@@ -6,10 +6,13 @@ import InputMethodKit
 func AXIsProcessTrusted() -> Bool { false }
 
 private final class MockSystemClient: NSObject, IMKTextInput {
+    var bundleID: String? = ""
     var text = ""
     var selection = NSRange(location: 0, length: 0)
     var marked = NSRange(location: NSNotFound, length: 0)
     var requiresExactReadsWithoutLength = false
+    var staleMarkedOrigin: Int?
+    var screenCaret: NSRect?
     var insertions = 0
 
     func reset(_ value: String = "", caret: Int? = nil) {
@@ -61,28 +64,41 @@ private final class MockSystemClient: NSObject, IMKTextInput {
         }
     }
 
-    func selectedRange() -> NSRange { selection }
-    func markedRange() -> NSRange { marked }
+    func selectedRange() -> NSRange { screenCaret == nil ? selection : NSRange(location: 0, length: 0) }
+    func markedRange() -> NSRange {
+        if screenCaret != nil, marked.length > 0, marked.location != NSNotFound {
+            return NSRange(location: 0, length: marked.length)
+        }
+        if let staleMarkedOrigin, marked.length > 0, marked.location != NSNotFound {
+            return NSRange(location: staleMarkedOrigin, length: marked.length)
+        }
+        return marked
+    }
     func attributedSubstring(from range: NSRange) -> NSAttributedString! {
         var actual = NSRange(location: NSNotFound, length: 0)
         guard let str = string(from: range, actualRange: &actual) else { return nil }
         return NSAttributedString(string: str)
     }
     func length() -> Int {
-        if requiresExactReadsWithoutLength { return 0 }
+        if requiresExactReadsWithoutLength || screenCaret != nil { return 0 }
         return (text as NSString).length
     }
     func characterIndex(for point: NSPoint, tracking mappingMode: IMKLocationToOffsetMappingMode, inMarkedRange: UnsafeMutablePointer<ObjCBool>!) -> Int { 0 }
-    func attributes(forCharacterIndex index: Int, lineHeightRectangle lineRect: UnsafeMutablePointer<NSRect>!) -> [AnyHashable : Any]! { [:] }
+    func attributes(forCharacterIndex index: Int, lineHeightRectangle lineRect: UnsafeMutablePointer<NSRect>!) -> [AnyHashable : Any]! {
+        if let screenCaret { lineRect?.pointee = screenCaret }
+        return [:]
+    }
     func validAttributesForMarkedText() -> [Any]! { [] }
     func overrideKeyboard(withKeyboardNamed keyboardUniqueName: String!) {}
     func selectMode(_ modeIdentifier: String!) {}
     func supportsUnicode() -> Bool { true }
-    func bundleIdentifier() -> String! { "" }
+    func bundleIdentifier() -> String! { bundleID }
     func windowLevel() -> CGWindowLevel { 0 }
     func supportsProperty(_ property: TSMDocumentPropertyTag) -> Bool { true }
     func uniqueClientIdentifierString() -> String! { "mock-system-client" }
     func string(from range: NSRange, actualRange: NSRangePointer!) -> String! {
+        if screenCaret != nil { return nil }
+        if staleMarkedOrigin != nil, marked.location != NSNotFound { return nil }
         let visible = text as NSString
         guard range.location >= 0, range.location <= visible.length else { return nil }
         if requiresExactReadsWithoutLength && range.length > visible.length - range.location {
@@ -100,6 +116,14 @@ private final class MockSystemClient: NSObject, IMKTextInput {
 @main
 @MainActor
 enum TrialCheck {
+    private static let letterKeys = [
+        kVK_ANSI_A, kVK_ANSI_B, kVK_ANSI_C, kVK_ANSI_D, kVK_ANSI_E, kVK_ANSI_F,
+        kVK_ANSI_G, kVK_ANSI_H, kVK_ANSI_I, kVK_ANSI_J, kVK_ANSI_K, kVK_ANSI_L,
+        kVK_ANSI_M, kVK_ANSI_N, kVK_ANSI_O, kVK_ANSI_P, kVK_ANSI_Q, kVK_ANSI_R,
+        kVK_ANSI_S, kVK_ANSI_T, kVK_ANSI_U, kVK_ANSI_V, kVK_ANSI_W, kVK_ANSI_X,
+        kVK_ANSI_Y, kVK_ANSI_Z
+    ]
+
     static func main() throws {
         guard CommandLine.arguments.count == 2 else {
             throw NSError(domain: "AIME", code: 1, userInfo: [NSLocalizedDescriptionKey: "请指定 Rime 资源目录。"])
@@ -110,8 +134,11 @@ enum TrialCheck {
         _ = NSApplication.shared
         var imkResult: Result<Void, Error>?
         Task { @MainActor in
-            do { try await testIMKSentenceWithoutLength(); imkResult = .success(()) }
-            catch { imkResult = .failure(error) }
+            do {
+                try await testIMKSentenceWithoutLength()
+                try await testIMKOfflineAssistance(resources: resources, temp: temp)
+                imkResult = .success(())
+            } catch { imkResult = .failure(error) }
         }
         while imkResult == nil { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
         try imkResult!.get()
@@ -138,11 +165,6 @@ enum TrialCheck {
             for (code, key) in [(kVK_ANSI_N, "n"), (kVK_ANSI_I, "i"), (kVK_ANSI_H, "h"),
                                 (kVK_ANSI_A, "a"), (kVK_ANSI_O, "o")] { type(code, key) }
         }
-        let letterKeys = [kVK_ANSI_A, kVK_ANSI_B, kVK_ANSI_C, kVK_ANSI_D, kVK_ANSI_E, kVK_ANSI_F,
-                          kVK_ANSI_G, kVK_ANSI_H, kVK_ANSI_I, kVK_ANSI_J, kVK_ANSI_K, kVK_ANSI_L,
-                          kVK_ANSI_M, kVK_ANSI_N, kVK_ANSI_O, kVK_ANSI_P, kVK_ANSI_Q, kVK_ANSI_R,
-                          kVK_ANSI_S, kVK_ANSI_T, kVK_ANSI_U, kVK_ANSI_V, kVK_ANSI_W, kVK_ANSI_X,
-                          kVK_ANSI_Y, kVK_ANSI_Z]
         func letters(_ text: String) {
             for c in text {
                 let lower = String(c).lowercased().utf8.first!
@@ -496,8 +518,24 @@ enum TrialCheck {
         try lexicon.setCandidatePageSize(1)
         oldButton.performClick(nil)
         precondition(editor.string == beforePaging + "shi" && visibleWords() == [all[0]])
-        oldButton.performClick(nil)
-        precondition(editor.hasMarkedText(), "旧按钮不能选择新页面中的词")
+        // Buttons are reused across refreshes, so staleness is about the press: a press that began on one word
+        // must not choose the word that replaced it before the release.
+        let pressed = row.arrangedSubviews[0] as! NSButton
+        let pressedWord = pressed.toolTip
+        final class DuringPress: @unchecked Sendable { var run: () -> Void = {} }
+        let duringPress = DuringPress()
+        duringPress.run = {
+            letters("a")
+            NSApp.postEvent(mouseEvent(.leftMouseUp, at: pressed), atStart: false)
+        }
+        let refresh = Timer(timeInterval: 0, repeats: false) { _ in duringPress.run() }
+        RunLoop.main.add(refresh, forMode: .eventTracking)
+        panel.sendEvent(mouseEvent(.leftMouseDown, at: pressed))
+        refresh.invalidate()
+        precondition(editor.hasMarkedText() && editor.string == beforePaging + "shia" && pressed.toolTip != pressedWord,
+                     "按下后被替换的候选不能被选中：\(editor.string)，按钮现为 \(pressed.toolTip ?? "")")
+        type(kVK_Delete, "\u{7f}")
+        precondition(editor.string == beforePaging + "shi" && visibleWords() == [all[0]], "退格后应回到原候选")
         let probe = PinyinEngine(resources: resources, userDirectory: temp.appendingPathComponent("rime"), databaseURL: database)
         try lexicon.setCandidatePageSize(2)
         let sizeTwo = probe.candidates(for: "shi", limit: 90, context: beforePaging)
@@ -758,6 +796,170 @@ enum TrialCheck {
             precondition(source.original == longSentence, "未找到句末时误把读取上限当成文末")
         }
         print("IMK 未提供文档长度时，段中和文末取句、单次替换及旧结果作废检查通过。")
+    }
+
+    static func testIMKOfflineAssistance(resources: URL, temp: URL) async throws {
+        let db = temp.appendingPathComponent("imk.sqlite3")
+        let ai = AISettings(databaseURL: db)
+        let engine = PinyinEngine(resources: resources, userDirectory: temp.appendingPathComponent("rime"), databaseURL: db)
+        let composition = PinyinComposition(engine: engine, settings: ShortcutSettings(databaseURL: db),
+                                            aiSettings: ai, service: AIService(settings: ai))
+        defer { composition.reset() }
+        let first = MockSystemClient(), second = MockSystemClient()
+        let input = "womenmingtianjian"
+        // Keep the real decoder's answer distinct from the first ordinary candidate.
+        try PinyinLexicon(url: db).upsertPersonalWord(code: input, term: "我门名田见", uses: 99)
+        func send(_ client: MockSystemClient, _ code: Int, _ text: String, _ flags: NSEvent.ModifierFlags = []) -> Bool {
+            let key = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                                       windowNumber: 0, context: nil, characters: text, charactersIgnoringModifiers: text,
+                                       isARepeat: false, keyCode: UInt16(code))!
+            return composition.handle(key, client: .system(client))
+        }
+        func compose(_ spelling: String, initialCaret: Int = 0) {
+            composition.reset()
+            first.reset(caret: initialCaret)
+            for character in spelling {
+                precondition(send(first, letterKeys[Int(character.asciiValue! - 97)], String(character)))
+            }
+            precondition(first.text == spelling && first.marked.length == spelling.utf16.count)
+        }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func panelViews() -> [NSView] {
+            guard let view = NSApp.windows.compactMap({ $0 as? CandidateWindow }).first(where: \.isVisible)?.contentView
+            else { return [] }
+            return descendants(view).filter { !$0.isHiddenOrHasHiddenAncestor }
+        }
+        func waitFor(_ message: String, _ ready: () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(5)
+            while !ready() && Date() < deadline { try await Task.sleep(for: .milliseconds(12)) }
+            precondition(ready(), message)
+        }
+        func showSentence() async throws {
+            compose(input)
+            try await waitFor("IMK 未显示本机整句") {
+                panelViews().compactMap { $0 as? NSTextView }.contains { $0.string.contains("我们明天见") }
+            }
+        }
+
+        // A second IMK client may have exactly the same preedit, document and caret.
+        try await showSentence()
+        second.reset(first.text)
+        second.marked = first.marked
+        precondition(!send(second, kVK_Tab, "\t") && first.insertions == 0 && second.insertions == 0)
+        precondition(first.text == input && second.text == input && panelViews().isEmpty)
+        try await showSentence()
+        first.selection.location -= 1
+        _ = send(first, kVK_Tab, "\t")
+        precondition(first.insertions == 0 && first.text == input, "移动光标后仍提交了过期整句")
+        try await showSentence()
+        first.bundleID = "invalid.aime.mock.inactive"
+        precondition(!send(first, kVK_Tab, "\t") && first.insertions == 0 && panelViews().isEmpty,
+                     "失去前台焦点的客户仍能提交整句")
+        first.bundleID = ""
+        compose(input)
+        precondition(!send(second, kVK_Tab, "\t"))
+        try await Task.sleep(for: .milliseconds(160))
+        precondition(panelViews().isEmpty && first.insertions == 0 && second.insertions == 0, "切换客户后旧结果重新出现")
+
+        func commitWord(initialCaret: Int = 0) {
+            compose("mingtian", initialCaret: initialCaret)
+            precondition(send(first, kVK_Space, " ") && first.text == "明天" && first.marked.length == 0)
+        }
+        func showPrediction(initialCaret: Int = 0, unmarked: NSRange = NSRange(location: NSNotFound, length: 0)) async throws {
+            commitWord(initialCaret: initialCaret)
+            first.marked = unmarked
+            try await waitFor("模拟 IMK 客户端未收到上屏预测") {
+                panelViews().compactMap { $0 as? NSButton }.contains { $0.toolTip != nil }
+            }
+        }
+        let store = try PinyinLexicon(url: db)
+        commitWord()
+        try await Task.sleep(for: .milliseconds(150))
+        precondition(panelViews().isEmpty && !send(first, kVK_ANSI_1, "1"), "默认不应提示联想或拦截数字")
+        try store.setPredictionEnabled(true)
+        for id in [nil, ""] as [String?] {
+            first.bundleID = id
+            // The first IMK selection can still point into the previous, now empty draft.
+            first.staleMarkedOrigin = id == nil ? 2 : nil
+            try await showPrediction(initialCaret: 2)
+            let chosen = panelViews().compactMap { ($0 as? NSButton)?.toolTip }.first!
+            precondition(send(first, kVK_ANSI_1, "1"))
+            try await waitFor("无应用标识时数字未接受预测") { first.text == "明天" + chosen }
+        }
+        first.staleMarkedOrigin = nil
+        for (code, text, flags) in [(kVK_Tab, "\t", NSEvent.ModifierFlags()), (kVK_ANSI_S, "s", .command),
+                                    (kVK_ANSI_1, "¡", .option), (kVK_ANSI_1, "1", [.option, .command])] {
+            try await showPrediction()
+            precondition(!send(first, code, text, flags) && first.text == "明天" && panelViews().isEmpty,
+                         "无辅助功能授权时预测拦截宿主快捷键")
+        }
+        try await showPrediction()
+        first.selection.location = 0
+        precondition(!send(first, kVK_ANSI_1, "1") && first.text == "明天", "预测写到了移动后的光标")
+        try await showPrediction()
+        second.reset(first.text)
+        precondition(!send(second, kVK_ANSI_1, "1") && first.text == "明天" && second.text == "明天",
+                     "另一客户误收预测")
+        try await showPrediction()
+        precondition(send(first, kVK_ANSI_1, "1") && first.text == "明天",
+                     "系统选词应在返回 IMK 按键回调后复核焦点")
+        first.selection.location = 0
+        try await Task.sleep(for: .milliseconds(80))
+        precondition(first.text == "明天" && panelViews().isEmpty, "按键后光标已移动，不能再写入预测")
+        // IMK can return NSNotFound for both fields once the host commits the word.
+        try await showPrediction(unmarked: NSRange(location: NSNotFound, length: NSNotFound))
+        let chosen = panelViews().compactMap { ($0 as? NSButton)?.toolTip }.first!
+        precondition(send(first, kVK_ANSI_1, "1"))
+        try await waitFor("返回 IMK 回调后未上屏预测词") { first.text == "明天" + chosen }
+        let field = AXUIElementCreateApplication(1001)
+        let timeout = CompositionTarget.FocusedElementLookup.unavailable(.cannotComplete)
+        precondition(timeout.matches(field, allowTransientTimeout: true))
+        precondition(!timeout.matches(field, allowTransientTimeout: false))
+        precondition(!CompositionTarget.FocusedElementLookup.element(AXUIElementCreateApplication(1002)).matches(field))
+        // A terminal may have no readable document or logical offsets, only a screen caret.
+        first.screenCaret = NSRect(x: 80, y: 100, width: 1, height: 18)
+        try await showPrediction()
+        precondition(!send(first, kVK_Space, " ") && first.text == "明天" && panelViews().isEmpty,
+                     "只有屏幕光标时应透传空格")
+        try await showPrediction()
+        let suggestion = panelViews().compactMap { ($0 as? NSButton)?.toolTip }.first!
+        precondition(send(first, kVK_ANSI_1, "1"))
+        precondition(first.text == "明天" + suggestion, "仅有屏幕光标时必须在按键回调内完成选词")
+        try await waitFor("只有屏幕光标时没有连续预测") { !panelViews().isEmpty }
+        first.screenCaret?.origin.x += 10
+        precondition(!send(first, kVK_ANSI_1, "1") && first.text == "明天" + suggestion && panelViews().isEmpty,
+                     "屏幕光标改变后误收了预测按键")
+        try store.setPredictionCount(20)
+        try store.setCandidatePageSize(9)
+        try await showPrediction()
+        func pageWords() -> [String] { panelViews().compactMap { ($0 as? NSButton)?.toolTip } }
+        let predicted = await OfflineInput.shared.predictions(resources: resources, context: "明天", limit: 20)
+        // 20 is a limit: weak words are dropped instead of padding the list.
+        precondition(predicted.count > 9 && predicted.count <= 20 && pageWords() == Array(predicted.prefix(9)),
+                     "「明天」的预测数量异常：\(predicted)")
+        let rows = Array(stride(from: 0, to: predicted.count, by: 9))
+        let backRow = rows[rows.count - 2]
+        let steps = [(kVK_ANSI_Equal, "=", 0)] + rows.dropFirst().map { (kVK_ANSI_Equal, "=", $0) }
+            + [(kVK_ANSI_Minus, "-", backRow)]
+        for (key, symbol, start) in steps {
+            precondition(send(first, key, symbol))
+            try await waitFor("导航后残留了临时组字或高亮行错误") {
+                let buttons = panelViews().compactMap { $0 as? NSButton }
+                return first.text == "明天" && first.marked.length == 0 && pageWords() == predicted &&
+                    buttons.first(where: { $0.isAccessibilitySelected() })?.toolTip == predicted[start]
+            }
+        }
+        precondition(send(first, kVK_ANSI_9, "9") && first.text == "明天" + predicted[backRow + 8],
+                     "倒数第二行的编号 9 应上屏该行第 9 个预测词")
+        try await showPrediction()
+        precondition(send(first, kVK_ANSI_Equal, "=") && send(first, kVK_ANSI_Equal, "=") &&
+                     send(first, kVK_ANSI_1, "1") && first.text == "明天" + predicted[9] && first.marked.length == 0,
+                     "连续展开、下移、选词不应丢键或残留临时组字")
+        first.screenCaret = .zero
+        commitWord()
+        try await Task.sleep(for: .milliseconds(120))
+        precondition(panelViews().isEmpty && !send(first, kVK_Space, " "), "没有文本和光标位置时不应拦截空格")
+        print("模拟 IMK 通过跨客户端切换、光标移动、整句失效、过期起点、无应用标识及仅提供屏幕光标的预测检查。")
     }
 
     static func testSystemBracketSelection(engine: PinyinEngine, settings: ShortcutSettings, ai: AISettings) throws {

@@ -1,8 +1,9 @@
 import CoreML
 import Foundation
 import os
+import Synchronization
 
-/// Pure-Swift 32k Unigram Viterbi tokenizer matching Zhiyi zhen-feather-1127's
+/// Pure-Swift 32k Unigram Viterbi tokenizer matching Zhiyi zhen-feather-1206's
 /// `tokenizer.json` (`prepend_scheme: always`) and `tokenizer.candidates.json` (`never`).
 final class ZhiyiTokenizer {
     let bosID: Int32
@@ -336,7 +337,7 @@ final class ZhiyiNGramTable {
     }
 }
 
-/// CoreML runner for Zhiyi zhen-feather-1127 context-aware word-choice reranker.
+/// CoreML runner for Zhiyi zhen-feather-1206 context-aware word-choice reranker.
 final class NeuralReranker: @unchecked Sendable {
     static let maxCandidates = 12
     static let maxSequenceLength = 256
@@ -345,7 +346,7 @@ final class NeuralReranker: @unchecked Sendable {
     private static let maskFill: Float16 = -10000.0
 
     let tokenizer: ZhiyiTokenizer
-    private let ngram: ZhiyiNGramTable
+    let ngram: ZhiyiNGramTable
     private let model: MLModel
 
     private struct CacheKey: Hashable, Sendable {
@@ -357,17 +358,24 @@ final class NeuralReranker: @unchecked Sendable {
         var entries = [CacheKey: [Float]]()
         var order = [CacheKey]()
     }
-    private let cacheState = OSAllocatedUnfairLock<CacheState>(initialState: CacheState())
+    private let cacheState = Mutex<CacheState>(CacheState())
     private static let maxCacheEntries = 64
 
-    private static let sharedByPath = OSAllocatedUnfairLock<[String: NeuralReranker]>(initialState: [:])
+    private static let sharedByPath = Mutex<[String: NeuralReranker]>([:])
+    /// Missing or broken resources are retried at most once a minute instead of on every keystroke.
+    private static let failures = Mutex<[String: TimeInterval]>([:])
 
     static func shared(resources: URL) -> NeuralReranker? {
         let key = resources.standardizedFileURL.path
         if let existing = sharedByPath.withLock({ $0[key] }) {
             return existing
         }
-        guard let created = NeuralReranker(resources: resources) else { return nil }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let failed = failures.withLock({ $0[key] }), now - failed < 60 { return nil }
+        guard let created = NeuralReranker(resources: resources) else {
+            failures.withLock { $0[key] = now }
+            return nil
+        }
         return sharedByPath.withLock { map in
             if let existing = map[key] { return existing }
             map[key] = created
@@ -519,9 +527,28 @@ final class NeuralReranker: @unchecked Sendable {
 
     /// Execute the CoreML word-choice model on exact token/unit/marker sequences.
     func predict(inputIDs: [Int32], unitIDs: [Int32], markers: [Int32], prefixLen: Int) -> [Float]? {
+        let mCount = min(markers.count, Self.maxCandidates)
+        guard mCount >= 1,
+              let out = encode(inputIDs: inputIDs, unitIDs: unitIDs, markers: markers, prefixLen: prefixLen),
+              let logitsArr = out.featureValue(for: "logits")?.multiArrayValue,
+              logitsArr.dataType == .float32, logitsArr.count >= mCount else { return nil }
+
+        let logitsPtr = logitsArr.dataPointer.assumingMemoryBound(to: Float.self)
+        var scores = [Float]()
+        scores.reserveCapacity(mCount)
+        for i in 0..<mCount {
+            guard logitsPtr[i].isFinite else { return nil }
+            scores.append(logitsPtr[i])
+        }
+        return scores
+    }
+
+    // One shared encoder for ranking and generation. Empty markers leave the candidate mask at zero.
+    func encode(inputIDs: [Int32], unitIDs: [Int32], markers: [Int32] = [], prefixLen: Int) -> MLFeatureProvider? {
         let realLen = inputIDs.count
         let mCount = min(markers.count, Self.maxCandidates)
-        guard realLen >= 4, realLen <= Self.maxSequenceLength, mCount >= 1 else { return nil }
+        guard (2...Self.maxSequenceLength).contains(realLen), unitIDs.count == realLen,
+              (2...realLen).contains(prefixLen) else { return nil }
         guard let seqLen = Self.buckets.first(where: { $0 >= realLen }) else { return nil }
 
         let n = NSNumber(value: seqLen)
@@ -529,7 +556,6 @@ final class NeuralReranker: @unchecked Sendable {
               let unitsArr = try? MLMultiArray(shape: [1, n], dataType: .int32),
               let candArr = try? MLMultiArray(shape: [1, n], dataType: .float16),
               let tokNgArr = try? MLMultiArray(shape: [1, n, 128], dataType: .float16),
-              let slotNgArr = try? MLMultiArray(shape: [1, n, 128], dataType: .float16),
               let fullArr = try? MLMultiArray(shape: [1, 1, n, n], dataType: .float16),
               let slideArr = try? MLMultiArray(shape: [1, 1, n, n], dataType: .float16),
               let markerArr = try? MLMultiArray(shape: [1, NSNumber(value: Self.maxCandidates)], dataType: .int32)
@@ -539,7 +565,6 @@ final class NeuralReranker: @unchecked Sendable {
         let unitsPtr = unitsArr.dataPointer.assumingMemoryBound(to: Int32.self)
         let candPtr = candArr.dataPointer.assumingMemoryBound(to: Float16.self)
         let tokNgPtr = tokNgArr.dataPointer.assumingMemoryBound(to: Float16.self)
-        let slotNgPtr = slotNgArr.dataPointer.assumingMemoryBound(to: Float16.self)
         let fullPtr = fullArr.dataPointer.assumingMemoryBound(to: Float16.self)
         let slidePtr = slideArr.dataPointer.assumingMemoryBound(to: Float16.self)
         let markerPtr = markerArr.dataPointer.assumingMemoryBound(to: Int32.self)
@@ -548,7 +573,6 @@ final class NeuralReranker: @unchecked Sendable {
         memset(unitsPtr, 0, seqLen * MemoryLayout<Int32>.stride)
         memset(candPtr, 0, seqLen * MemoryLayout<Float16>.stride)
         memset(tokNgPtr, 0, seqLen * 128 * MemoryLayout<Float16>.stride)
-        memset(slotNgPtr, 0, seqLen * 128 * MemoryLayout<Float16>.stride)
         memset(markerPtr, 0, Self.maxCandidates * MemoryLayout<Int32>.stride)
 
         for i in 0..<realLen {
@@ -613,28 +637,7 @@ final class NeuralReranker: @unchecked Sendable {
             }
         }
 
-        // 3. Slot n-gram keys: every position with unit_id > 0
-        for p in 0..<realLen {
-            let u = Int64(unitIDs[p])
-            guard u > 0 else { continue }
-            let prevU: Int64 = (p >= 1 && unitIDs[p - 1] > 0) ? Int64(unitIDs[p - 1]) : 0
-            let prev2U: Int64 = (prevU > 0 && p >= 2 && unitIDs[p - 2] > 0) ? Int64(unitIDs[p - 2]) : 0
-            let bi: Int
-            let tri: Int
-            if prevU > 0 {
-                bi = ngram.hash2(salt: 5, prevU, u)
-                tri = prev2U > 0 ? ngram.hash3(salt: 6, prev2U, prevU, u)
-                                 : ngram.hash3(salt: 8, c1, prevU, u)
-            } else {
-                bi = ngram.hash2(salt: 7, c1, u)
-                tri = ngram.hash3(salt: 9, c2, c1, u)
-            }
-            let base = slotNgPtr.advanced(by: p * 128)
-            ngram.writeRow(bi, to: base)
-            ngram.writeRow(tri, to: base.advanced(by: 64))
-        }
-
-        // 4. Prefix + padding (+ sliding window) attention masks
+        // 3. Prefix + padding (+ sliding window) attention masks
         let totalMask = seqLen * seqLen
         for i in 0..<totalMask {
             fullPtr[i] = Self.maskFill
@@ -659,18 +662,10 @@ final class NeuralReranker: @unchecked Sendable {
             "unit_ids": MLFeatureValue(multiArray: unitsArr),
             "cand_mask": MLFeatureValue(multiArray: candArr),
             "tok_ng": MLFeatureValue(multiArray: tokNgArr),
-            "slot_ng": MLFeatureValue(multiArray: slotNgArr),
             "full_mask": MLFeatureValue(multiArray: fullArr),
             "sliding_mask": MLFeatureValue(multiArray: slideArr),
             "marker_pos": MLFeatureValue(multiArray: markerArr),
-        ]),
-        let out = try? model.prediction(from: provider),
-        let logitsArr = out.featureValue(for: "logits")?.multiArrayValue else { return nil }
-
-        let logitsPtr = logitsArr.dataPointer.assumingMemoryBound(to: Float.self)
-        var scores = [Float]()
-        scores.reserveCapacity(mCount)
-        for i in 0..<mCount { scores.append(logitsPtr[i]) }
-        return scores
+        ]) else { return nil }
+        return try? model.prediction(from: provider)
     }
 }

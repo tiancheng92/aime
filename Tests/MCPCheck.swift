@@ -141,14 +141,29 @@ enum MCPCheck {
         let matchedWords = list.json?["words"] as! [[String: Any]]
         precondition(matchedWords[0]["weight"] as? Int == 99)
 
-        // Remove words
-        let removed = toolPayload(server.handleRequestLine(encode([
-            "jsonrpc": "2.0", "id": 14, "method": "tools/call",
-            "params": [
-                "name": "remove_words",
-                "arguments": ["words": [["text": "祖父"], ["text": "泰瑞尔之力", "code": "tairuierzhili"]]]
-            ]
-        ]))!)
+        // Validate the whole batch before deleting any reading.
+        func remove(_ words: [[String: Any]]) -> (isError: Bool, text: String, json: [String: Any]?) {
+            toolPayload(server.handleRequestLine(encode([
+                "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+                "params": ["name": "remove_words", "arguments": ["words": words]]
+            ]))!)
+        }
+        _ = try lexicon.batchImportPersonalWords([("和", "he", 0), ("和", "huo", 0), ("和", "hu", 0)])
+        for invalid in ["", "  ", "he2", "---", 123, NSNull()] as [Any] {
+            precondition(remove([["text": "和", "code": invalid]]).isError)
+        }
+        for invalid in [["text": "和", "code": "he2"], ["text": "  "], ["code": "he"], ["text": "和", "cod": "he"]] {
+            precondition(remove([["text": "祖父"], invalid]).isError)
+        }
+        let afterInvalid = try lexicon.personalWords()
+        precondition(afterInvalid.count == 8)
+        let exact = remove([["text": "和", "code": "hé"]])
+        let remaining = try lexicon.personalWords(matching: "和")
+        precondition(!exact.isError && exact.json?["removed"] as? Int == 1 && Set(remaining.map(\.code)) == ["huo", "hu"])
+        let allReadings = remove([["text": "和"]])
+        precondition(!allReadings.isError && allReadings.json?["removed"] as? Int == 2)
+        // A listed entry can be passed back unchanged, including its weight.
+        let removed = remove([matchedWords[0], ["text": "泰瑞尔之力", "code": "tairuierzhili"]])
         precondition(!removed.isError && removed.json?["removed"] as? Int == 2 && removed.json?["total_personal_words"] as? Int == 3)
 
         // Domain lexicons (when bundled domain DB is provided)

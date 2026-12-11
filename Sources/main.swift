@@ -84,6 +84,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var termination: DispatchSourceSignal?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let resources = Bundle.main.resourceURL?.appendingPathComponent("Rime") {
+            // Load the local decoder (about 33 MB) only for users of local sentences or prediction.
+            // Otherwise the first request loads it on demand.
+            Task.detached(priority: .utility) {
+                let sentences = (try? AISettings.shared.configuration())?.sentenceMode.allowsLocal ?? false
+                let prediction = (try? PinyinLexicon(url: PinyinLexicon.settingsURL).candidateSettings())?.predictionEnabled ?? false
+                guard sentences || prediction else { return }
+                OfflineInput.prewarm(resources: resources)
+            }
+        }
         if !trialOnly {
             _ = AppInputModeSession.shared
             signal(SIGTERM, SIG_IGN)
@@ -111,7 +121,7 @@ let appDelegate = AppDelegate()
 application.delegate = appDelegate
 application.setActivationPolicy(.accessory)
 // Know early whether the newer on-device recognizer is available; dictation itself starts any model download.
-if #available(macOS 26.0, *) { ModernTranscription.refresh(install: false) }
+ModernTranscription.refresh(install: false)
 if trialOnly {
     application.run()
 } else {

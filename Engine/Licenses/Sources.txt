@@ -19,7 +19,9 @@ see CC-BY-4.0.txt):
 https://github.com/amzxyz/rime-wanxiang/releases/tag/v18.2.4
 Tone diacritics are normalized to toneless ASCII pinyin (preserving ü as v
 for lü/nü and mapping interjections n/ng/m to en/eng/me) and duplicate
-same-reading entries are merged by summing weights.
+same-reading entries are merged by summing weights. The offline spelling
+correction index (typo-words.tsv) and the next-word ranking table
+(prediction-words.sqlite3) are frequency-filtered subsets of jichu.
 
 The radical_pinyin lookup schema/dictionary, emoji lookup table, and melt_eng
 English dictionary come from iDvel and the rime-ice contributors at revision
@@ -48,9 +50,10 @@ SHA-256 checksums, and attribution.
 The optional Chinese/English mixed terminology dictionary is adapted from
 dicts/mixed.dict.yaml in amzxyz/rime-wanxiang (CC BY 4.0; see CC-BY-4.0.txt).
 
-The offline neural context reranker (ZhiyiReranker.mlmodelc, zhiyi_ngram.bin,
-zhiyi_vocab.json) is converted from the word-choice branch of Zhiyi
-zhen-feather-1127 (zhiyi-ime/zhiyi-zhen-feather-E28M, commit
-bdc47101727eb486fec256b5d9b95a1be4134c32, Apache License 2.0):
-https://huggingface.co/zhiyi-ime/zhiyi-zhen-feather-E28M
+The offline neural reranker, sentence decoder and next-word predictor
+(ZhiyiReranker.mlmodelc, ZhiyiMemory.mlmodelc, ZhiyiStep.mlmodelc,
+zhiyi_ngram.bin, zhiyi_vocab.json, zhiyi_decoder.json) are converted from Zhiyi
+zhen-feather-1206 (zhiyi-ime/zhiyi-zhen-feather-E25M, commit
+0a1b1200a56e4ebc59923966e697fe14b5658725, Apache License 2.0):
+https://huggingface.co/zhiyi-ime/zhiyi-zhen-feather-E25M
 The 32k Unigram vocabulary is derived from jhu-clsp/mmBERT-small (MIT).

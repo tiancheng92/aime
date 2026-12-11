@@ -9,11 +9,14 @@ struct PinyinEngineCheck {
         defer { try? FileManager.default.removeItem(at: temporary) }
         let database = temporary.appendingPathComponent("settings.sqlite3")
         try checkPreferences(at: temporary.appendingPathComponent("preferences.sqlite3"))
+        try checkPredictionHabits(at: temporary.appendingPathComponent("habits.sqlite3"))
         try checkBrowserRules(at: temporary.appendingPathComponent("browser.sqlite3"))
         let engine = PinyinEngine(resources: resources, userDirectory: temporary, databaseURL: database)
         try checkSyllableCaret(resources: resources, directory: temporary)
         try checkCorrectionHints(resources: resources, directory: temporary)
+        try checkOfflineCorrection(resources: resources, directory: temporary)
         try checkWordLearning(resources: resources, directory: temporary)
+        try checkPersonalIndex(resources: resources, directory: temporary)
         try checkEntryCodes(resources: resources, directory: temporary)
         try checkShuangpin(resources: resources, directory: temporary)
         try checkEmoji(resources: resources, directory: temporary)
@@ -117,9 +120,11 @@ struct PinyinEngineCheck {
         defer { sqlite3_close(db) }
         precondition(sqlite3_exec(db, "CREATE TRIGGER reject_test BEFORE INSERT ON pinyin_words WHEN NEW.term='失败' BEGIN SELECT RAISE(ABORT,'test'); END", nil, nil, nil) == SQLITE_OK)
         let interrupted = try store.preview("新词\txin ci\n失败\tshi bai", syllables: syllables)
+        let beforeFailure = try store.personalWordIndex()
         do { try store.save(interrupted); fatalError("写入失败应回滚") } catch {}
         let afterFailure = try store.words(for: "xinci", limit: 9)
-        precondition(afterFailure.isEmpty)
+        let afterRollback = try store.personalWordIndex()
+        precondition(afterFailure.isEmpty && beforeFailure === afterRollback, "回滚不能改变个人词索引")
         print("离线拼音、部分选词、原样混输、模糊音切换、中文标点、导入去重、词频和事务回滚通过")
         var queryTimes = [Double](), previewTimes = [Double]()
         for _ in 0..<20 {
@@ -137,6 +142,7 @@ struct PinyinEngineCheck {
         let rank = Int(ceil(0.95 * Double(queryTimes.count))) - 1
         print(String(format: "%d 个热样本，至多 90 个候选含最大字数 p95 %.3f 毫秒，候选剩余拼音预览 p95 %.3f 毫秒",
                      queryTimes.count, queryTimes.sorted()[rank], previewTimes.sorted()[rank]))
+        checkNeuralReranker(resources: resources, syllables: Set(syllables.map { $0[...] }))
         try checkDictionarySwitch(engine: engine, otherEngine: nextEngine, store: reopened, directory: temporary)
         print("双词库切换、独立模糊音索引与调频、个人词共享通过")
         try checkMeltEnglish(engine: engine, store: reopened)
@@ -221,6 +227,16 @@ struct PinyinEngineCheck {
         // The personal dictionary stores full pinyin and is shared by every scheme.
         try store.upsertPersonalWord(code: "xingquexuan", term: "星阙轩")
         expect("xkqtxr", "星阙轩", "小鹤个人词")
+        // Unfinished keys, initials only and the end of a sentence reach personal words in shuangpin too.
+        for (input, text) in [("xkqtx", "星阙轩"), ("xkqt", "星阙轩"), ("xqx", "星阙轩"),
+                              ("nihcxkqtx", "你好星阙轩")] {
+            let words = engine.candidates(for: input, limit: 9)
+            guard let index = words.firstIndex(of: text), index <= 2 else { fatalError("小鹤 \(input) 应补全 \(text)：\(words)") }
+            precondition(engine.remainder(after: index) == "", "小鹤 \(input) 补全后不应残留按键")
+        }
+        let phrase = engine.candidates(for: "xkqtxr'ni'hc", limit: 9)
+        guard let prefix = phrase.firstIndex(of: "星阙轩") else { fatalError("双拼缺少个人词前缀：\(phrase)") }
+        precondition(engine.select(prefix) == "ni'hc", "双拼分段必须保留原始按键和音节分隔符")
         engine.recordConfirmedWord(spelling: "ytx", text: "月弦星")
         engine.recordConfirmedWord(spelling: "ytxmxk", text: "月弦星")
         let pending = try store.pendingWords().map { "\($0.code) \($0.confirmations)" }
@@ -323,6 +339,49 @@ struct PinyinEngineCheck {
         print("自动收词通过：三次确认、阈值和计数持久化、首屏以外精确查重及防重复。")
     }
 
+    private static func checkPersonalIndex(resources: URL, directory: URL) throws {
+        let db = directory.appendingPathComponent("personal-index.sqlite3")
+        let store = try PinyinLexicon(url: db, domainDatabaseURL: resources.appendingPathComponent("domain-lexicons.sqlite3"))
+        let other = try PinyinLexicon(url: db, domainDatabaseURL: nil)
+        let first = PinyinWord(text: "星阙轩", code: "xingquexuan")
+        let second = PinyinWord(text: "星雀轩", code: first.code)
+        try store.upsertPersonalWord(code: first.code, term: first.text)
+        let warm = try store.personalWordIndex()
+        try store.recordNewWord(PinyinWord(text: "学习", code: "xuexi"))
+        try store.recordNewWord(first)
+        try store.recordNewWord(second)
+        let known = try store.personalWordIndex()
+        precondition(known === warm, "确认已有词或仅累积待收录次数不应重建个人词索引")
+
+        // The host writes usage through a second connection after a commit.
+        let usage = UsageStatistics(databaseURL: db)
+        usage.record(text: "学习")
+        let days = try usage.days()
+        precondition(days.first?.characters == 2)
+        try other.setCandidatePageSize(7)
+        try other.upsertPersonalWord(code: first.code, term: first.text, uses: 0)
+        let pageSize = try store.candidatePageSize()
+        let unchanged = try store.personalWordIndex()
+        precondition(pageSize == 7 && unchanged === warm, "统计、设置或相同权重写入不应清除个人词索引")
+
+        try store.recordNewWord(second)
+        try store.recordNewWord(second)
+        let added = try store.words(for: first.code, limit: 2)
+        precondition(added == [first.text, second.text], "达到收词阈值后索引未刷新")
+        let mask = 1 << PinyinLexicon.groups.firstIndex(of: "in/ing")!
+        let fuzzy = try store.matchingPersonalWords(for: "xinquexuan", fuzzyMask: mask, limit: 2)
+        precondition(fuzzy == [first, second])
+        try other.learn(second)
+        _ = try store.candidateSettings()
+        let ranked = try store.words(for: first.code, limit: 2)
+        let reranked = try store.matchingPersonalWords(for: "xinquexuan", fuzzyMask: mask, limit: 2)
+        precondition(ranked == [second.text, first.text] && reranked == [second, first], "其他连接调频后精确或模糊排序未刷新")
+        try other.deletePersonalWord(code: second.code, term: second.text)
+        let remaining = try store.personalTerms(limit: 2)
+        precondition(remaining == [first.text], "其他连接删除的个人词仍在索引中")
+        print("个人词索引通过：已有词、待收录计数、上屏统计与设置复用索引，收词、跨连接调频与删除即时生效。")
+    }
+
     private static func checkPreferences(at url: URL) throws {
         let store = try PinyinLexicon(url: url, domainDatabaseURL: nil)
         let reader = try PinyinLexicon(url: url, domainDatabaseURL: nil)
@@ -330,6 +389,8 @@ struct PinyinEngineCheck {
         let initialRules = try reader.appRules()
         let initialMode = try reader.defaultInputMode()
         precondition(initialSize == 5 && initialRules.isEmpty && initialMode == .chinese)
+        let defaults = try reader.candidateSettings()
+        precondition(!defaults.predictionEnabled && defaults.predictionCount == 3 && defaults.continuousPredictionEnabled)
         try store.setCandidatePageSize(1)
         for invalid in [0, 10] {
             do { try store.setCandidatePageSize(invalid); fatalError("越界候选数被保存") }
@@ -342,7 +403,19 @@ struct PinyinEngineCheck {
         try store.setAppRule(one)
         try store.setAppRule(two)
         try store.setDefaultInputMode(.english)
+        try store.setPredictionEnabled(true)
+        // Recreate 0.7.0's optional column in this temporary store. New databases need no such
+        // column, and changing a language rule in an upgraded database must leave its old data intact.
+        var legacy: OpaquePointer?
+        precondition(sqlite3_open(url.path, &legacy) == SQLITE_OK)
+        defer { sqlite3_close(legacy) }
+        precondition(sqlite3_exec(legacy, """
+            ALTER TABLE app_input_rules ADD COLUMN prediction_disabled INTEGER NOT NULL DEFAULT 0;
+            UPDATE app_input_rules SET prediction_disabled=1 WHERE bundle_id='example.Editor';
+            """, nil, nil, nil) == SQLITE_OK)
         let reopened = try PinyinLexicon(url: url, domainDatabaseURL: nil)
+        let savedPrediction = try reopened.candidateSettings()
+        precondition(savedPrediction.predictionEnabled, "重新打开旧词库时应保留明确开启的上屏预测")
         let storedMode = try reopened.defaultInputMode()
         let override = try reader.inputModes(for: "example.EDITOR")
         let unknown = try reader.inputModes(for: "example.browser")
@@ -352,15 +425,58 @@ struct PinyinEngineCheck {
         let changed = try reader.appInputMode(bundleID: one.bundleID)
         let savedRules = try reader.appRules()
         precondition(changed == .english && savedRules.count == 2)
+        var statement: OpaquePointer?
+        precondition(sqlite3_prepare_v2(legacy, "SELECT prediction_disabled FROM app_input_rules WHERE bundle_id='example.Editor'",
+                                        -1, &statement, nil) == SQLITE_OK)
+        precondition(sqlite3_step(statement) == SQLITE_ROW && sqlite3_column_int(statement, 0) == 1)
+        sqlite3_finalize(statement)
+        try store.setPredictionEnabled(false)
+        let disabled = try reader.candidateSettings()
+        precondition(!disabled.predictionEnabled)
         try store.removeAppRule(bundleID: one.bundleID)
         let removed = try reader.appInputMode(bundleID: one.bundleID)
         let remaining = try reader.appRules()
         precondition(removed == nil && remaining == [two])
+        let afterRemoval = try reopened.candidateSettings()
+        precondition(!afterRemoval.predictionEnabled)
         try store.setDefaultInputMode(.chinese)
         let explicit = try reopened.inputModes(for: two.bundleID)
         let noHost = try reopened.inputModes(for: nil)
         precondition(explicit.rule == .english && explicit.defaultMode == .chinese)
         precondition(noHost.rule == nil && noHost.defaultMode == .chinese)
+    }
+
+    private static func checkPredictionHabits(at url: URL) throws {
+        let store = try PinyinLexicon(url: url, domainDatabaseURL: nil)
+        let reader = try PinyinLexicon(url: url, domainDatabaseURL: nil)
+        // Keys: a short word is its own key; a long commit keys on its last two Chinese characters.
+        precondition(PinyinLexicon.predictionKey(after: "请") == "请" && PinyinLexicon.predictionKey(after: "人工智能") == "人工智能")
+        precondition(PinyinLexicon.predictionKey(after: "我已经把文件发给你了请") == "了请")
+        precondition(PinyinLexicon.predictionKey(after: "发给你了，请") == "请" && PinyinLexicon.predictionKey(after: "OK，") == nil)
+        try store.recordPredictionHabit(after: "请", next: "查收", weight: 1)
+        let once = try reader.predictionHabits(after: "请", limit: 3)
+        precondition(once.isEmpty, "只接着打过一次的词不应马上出现在预测里")
+        try store.recordPredictionHabit(after: "请", next: "查收", weight: 1)
+        try store.recordPredictionHabit(after: "请", next: "稍等", weight: 2)
+        try store.recordPredictionHabit(after: "请", next: "稍等", weight: 2)
+        for (next, weight) in [("x", 2), ("查", 2), ("OK", 2), ("一二三四五六七", 2), ("查收", 0)] {
+            try store.recordPredictionHabit(after: "请", next: next, weight: weight)
+        }
+        try store.recordPredictionHabit(after: "Hi", next: "你好", weight: 2)
+        let learned = try reader.predictionHabits(after: "发给你了，请", limit: 3)
+        precondition(learned == ["稍等", "查收"], "预测习惯排序或过滤错误：\(learned)")
+        let first = try reader.predictionHabits(after: "请", limit: 1)
+        let count = try reader.predictionHabitCount()
+        precondition(first == ["稍等"] && count == 2)
+        for index in 0..<5 { try store.recordPredictionHabit(after: "明天", next: "会议" + ["一", "二", "三", "四", "五"][index], weight: 1) }
+        try store.prunePredictionHabits(keeping: 3)
+        let kept = try reader.predictionHabits(after: "请", limit: 3)
+        let keptCount = try reader.predictionHabitCount()
+        precondition(keptCount == 3 && kept == ["稍等", "查收"], "超出上限时应先淘汰最少使用的预测习惯")
+        let cleared = try store.clearPredictionHabits()
+        let left = try reader.predictionHabitCount()
+        precondition(cleared == 3 && left == 0)
+        print("预测习惯通过：键规则、出现门槛、排序、过滤、淘汰与清除。")
     }
 
     private static func checkBrowserRules(at url: URL) throws {
@@ -442,6 +558,12 @@ struct PinyinEngineCheck {
                         ("technology", "httpzhuangtaima", "HTTP状态码")]
         let initial = try store.candidateSettings()
         precondition(initial.domains.isEmpty && catalog.count > 30)
+        let medicine = try store.domainWords(for: "ajiatuoyao", enabled: [catalog["pharmaceuticals"]!], limit: 9)
+        let chemistry = try store.domainWords(for: "gamaanjidingsuan", enabled: [catalog["chemistry"]!], limit: 9)
+        let mathematics = try store.domainWords(for: "niqiu", enabled: [catalog["mathematics"]!], limit: 9)
+        precondition(medicine.contains("阿伽陀药"))
+        precondition(chemistry.contains("伽马氨基丁酸") && !chemistry.contains("伽玛氨基丁酸"))
+        precondition(!mathematics.contains("拟球"))
         for dictionary in PinyinDictionary.allCases {
             try store.setDictionary(dictionary)
             for (slug, spelling, term) in examples {
@@ -490,6 +612,22 @@ struct PinyinEngineCheck {
             precondition(words.first == term && engine.select(0) == "", "个人混输词未优先：\(words)")
         }
         print("\(catalog.count) 组可选词库、跨基础词库开关、专业词和个人词中英混输、分段提交通过")
+    }
+
+    private static func checkNeuralReranker(resources: URL, syllables: Set<Substring>) {
+        guard let reranker = NeuralReranker.shared(resources: resources) else { fatalError("知意模型加载失败") }
+        // Feather 1206 test_vectors.safetensors cases 0, 2 and 4, before applying Rime's rank prior.
+        let cases: [(String, String, [String], [Float])] = [
+            ("今天天气很好，我们去公园", "sanbu", ["散步", "散布", "三部"], [1.975, -5.452, -6.358]),
+            ("", "nihao", ["你好", "拟好", "泥好"], [2.242, -6.162, -5.883]),
+            ("他说下班以后", "huij", ["回家", "会家", "回加"], [2.119, -7.059, -5.845]),
+        ]
+        for (context, spelling, candidates, expected) in cases {
+            guard let scores = reranker.score(context: context, spelling: spelling, syllables: syllables, candidates: candidates)
+            else { fatalError("知意模型推理失败：\(spelling)") }
+            precondition(scores.count == expected.count && zip(scores, expected).allSatisfy { abs($0 - $1) < 0.5 },
+                         "知意选词分数与上游样例偏差过大：\(spelling) → \(scores)")
+        }
     }
 
     private static func checkDictionarySwitch(engine: PinyinEngine, otherEngine: PinyinEngine, store: PinyinLexicon,
@@ -550,7 +688,7 @@ struct PinyinEngineCheck {
         precondition(otherEngine.candidates(for: personal, limit: 9).first == "星桥计划", "未共享个人词频")
         precondition(engine.candidates(for: "ceshi", limit: 9).first == "侧视", "丢失了 Rime 调频")
 
-        // Neural context reranker (Zhiyi zhen-feather-1127 CoreML): disambiguates homophones using preceding context,
+        // Neural context reranker (Zhiyi zhen-feather-1206 CoreML): disambiguates homophones using preceding context,
         // keeps personal words pinned, and respects its settings toggle.
         for (ctx, input, expected) in [
             ("请检查数学", "gongshi", "公式"),
@@ -668,13 +806,72 @@ struct PinyinEngineCheck {
             precondition(engine.remainder(after: index) == "" && engine.select(index) == "")
         }
 
-        // Longer sentences compose personal phrase + Rime tail and also expose prefix selection.
-        let sentence = engine.candidates(for: "qiaodanzhishizhenhao", limit: 9)
-        precondition(sentence.contains("乔丹之石真好"), "长句未组合个人词与后续拼音：\(sentence)")
-        guard let prefixIndex = sentence.firstIndex(of: "乔丹之石") else {
-            fatalError("长句缺少个人词前缀候选：\(sentence)")
+        // Unfinished readings and syllable abbreviations reach personal words; most of the reading typed leads.
+        try store.upsertPersonalWord(code: "aisaixiya", term: "艾赛西亚", uses: 0)
+        for (input, word, maxIndex) in [("qiaodanzhi", "乔丹之石", 0), ("qiaodanz", "乔丹之石", 1), ("qiaodanzi", "乔丹之石", 1),
+                                        ("qiaodan", "乔丹之石", 1), ("qdzs", "乔丹之石", 2), ("qiaodzs", "乔丹之石", 2),
+                                        ("aisaixi", "艾赛西亚", 0), ("aisai", "艾赛西亚", 1), ("aisxy", "艾赛西亚", 1)] {
+            let words = engine.candidates(for: input, limit: 9)
+            guard let index = words.firstIndex(of: word), index <= maxIndex else {
+                fatalError("\(input) 应在前 \(maxIndex + 1) 项给出个人词 \(word)：\(words)")
+            }
+            precondition(engine.remainder(after: index) == "", "\(input) 补全个人词后不应残留拼音")
         }
-        precondition(engine.remainder(after: prefixIndex) == "zhenhao" && engine.select(prefixIndex) == "zhenhao")
+        let completed = engine.candidates(for: "aisxy", limit: 9)
+        precondition(engine.select(completed.firstIndex(of: "艾赛西亚")!) == "")
+        let completedUses = try store.personalWords(matching: "艾赛西亚").first?.uses
+        precondition(completedUses == 1, "选中补全的个人词后应累计使用次数")
+        for (input, first) in [("nihao", "你好"), ("zhongguo", "中国")] {
+            let words = engine.candidates(for: input, limit: 9)
+            precondition(words.first == first, "个人词补全不应抢占普通输入 \(input)：\(words)")
+        }
+
+        // The end of a sentence completes or abbreviates a personal word after a head Rime converts in full.
+        for (input, maxIndex) in [("woxihuanqiaodanzh", 0), ("woxihuanqiaodanzhishi", 0), ("woxihuanqdzs", 2)] {
+            let words = engine.candidates(for: input, limit: 9)
+            guard let index = words.firstIndex(of: "我喜欢乔丹之石"), index <= maxIndex else {
+                fatalError("\(input) 应在前 \(maxIndex + 1) 项给出「我喜欢乔丹之石」：\(words)")
+            }
+            precondition(engine.remainder(after: index) == "", "\(input) 句尾补全后不应残留拼音")
+        }
+        let usesBeforeSentence = try store.personalWords(matching: "乔丹之石").first { $0.term == "乔丹之石" }?.uses ?? -1
+        let sentence = engine.candidates(for: "woxihuanqiaodanzh", limit: 9)
+        precondition(engine.select(sentence.firstIndex(of: "我喜欢乔丹之石")!) == "")
+        let usesAfterSentence = try store.personalWords(matching: "乔丹之石").first { $0.term == "乔丹之石" }?.uses ?? -1
+        precondition(usesAfterSentence == usesBeforeSentence + 1, "选中句尾补全应累计个人词使用次数")
+
+        // Choosing a personal word updates the loaded index in place; the order must match a fresh load.
+        try store.upsertPersonalWord(code: "jiayi", term: "甲乙", uses: 0)
+        try store.upsertPersonalWord(code: "jiayi", term: "佳艺", uses: 0)
+        precondition(engine.candidates(for: "jiayi", limit: 9).prefix(2).elementsEqual(["甲乙", "佳艺"]))
+        for _ in 0..<2 {
+            let words = engine.candidates(for: "jiayi", limit: 9)
+            precondition(engine.select(words.firstIndex(of: "佳艺")!) == "")
+        }
+        let reordered = engine.candidates(for: "jiayi", limit: 9)
+        let reloaded = try PinyinLexicon(url: path).words(for: "jiayi", limit: 2)
+        precondition(reordered.first == "佳艺" && reloaded == ["佳艺", "甲乙"],
+                     "选词后原地更新的排序应与重新载入一致：\(reordered.prefix(2)) / \(reloaded)")
+
+        // Prediction continues a personal word that the text just typed begins.
+        let continuations = try store.personalContinuations(after: "我喜欢乔丹", limit: 2)
+        let noContinuation = try store.personalContinuations(after: "我喜欢", limit: 2)
+        precondition(continuations.contains("之石") && noContinuation.isEmpty,
+                     "个人词续写预测：\(continuations) / \(noContinuation)")
+
+        // Longer sentences compose personal phrase + Rime tail and also expose prefix selection.
+        for (input, rest, tail) in [("qiaodanzhishizhenhao", "zhenhao", "真好"),
+                                    ("qiaodanzhishixi'an", "xi'an", "西安"),
+                                    ("qiao'danzishi'xi'an", "xi'an", "西安"),
+                                    ("qiaodangzhishi'xi'an", "xi'an", "西安")] {
+            let sentence = engine.candidates(for: input, limit: 9)
+            precondition(sentence.contains("乔丹之石" + tail), "\(input) 未组合个人词与后续拼音：\(sentence)")
+            guard let prefixIndex = sentence.firstIndex(of: "乔丹之石") else {
+                fatalError("\(input) 缺少个人词前缀候选：\(sentence)")
+            }
+            precondition(engine.remainder(after: prefixIndex) == rest && engine.select(prefixIndex) == rest,
+                         "\(input) 分段后应保留原始拼写 \(rest)")
+        }
 
         // Pending word listing, promotion, deletion, rename/update, and TSV export.
         engine.recordConfirmedWord(spelling: "anheihe", text: "暗黑核")
@@ -752,6 +949,126 @@ struct PinyinEngineCheck {
         precondition(refreshedPageSize == 7, "跨连接修改每页候选数后缓存应立即失效")
         precondition(refreshedWords == ["跨进程词"], "跨连接新增个人词后缓存应立即失效")
         print("个人词库管理、模糊音个人词匹配、长句前缀组合、学习中收录与防污染过滤通过")
+    }
+
+    private static func checkOfflineCorrection(resources: URL, directory: URL) throws {
+        let engine = PinyinEngine(resources: resources, userDirectory: directory,
+                                  databaseURL: directory.appendingPathComponent("typos.sqlite3"))
+        let store = engine.lexicon!
+        precondition(engine.candidateSettings.offlineCorrectionEnabled)
+        try benchmarkTypos(engine: engine, store: store)
+        for (input, expected, reading) in [
+            ("ihao", "你好", "nǐ hǎo"), ("fuwuuqi", "服务器", "fú wù qì"),
+            ("shujuxku", "数据库", "shù jù kù"), ("fuwuqu", "服务器", "fú wù qì"),
+            ("nhiao", "你好", "nǐ hǎo"), ("juucio", "纠错", "jiū cuò")
+        ] {
+            let words = engine.candidates(for: input, limit: 9)
+            guard let index = words.prefix(5).firstIndex(of: expected), let raw = words.firstIndex(of: input)
+            else { fatalError("首屏纠错或原文缺失：\(input) → \(words)") }
+            precondition(engine.candidateAnnotations[index] == reading && words.count == Set(words).count)
+            precondition(engine.select(index) == "" && engine.select(index) == nil)
+            precondition(engine.candidates(for: input, limit: 9)[raw] == input && engine.select(raw) == "")
+        }
+        let sentence = "nihaoshijjie"
+        let words = engine.candidates(for: sentence, limit: 18)
+        guard let prefix = words.firstIndex(of: "你好"), let repaired = words.firstIndex(of: "你好世界")
+        else { fatalError("长句无法分段或纠错：\(words)") }
+        precondition(engine.correctedPinyinForDecoding(sentence) == "nihaoshijie")
+        precondition(engine.remainder(after: repaired) == "" && engine.select(prefix) == "shijjie")
+        for input in ["shujuk", "nhao", "fuwuqu", "zongguo", "review", "OpenAI", "xi'an"] {
+            precondition(engine.correctedPinyinForDecoding(input) == input)
+        }
+        for cap in 1...5 {
+            let small = engine.candidates(for: "fuwuqu", limit: cap)
+            precondition(small.first == "服务区" && small.count <= cap && engine.candidateAnnotations.count == small.count)
+            if cap >= 3 { precondition(small.contains("服务器") && small.contains("fuwuqu")) }
+        }
+        let technical = "请重启生产环境的", road = "前面有一个高速"
+        let server = engine.candidates(for: "fuwuqu", limit: 9, context: technical)
+        precondition(server.first == "服务器" && server.contains("服务区") && server.contains("fuwuqu"),
+                     "高置信度上下文纠错失败：\(server)")
+        precondition(engine.candidateAnnotations[0] == "fú wù qì" && engine.select(0) == "")
+        precondition(engine.candidates(for: "fuwuqu", limit: 9, context: road).first == "服务区")
+        try store.setNeuralRerankEnabled(false)
+        precondition(engine.candidates(for: "fuwuqu", limit: 9, context: technical).first == "服务区")
+        try store.setNeuralRerankEnabled(true)
+        try store.setPinyinCorrectionHintEnabled(false)
+        precondition(engine.candidates(for: "fuwuuqi", limit: 9).contains("服务器"))
+        precondition(engine.candidateAnnotations.allSatisfy { $0 == nil })
+        try store.setOfflineCorrectionEnabled(false)
+        precondition(!engine.candidates(for: "fuwuuqi", limit: 9).contains("服务器"))
+        precondition(engine.correctedPinyinForDecoding("fuwuuqi") == "fuwuuqi")
+        try store.setOfflineCorrectionEnabled(true)
+        try store.upsertPersonalWord(code: "fuwuqu", term: "服务渠")
+        precondition(engine.candidates(for: "fuwuqu", limit: 9, context: technical).first == "服务渠")
+        print("离线漏键、重复、多键、邻键、换位、带调提示、上下文及分段保护通过。")
+    }
+
+    /// Generate the same 634 single-key errors from 20 common words for both sides of the comparison.
+    private static func benchmarkTypos(engine: PinyinEngine, store: PinyinLexicon) throws {
+        let pairs = [
+            ("nihao", "你好"), ("zhongguo", "中国"), ("shurufa", "输入法"), ("shijie", "世界"),
+            ("pengyou", "朋友"), ("mingtian", "明天"), ("gengxin", "更新"), ("fuwuqi", "服务器"),
+            ("shujuku", "数据库"), ("peizhi", "配置"), ("kaifa", "开发"), ("wangluo", "网络"),
+            ("xiazai", "下载"), ("denglu", "登录"), ("zhanghao", "账号"), ("yingyong", "应用"),
+            ("jiankong", "监控"), ("gongneng", "功能"), ("banben", "版本"), ("jintian", "今天")
+        ]
+        var adjacent = [Character: [Character]]()
+        for row in ["qwertyuiop", "asdfghjkl", "zxcvbnm"] {
+            for (a, b) in zip(row, row.dropFirst()) {
+                adjacent[a, default: []].append(b)
+                adjacent[b, default: []].append(a)
+            }
+        }
+        var errors = [(String, String)]()
+        for (code, term) in pairs {
+            let chars = Array(code)
+            var variants = Set<String>()
+            for i in chars.indices {
+                let left = String(chars[..<i]), right = String(chars[(i + 1)...])
+                variants.insert(left + right)
+                variants.insert(left + String(repeating: String(chars[i]), count: 2) + right)
+                for key in adjacent[chars[i]] ?? [] { variants.insert(left + String(key) + right) }
+                if i + 1 < chars.count, chars[i] != chars[i + 1] {
+                    var swapped = chars
+                    swapped.swapAt(i, i + 1)
+                    variants.insert(String(swapped))
+                }
+            }
+            errors += variants.sorted().map { ($0, term) }
+        }
+        precondition(errors.count == 634)
+        var baseline = [[String]](), elapsed = [Double](), deltas = [Double]()
+        var oldHits = 0, hits = 0, oldFull = 0, full = 0
+        for enabled in [false, true] {
+            try store.setOfflineCorrectionEnabled(enabled)
+            for (index, (code, term)) in (pairs + errors).enumerated() {
+                let start = DispatchTime.now().uptimeNanoseconds
+                let words = engine.candidates(for: code, limit: 18)
+                let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+                let top = Array(words.prefix(5))
+                let complete = top.firstIndex(of: term).map { engine.remainder(after: $0) == "" } ?? false
+                if !enabled {
+                    baseline.append(top)
+                    elapsed.append(ms)
+                    if index >= pairs.count && top.contains(term) { oldHits += 1 }
+                    if index >= pairs.count && complete { oldFull += 1 }
+                } else if index < pairs.count {
+                    precondition(top == baseline[index] && top.first == term, "正常拼音改序：\(code) → \(top)")
+                } else {
+                    precondition(baseline[index].isEmpty || top.first == baseline[index].first, "无上文时首选改变：\(code)")
+                    if top.contains(term) { hits += 1 }
+                    if complete { full += 1 }
+                    deltas.append(ms - elapsed[index])
+                }
+            }
+        }
+        let p95 = deltas.sorted()[Int(ceil(0.95 * Double(deltas.count))) - 1]
+        print(String(format: "离线错拼前五命中 %d/%d → %d/%d (%.1f%%)，20 组正常词前五保持，逐项耗时增量 p95 %.3f 毫秒",
+                     oldHits, errors.count, hits, errors.count, 100 * Double(hits) / Double(errors.count), p95))
+        print(String(format: "要求选词后没有剩余拼音时，前五命中 %d/%d → %d/%d (%.1f%%)",
+                     oldFull, errors.count, full, errors.count, 100 * Double(full) / Double(errors.count)))
+        precondition(full * 10 >= errors.count * 7)
     }
 
     private static func checkCorrectionHints(resources: URL, directory: URL) throws {

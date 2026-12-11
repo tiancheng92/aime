@@ -3,7 +3,7 @@ CC-CEDICT (mathematics through the arts)
 Original dictionary published by MDBG and maintained by the CC-CEDICT editors and contributors.
 CC-CEDICT incorporates CEDICT, Copyright (C) 1997, 1998 Paul Andrew Denisowski.
 Source: https://www.mdbg.net/chinese/dictionary?page=cc-cedict
-Pinned copy of the 2026-12-06 07:40 UTC export: https://github.com/rhcarvalho/cedict/blob/64c41075e0d24c60e75d38a269a3db9f596e9060/cedict_1_0_ts_utf-8_mdbg.txt
+Pinned copy of the 2026-12-09 04:19 UTC export: https://github.com/rhcarvalho/cedict/blob/498894b81393c891764a4d0126249470b9ed0c2f/cedict_1_0_ts_utf-8_mdbg.txt
 License: CC BY-SA 4.0, https://creativecommons.org/licenses/by-sa/4.0/
 The extracted CC-CEDICT records and the collection in domain-lexicons.sqlite3
 are distributed under CC BY-SA 4.0. The constituent sources retain their original licenses.
@@ -14,8 +14,10 @@ See CC-BY-SA-4.0.txt for the license.
 
 万象词库（药品、化学、动植物物种）
 
-数据由 amzxyz 与万象词库贡献者维护。数据来源: https://github.com/amzxyz/rime-wanxiang-data/tree/f3c179eb36b042ef78ea07386f36655fbc2a3bad/dicts
-授权说明: https://github.com/amzxyz/rime-wanxiang-data/blob/f3c179eb36b042ef78ea07386f36655fbc2a3bad/LICENSE-SCOPE.md
+数据由 amzxyz 与万象词库贡献者维护。
+药品、化学 https://github.com/amzxyz/rime-wanxiang-data/tree/db006d283cd1486fd8a3e1403419d651cbb66fe1/dicts
+动植物物种 https://github.com/amzxyz/rime-wanxiang-data/tree/f3c179eb36b042ef78ea07386f36655fbc2a3bad/dicts
+授权说明 https://github.com/amzxyz/rime-wanxiang-data/blob/db006d283cd1486fd8a3e1403419d651cbb66fe1/LICENSE-SCOPE.md
 词库按 CC BY 4.0 授权，见 CC-BY-4.0.txt 与 https://creativecommons.org/licenses/by/4.0/ 。
 AIME保留原词及注音，转换为无调全拼，过滤不支持的记录并去重，作为可选领域表提供。
 

@@ -1,16 +1,22 @@
-import AppKit
-import Carbon
+import Foundation
 
-let fm = FileManager.default
 let bundleID = "io.github.tiancheng92.inputmethod.aime"
 let modeID = "io.github.tiancheng92.inputmethod.aime.main"
-let directory = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Input Methods")
-let destination = directory.appendingPathComponent("AIME.app")
-let lsregister = URL(fileURLWithPath: "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
+let expectedIDs: Set<String> = [bundleID, modeID]
+let executablePath = "Contents/MacOS/AIME"
 
 func failure(_ message: String) -> NSError {
     NSError(domain: bundleID, code: 1, userInfo: [NSLocalizedDescriptionKey: message])
 }
+
+#if !AIME_INSTALL_CHECK
+import AppKit
+import Carbon
+
+let fm = FileManager.default
+let directory = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Input Methods")
+let destination = directory.appendingPathComponent("AIME.app")
+let lsregister = URL(fileURLWithPath: "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
 
 func property<T>(_ source: TISInputSource, _ key: CFString) -> T? {
     guard let ptr = TISGetInputSourceProperty(source, key) else { return nil }
@@ -33,8 +39,6 @@ func currentID() -> String {
 func enabledIDs(_ id: String) -> Set<String> {
     Set(sources(id).filter { property($0, kTISPropertyInputSourceIsEnabled) == true }.map(sourceID))
 }
-
-let expectedIDs: Set<String> = [bundleID, modeID]
 
 func waitUntil(_ done: () -> Bool) -> Bool {
     let deadline = ProcessInfo.processInfo.systemUptime + 5
@@ -78,6 +82,17 @@ func select(_ source: TISInputSource) throws {
     guard code == noErr, waitUntil({ currentID() == id }) else {
         throw failure("无法切换到输入源 \(id)（\(code)）。")
     }
+}
+
+func reselect(_ id: String) throws {
+    guard !id.isEmpty, currentID() != id else { return }
+    let query = [kTISPropertyInputSourceID as String: id] as CFDictionary
+    var original: TISInputSource?
+    guard waitUntil({
+        original = (TISCreateInputSourceList(query, false)?.takeRetainedValue() as? [TISInputSource])?.first
+        return original != nil
+    }), let original else { throw failure("找不到原输入源 \(id)。") }
+    try select(original)
 }
 
 func switchToKeyboard() throws {
@@ -130,7 +145,7 @@ func exists(_ url: URL) throws -> Bool {
 
 func processes(at app: URL, id: String) -> [NSRunningApplication] {
     NSRunningApplication.runningApplications(withBundleIdentifier: id).filter {
-        $0.bundleURL?.standardizedFileURL.path == app.standardizedFileURL.path
+        !$0.isTerminated && $0.bundleURL?.standardizedFileURL.path == app.standardizedFileURL.path
     }
 }
 
@@ -210,7 +225,6 @@ func install(identity: String) throws {
     var removeStage = true
     defer { if removeStage { try? fm.removeItem(at: stage) } }
     let copy = stage.appendingPathComponent("AIME.app")
-    let executablePath = "Contents/MacOS/AIME"
     let signedResources = "Contents/_CodeSignature/CodeResources"
     let sameBuild = upgrading && [executablePath, signedResources].allSatisfy {
         fm.contentsEqual(atPath: source.appendingPathComponent($0).path,
@@ -223,48 +237,41 @@ func install(identity: String) throws {
     }
     try fm.copyItem(at: source, to: copy)
     try verify(copy, id: bundleID, identity: identity)
+    try installStaged(copy, upgrading: upgrading, removeStage: &removeStage)
+}
+#endif
+
+func installStaged(_ copy: URL, upgrading: Bool, removeStage: inout Bool) throws {
     let originalID = currentID()
     let originalEnabled = enabledIDs(bundleID)
     let selected = expectedIDs.contains(originalID)
     let running = processes(at: destination, id: bundleID)
     let executable = destination.appendingPathComponent(executablePath)
-    func reselectOriginal() {
-        if let original = sources(bundleID).first(where: { sourceID($0) == originalID }) { try? select(original) }
+    func restartIfNeeded() throws {
+        guard !running.isEmpty else { return }
+        func isRunning() -> Bool { !processes(at: destination, id: bundleID).isEmpty }
+        // Give IMK first chance to start a reselected input method.
+        if selected && currentID() == originalID && waitUntil(isRunning) { return }
+        guard !isRunning() else { return }
+        try run(URL(fileURLWithPath: "/usr/bin/open"), ["-g", destination.path])
+        guard waitUntil(isRunning) else { throw failure("未能确认 AIME 后台进程已启动。") }
     }
 
     // For in-place upgrades, switch away and stop the running server BEFORE swapping the bundle on disk
     // so clients receive a clean deactivateServer and the old Mach port is released before re-registration.
-    var switchedAway = false
+    var moved = false
+    var prepared = false
     do {
         if upgrading {
-            if selected {
-                try switchToKeyboard()
-                switchedAway = true
-            }
+            if selected { try switchToKeyboard() }
             try stop(destination, id: bundleID, previouslyRunning: running, includeOtherLocations: true)
         }
         try atomicMove(copy, destination, swap: upgrading)
-    } catch {
-        // The old bundle is still in place; do not leave the user on the fallback keyboard.
-        if switchedAway { reselectOriginal() }
-        throw error
-    }
-    // Before macOS approves a new ID it may expose only part of the input source.
-    // A first install keeps the signed bundle in place so System Settings can add it after the next login.
-    do {
+        moved = true
         try prepareInputSource(destination)
-    } catch {
-        if upgrading {
-            try atomicMove(copy, destination, swap: true)
-            try register(destination)
-            try setEnabled(bundleID, originalEnabled)
-            if switchedAway { reselectOriginal() }
-        }
-        throw error
-    }
+        prepared = true
 
-    do {
-        if selected && !switchedAway { try switchToKeyboard() }
+        if selected && !upgrading { try switchToKeyboard() }
         try stop(destination, id: bundleID, previouslyRunning: running, includeOtherLocations: true)
         if upgrading {
             try run(executable, ["--refresh-login-registration"])
@@ -280,8 +287,8 @@ func install(identity: String) throws {
         }
         // IMK only launches the selected input method. A previously running AIME that is not selected still
         // hosts the global gestures and hotkeys, so start it in the background through LaunchServices.
-        if !selected, !running.isEmpty, processes(at: destination, id: bundleID).isEmpty {
-            do { _ = try run(URL(fileURLWithPath: "/usr/bin/open"), ["-g", destination.path]) }
+        if !selected {
+            do { try restartIfNeeded() }
             catch { print("提示：未能在后台启动 AIME（\(error.localizedDescription)），切换到 AIME 后会自动启动。") }
         }
         print("已安装到 \(destination.path)")
@@ -289,30 +296,45 @@ func install(identity: String) throws {
             print("提示：若个别升级前已打开的应用暂未接管输入，切换一次输入法或重启该应用即可；若多款应用异常，注销重登 macOS 即可彻底重置连接。")
         }
     } catch let installError {
+        // On first install leave the signed bundle available for manual approval after login.
+        guard upgrading || prepared else { throw installError }
         do {
-            if expectedIDs.contains(currentID()) { try switchToKeyboard() }
-            if !originalEnabled.contains(bundleID) { try setEnabled(bundleID, []) }
-            try stop(destination, id: bundleID, includeOtherLocations: true)
-            try atomicMove(destination, copy, swap: upgrading)
-            if upgrading {
-                try register(destination)
-                try setEnabled(bundleID, originalEnabled)
+            if moved {
+                if expectedIDs.contains(currentID()) { try switchToKeyboard() }
+                // On upgrade restore TIS state only after the old bundle is safely back in place.
+                if !upgrading && !originalEnabled.contains(bundleID) { try setEnabled(bundleID, []) }
+                try stop(destination, id: bundleID, includeOtherLocations: true)
+                try atomicMove(destination, copy, swap: upgrading)
+            }
+            // The old bundle is back. A TIS error must not prevent the other recovery steps.
+            var issues = [String]()
+            func recover(_ action: () throws -> Void) {
+                do { try action() } catch { issues.append(error.localizedDescription) }
+            }
+            if upgrading && moved {
+                recover { try register(destination) }
+                recover {
+                    if originalEnabled.contains(bundleID) {
+                        guard waitUntil({ originalEnabled.isSubset(of: Set(sources(bundleID).map(sourceID))) }) else {
+                            throw failure("旧版 AIME 输入源尚未恢复注册。")
+                        }
+                    }
+                    try setEnabled(bundleID, originalEnabled)
+                }
                 refreshTextInputMenuAgent()
             }
-            if selected {
-                reselectOriginal()
-            } else if upgrading, !running.isEmpty, processes(at: destination, id: bundleID).isEmpty {
-                // Unselected servers are not relaunched by IMK; bring back the one that was running.
-                try run(URL(fileURLWithPath: "/usr/bin/open"), ["-g", destination.path])
-            }
+            recover { try reselect(originalID) }
+            if upgrading { recover { try restartIfNeeded() } }
+            if !issues.isEmpty { throw failure(issues.joined(separator: " ")) }
         } catch {
             removeStage = false
-            throw failure("\(installError.localizedDescription) 恢复遇到问题：\(error.localizedDescription)。暂存路径：\(stage.path)。")
+            throw failure("\(installError.localizedDescription) 恢复遇到问题：\(error.localizedDescription)。暂存路径：\(copy.deletingLastPathComponent().path)。")
         }
         throw installError
     }
 }
 
+#if !AIME_INSTALL_CHECK
 do {
     if CommandLine.arguments.dropFirst() == ["--status"] {
         if try !exists(destination) {
@@ -336,3 +358,4 @@ do {
     FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
     exit(1)
 }
+#endif

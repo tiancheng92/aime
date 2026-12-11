@@ -11,7 +11,7 @@ cp Resources/Info.plist "$app/Contents/"
 cp Resources/io.github.tiancheng92.inputmethod.aime.select-at-login.plist "$app/Contents/Library/LaunchAgents/"
 cp -R Resources/{en.lproj,zh-Hans.lproj,AIMEInput.tiff,AIME.icns} "$app/Contents/Resources/"
 scripts/prepare-engine.sh "$app"
-xcrun swiftc -O -swift-version 6 -target arm64-apple-macos14.0 \
+xcrun swiftc -O -swift-version 6 -target arm64-apple-macos27.0 \
     -I Engine/CRime -L "$app/Contents/Frameworks" -lrime -lsqlite3 \
     -Xlinker -rpath -Xlinker '@executable_path/../Frameworks' \
     Sources/*.swift -o "$app/Contents/MacOS/AIME"

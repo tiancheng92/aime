@@ -14,14 +14,14 @@ final class EditorActionMenu {
     enum PreviewCommand { case dismiss, pick(Int) }
     enum Display {
         case closed, menu, waiting, verifyingWrite, message
-        case explanation(String), translation(AITranslation)
+        case explanation(String)
 
         /// `numbers` are the menu rows' numbers, in row order.
         func shortcuts(numbers: [Int] = []) -> [(ShortcutKey, PreviewCommand)] {
             let escape = ShortcutKey(kVK_Escape, "Esc")
             switch self {
             case .closed, .verifyingWrite: return []
-            case .translation, .explanation: return [(ShortcutKey(kVK_Return, "↩"), .pick(0)), (escape, .dismiss)]
+            case .explanation: return [(ShortcutKey(kVK_Return, "↩"), .pick(0)), (escape, .dismiss)]
             case .menu:
                 return [(escape, .dismiss)] + numbers.enumerated().map { slot, number in
                     (number == 0 ? ShortcutKey(kVK_ANSI_0, "0") : ShortcutAction.candidate(number).standard, .pick(slot))
@@ -400,7 +400,7 @@ final class EditorActionMenu {
             || !event.modifierFlags.intersection([.control, .command]).isEmpty { recent = nil }
         guard let target else { return false }
         guard target.isSameClient(as: client) else { close(); return false }
-        // Defer choices and preview confirmation until IMK releases the host's key callback.
+        // Defer menu choices until IMK releases the host's key callback.
         let chord = ShortcutKey.chord(code: Int(event.keyCode), modifiers: event.modifierFlags)
         if handlePreviewShortcut(chord, in: client) { return true }
         if case .menu = display {
@@ -421,7 +421,7 @@ final class EditorActionMenu {
         case .explanation:
             if event.keyCode == kVK_ANSI_C,
                event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command { pickFromKey(0); return true }
-        case .closed, .menu, .waiting, .verifyingWrite, .message, .translation: break
+        case .closed, .menu, .waiting, .verifyingWrite, .message: break
         }
         close()
         return false
@@ -516,13 +516,6 @@ final class EditorActionMenu {
             text = value
             style = .explanation
             selectedSlot = 0
-        case .translation(let result):
-            buttons = ["替换", "调换方向", "取消"]
-            labels = ["↩", "", "Esc"]
-            symbols = ["checkmark", "arrow.left.arrow.right", "xmark"]
-            text = result.from + " → " + result.to + "\n" + result.text
-            style = .translation
-            selectedSlot = 0
         }
         if labels.isEmpty { labels = Array(repeating: "", count: buttons.count) }
         let caret = selection?.location ?? 0
@@ -600,10 +593,6 @@ final class EditorActionMenu {
                 pasteboard.setString(text, forType: .string)
             }
             close()
-        case .translation(let result):
-            if slot == 1 { run(.translate, in: target, language: result.from); return }
-            if slot == 0, let source { replace(source, with: result.text, in: target) }
-            else { close() }
         case .message where canRestore: display = .closed; draw()
         default: close()
         }
@@ -638,7 +627,7 @@ final class EditorActionMenu {
         }
     }
 
-    private func run(_ action: Action, in client: CompositionTarget, language: String? = nil, dictation: PolishSource? = nil) {
+    private func run(_ action: Action, in client: CompositionTarget, dictation: PolishSource? = nil) {
         work?.cancel()
         do {
             let input: PolishSource
@@ -716,13 +705,10 @@ final class EditorActionMenu {
                         resultTitle = nil
                         display = .explanation(value)
                     case .translate:
-                        let value = try await service.translate(input.original, targetLanguage: language, before: context.before, after: context.after)
+                        let value = try await service.translate(input.original, before: context.before, after: context.after)
                         guard !Task.isCancelled, stillCurrent(checkFocus: true) else { return }
-                        if let hostPID, NSRunningApplication(processIdentifier: hostPID)?.bundleIdentifier == "dev.zed.Zed" {
-                            replace(input, with: value.text, in: client)
-                            return
-                        }
-                        display = .translation(value)
+                        replace(input, with: value.text, in: client)
+                        return
                     case .custom(let index):
                         let action = actionSettings.custom[index]
                         let value = try await service.custom(action, text: input.original, before: context.before, after: context.after)

@@ -1,5 +1,6 @@
 import Foundation
 import os
+import Synchronization
 
 /// How keystrokes spell pinyin. Shuangpin layouts reuse Wanxiang's algebra over the same
 /// dictionary and user dictionary, so learned weights are shared with full pinyin.
@@ -46,10 +47,11 @@ final class ShuangpinDecoder: Sendable {
     private let standard: [String: String]
     private let swaps: [String: String]
     private let prefixes: [Character: String]
+    private let codes: [String: String]
 
     /// Loaded decoders, and nil for a layout whose table is missing or invalid, so a damaged install
     /// costs one failed read instead of a file read on every keystroke.
-    private static let cache = OSAllocatedUnfairLock<[String: ShuangpinDecoder?]>(initialState: [:])
+    private static let cache = Mutex<[String: ShuangpinDecoder?]>([:])
 
     static func shared(_ scheme: PinyinScheme, resources: URL?) -> ShuangpinDecoder? {
         // Before the engine knows its resources there is nothing to remember yet.
@@ -67,6 +69,7 @@ final class ShuangpinDecoder: Sendable {
     init?(scheme: PinyinScheme, table: String) {
         var standard = [String: String](), swaps = [String: String]()
         var byKey = [Character: [String]]()
+        var codes = [String: String]()
         for line in table.split(separator: "\n") {
             let fields = line.split(separator: "\t")
             guard fields.count == 3, fields[0].count == 2 else { continue }
@@ -77,17 +80,22 @@ final class ShuangpinDecoder: Sendable {
                 // A code shared by alternates (微软 lv/lve) keeps the first, shortest reading.
                 if let existing = standard[code], existing.count <= syllable.count {} else { standard[code] = syllable }
                 byKey[code.first!, default: []].append(syllable)
+                if codes[syllable] == nil { codes[syllable] = code }
             }
         }
         guard standard.count > 300 else { return nil }
         self.scheme = scheme
         self.standard = standard
         self.swaps = swaps
+        self.codes = codes
         // A lone key stands for the common start of every reading whose code begins with it.
         prefixes = byKey.mapValues { readings in
             readings.dropFirst().reduce(readings[0]) { String($0.commonPrefix(with: $1)) }
         }
     }
+
+    /// The two keys that type a full-pinyin syllable (小鹤 `zhi` → `vi`).
+    func keys(for syllable: String) -> String? { codes[syllable] }
 
     func isCode(_ pair: Substring) -> Bool { pair.count == 2 && standard[String(pair)] != nil }
 

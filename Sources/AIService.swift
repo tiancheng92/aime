@@ -3,6 +3,7 @@ import Foundation
 import CryptoKit
 import os
 import OSLog
+import Synchronization
 
 struct AITranslation: Decodable {
     let from: String
@@ -174,7 +175,7 @@ final class AIService: Sendable {
     private let statistics: UsageStatistics
     private let session: URLSession
     private let redirectPolicy = AIRedirectPolicy()
-    private let results = OSAllocatedUnfairLock<ResultCache>(initialState: ResultCache())
+    private let results = Mutex<ResultCache>(ResultCache())
     private let cacheLog = Logger(subsystem: "io.github.tiancheng92.inputmethod.aime", category: "ai-cache")
     private let throttle: AIRequestThrottle
     /// The wait before the first transient retry; it doubles for the next one.
@@ -444,7 +445,7 @@ final class AIService: Sendable {
             用户正在换一个候选。excluding 是已展示结果。排除这些词义，每批最多返回三个不同的新候选，依次将第一项放在 segments，其他项放在 alternatives（每项也是完整 segments 数组）。不要靠空格或标点凑数。如果没有新的合理读法，返回 {"segments":[],"alternatives":[]}。
             """
         }
-        let mismatchedSource = OSAllocatedUnfairLock(initialState: false)
+        let mismatchedSource = Mutex(false)
         let validate: @Sendable (String) throws -> [AITextCandidate] = { reply in
             mismatchedSource.withLock { $0 = false }
             let options = try Self.decodedOptions(reply, includeAlternatives: !excluding.isEmpty)
@@ -588,7 +589,7 @@ final class AIService: Sendable {
                 // back, and nothing from the surrounding context may be pulled in.
                 let expected = protection.markers(in: values[.text] ?? "")
                 let returned = protection.markers(in: value)
-                guard Set(expected).isSubset(of: returned), Set(returned).isSubset(of: expected) else {
+                guard expected.sorted() == returned.sorted() else {
                     throw AIError("模型回复丢失或改动了受保护的内容（代码、网址、凭据等），已保留原文。")
                 }
             }
@@ -684,7 +685,7 @@ final class AIService: Sendable {
     }
 
     /// "endpoint\nmodel\nparameter" entries for optional request parameters a server rejected.
-    private let unsupportedParameters = OSAllocatedUnfairLock<Set<String>>(initialState: [])
+    private let unsupportedParameters = Mutex<Set<String>>([])
 
     /// `temperature` keeps an input method's single right answer stable: 0 for conversion and
     /// translation, slightly above for prose rewriting. `json` asks for a JSON object reply.

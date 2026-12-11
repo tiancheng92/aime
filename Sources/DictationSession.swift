@@ -107,7 +107,7 @@ final class DictationSession: Dictating {
     private var timeout: DispatchWorkItem?
     private var lastPartial = ""
     /// `ModernTranscription.Live` on macOS 26+, kept untyped for the older deployment target.
-    private var live: AnyObject?
+    private var live: ModernTranscription.Live?
     private let useModern: @MainActor () -> Bool
     /// Personal phrases offered to the recognizer as likely words.
     var vocabulary: @MainActor () -> [String] = { [] }
@@ -131,7 +131,6 @@ final class DictationSession: Dictating {
 
     /// SpeechAnalyzer is used once the Mandarin model is installed; checking also starts its download.
     static func modernRecognitionReady() -> Bool {
-        guard #available(macOS 26.0, *) else { return false }
         ModernTranscription.refresh()
         return ModernTranscription.isReady
     }
@@ -262,7 +261,7 @@ final class DictationSession: Dictating {
     }
 
     static func recognizeFileOnDevice(_ url: URL, completion: @escaping @Sendable (Result<String, Error>) -> Void) throws -> () -> Void {
-        if #available(macOS 26.0, *), ModernTranscription.isReady {
+        if ModernTranscription.isReady {
             return ModernTranscription.recognizeFile(url, completion: completion)
         }
         let recognizer = try deviceRecognizer()
@@ -300,8 +299,15 @@ final class DictationSession: Dictating {
         request.taskHint = .dictation
         request.contextualStrings = vocabulary()
         self.request = request
-        input.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
-            request.append(buffer)
+        // The read-only tap buffer is Sendable; the request reads its own copy on the audio thread.
+        nonisolated(unsafe) let feed = request
+        do {
+            try input.installAudioTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
+                feed.append(AVAudioPCMBuffer(copying: buffer))
+            }
+        } catch {
+            finish(.failure("麦克风启动失败：\(error.localizedDescription)"))
+            return
         }
         self.engine = engine
         task = recognizer.recognitionTask(with: request) { [weak self] result, error in
@@ -334,7 +340,6 @@ final class DictationSession: Dictating {
     }
 
     private func recordModern(id: UUID) {
-        guard #available(macOS 26.0, *) else { record(id: id); return }
         let engine = AVAudioEngine()
         let format = engine.inputNode.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
@@ -451,7 +456,7 @@ final class DictationSession: Dictating {
         task?.cancel()
         task = nil
         recognizer = nil
-        if #available(macOS 26.0, *) { (live as? ModernTranscription.Live)?.cancel() }
+        live?.cancel()
         live = nil
     }
 
@@ -465,7 +470,7 @@ final class DictationSession: Dictating {
         engine = nil
         request?.endAudio()
         request = nil
-        if #available(macOS 26.0, *) { (live as? ModernTranscription.Live)?.finish() }
+        live?.finish()
     }
 
     private func finish(_ event: DictationEvent) {

@@ -71,6 +71,8 @@ else
     mv "$readings_tmp" "$readings_db"
 fi
 cp "$readings_db" "$data/pinyin-readings.sqlite3"
+python3 -B "$root/scripts/prepare-typo-words.py" "$data/cn_dicts/jichu.dict.yaml" "$data/typo-words.tsv"
+python3 -B "$root/scripts/prepare-prediction-words.py" "$data/cn_dicts/jichu.dict.yaml" "$data/prediction-words.sqlite3"
 # Shuangpin layouts reuse Wanxiang's own spelling algebra over the same dictionary and user dictionary.
 python3 -B "$root/scripts/prepare-shuangpin.py" "$cache/wanxiang-base-$wanxiang_version.zip" "$data/syllables.txt" "$data"
 cp -R "$root/Engine/Licenses" "$app/Contents/Resources/."
@@ -115,33 +117,37 @@ cp "$word_index" "$data/system-words.sqlite3"
 # Shared tables and source schemas determine which user-compiled fuzzy prisms are reusable.
 (cd "$data" && shasum -a 256 ai_pinyin_wanxiang.*.yaml ai_shuangpin_*.schema.yaml shuangpin-*.algebra cn_dicts/*.dict.yaml build/ai_pinyin_wanxiang.table.bin build/ai_pinyin_wanxiang.prism.bin wanxiang-lts-zh-hans.gram) \
     | shasum -a 256 | cut -c1-20 >"$data/fuzzy-version-wanxiang"
-# Bundle Zhiyi zhen-feather-1127 word-choice CoreML reranker (Apache-2.0, runs on Apple Silicon ANE/GPU).
-zhiyi_commit=bdc47101727eb486fec256b5d9b95a1be4134c32
-zhiyi_src="$cache/zhiyi-feather"
+# Bundle Zhiyi zhen-feather-1206 CoreML reranker and decoder (Apache-2.0, runs on Apple Silicon ANE/GPU).
+zhiyi_commit=0a1b1200a56e4ebc59923966e697fe14b5658725
+zhiyi_src="$cache/zhiyi-feather-1206"
 mkdir -p "$zhiyi_src"
 zhiyi_file() {
     local name=$1 digest=$2
-    fetch "zhiyi-feather/$name" "https://huggingface.co/zhiyi-ime/zhiyi-zhen-feather-E28M/resolve/$zhiyi_commit/$name" "$digest"
+    fetch "zhiyi-feather-1206/$name" "https://huggingface.co/zhiyi-ime/zhiyi-zhen-feather-E25M/resolve/$zhiyi_commit/$name" "$digest"
 }
-zhiyi_file model.safetensors 76a4da57d7328d77fb089c0b352e6587465492ec93748a2ba1f33c3256378f72
-zhiyi_file config.json d0c8e99479aa8524545fc0a66ea29ed91885304b064e3a93e0d18278134f83f7
+zhiyi_file model.safetensors ea6678ff0efb93b0aafd5210037b1acf691266c1b1b523a8c180b80582f89598
+zhiyi_file config.json 8434291bcc164820854d298387e27fb0bbcf917840bf66da5b67ec6b1adc95ae
 zhiyi_file tokenizer.json c15b29233af2d53707b61d999037bef16433b48a652651521f038220eb4cf814
-zhiyi_file unified_vocab.json 815f236a184359a1170cc962d186c4775d803f1390124916db8811de3e949af2
-zhiyi_file test_vectors.safetensors 716f69923eb451c1a885a69ca416f372b4e0cee727edab26b52c69c22542930b
+zhiyi_file unified_vocab.json 196812c096c7d2a54e5d1be020ca0850601ad21dca849f92dc53a766643cfb53
+zhiyi_file test_vectors.safetensors bef72bf5810cef07ad8330749e776c00833f9579fc226d47b4f71c0d59f026e8
+zhiyi_file next_rows.json 40eba16abd5ac187db8b744ec8c35ef7ba64760c950444de49f5cfd18e95cfac
 zhiyi_key=$(shasum -a 256 "$zhiyi_src/model.safetensors" "$zhiyi_src/tokenizer.json" "$zhiyi_src/unified_vocab.json" \
-    "$root/scripts/convert-zhiyi-coreml.py" | shasum -a 256 | cut -d' ' -f1)
+    "$zhiyi_src/config.json" "$zhiyi_src/next_rows.json" "$zhiyi_src/test_vectors.safetensors" "$root/scripts/convert-zhiyi-coreml.py" \
+    "$root/scripts/prepare-model-dependencies.sh" | shasum -a 256 | cut -d' ' -f1)
 zhiyi_out="$cache/zhiyi-coreml-$zhiyi_key"
-if [[ ! -d "$zhiyi_out/ZhiyiReranker.mlmodelc" || ! -s "$zhiyi_out/zhiyi_ngram.bin" || ! -s "$zhiyi_out/zhiyi_vocab.json" ]]; then
-    ml_python="$root/.build/ml-venv/bin/python"
-    if [[ ! -x "$ml_python" ]]; then
-        uv venv "$root/.build/ml-venv" --python 3.12
-        uv pip install --python "$ml_python" torch coremltools safetensors numpy tokenizers
-    fi
+if [[ ! -d "$zhiyi_out/ZhiyiReranker.mlmodelc" || ! -d "$zhiyi_out/ZhiyiMemory.mlmodelc" ||
+      ! -d "$zhiyi_out/ZhiyiStep.mlmodelc" || ! -s "$zhiyi_out/zhiyi_decoder.json" ||
+      ! -s "$zhiyi_out/zhiyi_ngram.bin" || ! -s "$zhiyi_out/zhiyi_vocab.json" ]]; then
+    ml_venv="$root/.build/ml-venv"
+    bash "$root/scripts/prepare-model-dependencies.sh" "$ml_venv"
     zhiyi_tmp=$(mktemp -d "$cache/zhiyi-build-XXXXXXXX")
-    "$ml_python" "$root/scripts/convert-zhiyi-coreml.py" "$zhiyi_src" "$zhiyi_tmp"
-    rm -rf "$zhiyi_tmp/ZhiyiReranker.mlpackage" "$zhiyi_out"
+    "$ml_venv/bin/python" "$root/scripts/convert-zhiyi-coreml.py" "$zhiyi_src" "$zhiyi_tmp"
+    rm -rf "$zhiyi_tmp"/*.mlpackage "$zhiyi_out"
     mv "$zhiyi_tmp" "$zhiyi_out"
 fi
-cp -R "$zhiyi_out/ZhiyiReranker.mlmodelc" "$data/ZhiyiReranker.mlmodelc"
+for name in ZhiyiReranker ZhiyiMemory ZhiyiStep; do
+    cp -R "$zhiyi_out/$name.mlmodelc" "$data/"
+done
+cp "$zhiyi_out/zhiyi_decoder.json" "$data/zhiyi_decoder.json"
 cp -c "$zhiyi_out/zhiyi_ngram.bin" "$data/zhiyi_ngram.bin" 2>/dev/null || cp "$zhiyi_out/zhiyi_ngram.bin" "$data/zhiyi_ngram.bin"
 cp "$zhiyi_out/zhiyi_vocab.json" "$data/zhiyi_vocab.json"

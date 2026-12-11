@@ -21,6 +21,24 @@ enum AIProvider: String, Codable, CaseIterable {
     var title: String { self == .deepSeek ? "DeepSeek" : "通用 OpenAI 兼容接口" }
 }
 
+enum SentenceMode: String, Codable, CaseIterable {
+    case off, localOnly, cloudOnly, localFirst, cloudFirst
+
+    var allowsLocal: Bool { self == .localOnly || self == .localFirst || self == .cloudFirst }
+    var allowsCloud: Bool { usesCloudForAutomaticSuggestions || self == .localFirst }
+    var usesCloudForAutomaticSuggestions: Bool { self == .cloudOnly || self == .cloudFirst }
+
+    var title: String {
+        switch self {
+        case .off: return "关闭"
+        case .localOnly: return "仅本机"
+        case .cloudOnly: return "仅云端"
+        case .localFirst: return "本机优先"
+        case .cloudFirst: return "云端优先"
+        }
+    }
+}
+
 enum DictationProvider: String, Codable, CaseIterable {
     case apple, cloud
     var title: String { self == .apple ? "Apple 设备端" : "大模型" }
@@ -61,6 +79,12 @@ struct AIConfiguration: Codable, Equatable {
     var deepSeek = AIEndpoint(baseURL: "https://api.deepseek.com")
     var automaticEnabled = false
     var manualEnabled = true
+    // Missing only in pre-local-suggestion settings. Preserve both cloud trigger switches.
+    private var savedSentenceMode: SentenceMode? = .localFirst
+    var sentenceMode: SentenceMode {
+        get { savedSentenceMode ?? (manualEnabled || automaticEnabled ? .cloudOnly : .off) }
+        set { savedSentenceMode = newValue }
+    }
     var minimumLength = 4
     var delay = 0.5
     private var savedDictationProvider: String?
@@ -315,7 +339,9 @@ final class AISettings: @unchecked Sendable {
                 }
             }
         }
-        if next.automaticEnabled && !next.isConfigured { throw AIError("开启自动联想前，请先选择当前服务的模型。") }
+        if next.sentenceMode.usesCloudForAutomaticSuggestions && next.automaticEnabled && !next.isConfigured {
+            throw AIError("已开启自动云端建议，请先在「AI 服务」选择模型。")
+        }
         let changed = try lock.withLock {
             if let failure { throw failure }
             try reload()

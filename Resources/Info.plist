@@ -9,9 +9,9 @@
   <key>CFBundleExecutable</key><string>AIME</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleShortVersionString</key><string>0.6.4</string>
-  <key>CFBundleVersion</key><string>54</string>
-  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>CFBundleShortVersionString</key><string>0.8.2</string>
+  <key>CFBundleVersion</key><string>64</string>
+  <key>LSMinimumSystemVersion</key><string>27.0</string>
   <key>LSUIElement</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>NSMicrophoneUsageDescription</key><string>AIME 在你开始听写后录音。Apple 在设备上识别。启用大模型听写后，松手时会将本次录音发送给你选用的语音服务。</string>
