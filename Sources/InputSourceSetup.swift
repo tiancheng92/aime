@@ -14,6 +14,30 @@ enum InputSourceSetup {
         return Unmanaged<CFString>.fromOpaque(property).takeUnretainedValue() as String
     }
 
+    static var currentSourceID: String? { selectedID }
+
+    /// This input method's selectable mode.
+    static func aimeSource() -> TISInputSource? { modeID.flatMap(enabledSource) }
+
+    /// An enabled keyboard input source other than AIME: `preferred` when still enabled, else ABC or the first one.
+    static func otherKeyboardSource(preferring preferred: String?) -> TISInputSource? {
+        let filter: [String: Any] = [
+            kTISPropertyInputSourceCategory as String: kTISCategoryKeyboardInputSource as String,
+            kTISPropertyInputSourceIsEnabled as String: true,
+            kTISPropertyInputSourceIsSelectCapable as String: true
+        ]
+        let sources = (TISCreateInputSourceList(filter as CFDictionary, false)?.takeRetainedValue() as? [TISInputSource] ?? [])
+            .filter { property($0, kTISPropertyBundleID) != Bundle.main.bundleIdentifier || Bundle.main.bundleIdentifier == nil }
+        func id(_ source: TISInputSource) -> String? { property(source, kTISPropertyInputSourceID) }
+        return sources.first { preferred != nil && id($0) == preferred }
+            ?? sources.first { id($0) == UnlockSelection.abc }
+            ?? sources.first
+    }
+
+    private static func property(_ source: TISInputSource, _ key: CFString) -> String? {
+        TISGetInputSourceProperty(source, key).map { Unmanaged<CFString>.fromOpaque($0).takeUnretainedValue() as String }
+    }
+
     static func desktopReady(session: [String: Any]?, frontmost: String?, secureInput: Bool) -> Bool {
         guard let session, let frontmost, frontmost != "com.apple.loginwindow", !secureInput else { return false }
         return session[kCGSessionLoginDoneKey as String] as? Bool == true &&

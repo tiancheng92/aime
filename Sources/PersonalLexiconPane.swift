@@ -210,7 +210,7 @@ final class PersonalLexiconPane: NSView, NSTableViewDataSource, NSTableViewDeleg
     }
 
     func reload(selectingTerm: String? = nil, code: String? = nil) {
-        let query = searchField.stringValue
+        let query = PinyinLexicon.cleanedTerm(searchField.stringValue)
         do {
             learningThreshold = try store.learningThreshold()
             savedEntries = try store.personalWords(matching: query)
@@ -291,7 +291,7 @@ final class PersonalLexiconPane: NSView, NSTableViewDataSource, NSTableViewDeleg
     @objc private func addWord() {
         do {
             let uses = try parsedUses()
-            let term = termField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let term = PinyinLexicon.cleanedTerm(termField.stringValue)
             let code = codeField.stringValue
             try store.upsertPersonalWord(code: code, term: term, uses: uses)
             let normalized = code.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -312,7 +312,7 @@ final class PersonalLexiconPane: NSView, NSTableViewDataSource, NSTableViewDeleg
         let original = savedEntries[table.selectedRow]
         do {
             let uses = try parsedUses()
-            let term = termField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let term = PinyinLexicon.cleanedTerm(termField.stringValue)
             let code = codeField.stringValue
             try store.upsertPersonalWord(code: code, term: term, uses: uses, replacing: original)
             let normalized = code.trimmingCharacters(in: .whitespacesAndNewlines)

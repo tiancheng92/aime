@@ -393,7 +393,7 @@ final class MCPServer {
                     // `weight` comes back from list_personal_words and is ignored. Any other key, such as a
                     // misspelled `code`, is rejected so it cannot widen the deletion to every reading.
                     guard item.keys.allSatisfy({ ["text", "code", "weight"].contains($0) }),
-                          let term = (item["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          let term = (item["text"] as? String).map(PinyinLexicon.cleanedTerm),
                           !term.isEmpty, term.rangeOfCharacter(from: .controlCharacters) == nil else {
                         return toolError("words[\(index)] 仅支持非空词条 text、可选的拼音编码 code 与被忽略的 weight。")
                     }
@@ -459,7 +459,7 @@ final class MCPServer {
         var failed = [[String: String]]()
 
         func accept(rawTerm: String, rawCode: String?, weight: Int) {
-            let term = rawTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+            let term = PinyinLexicon.cleanedTerm(rawTerm)
             guard !term.isEmpty, term.rangeOfCharacter(from: .controlCharacters) == nil else {
                 failed.append(["input": rawTerm, "reason": "词条为空或包含控制字符"])
                 return

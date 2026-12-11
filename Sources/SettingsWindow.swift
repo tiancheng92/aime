@@ -560,6 +560,7 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate {
         case .convert: return "把刚打的拼音或英文草稿一键转成中文；再按一次换一种说法"
         case .menu: return "对选中的文字（或光标所在的句子）进行转换、润色、解释或翻译"
         case .dictate: return "按住说话，松开后把语音转成文字输入"
+        case .reconvert: return "选中中文后反查读音、重新组字，Esc 恢复原文；没有选中时切换输入法"
         }
     }
 
@@ -747,17 +748,6 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate {
     }
 
     private static func isSystemShortcut(_ event: NSEvent) -> Bool {
-        var ref: Unmanaged<CFArray>?
-        guard CopySymbolicHotKeys(&ref) == noErr, let keys = ref?.takeRetainedValue() as? [[String: Any]] else {
-            return false
-        }
-        let masks: [(NSEvent.ModifierFlags, Int)] = [(.control, controlKey), (.option, optionKey),
-                                                      (.shift, shiftKey), (.command, cmdKey)]
-        let flags = masks.reduce(0) { $0 | (event.modifierFlags.contains($1.0) ? $1.1 : 0) }
-        return keys.contains {
-            $0[kHISymbolicHotKeyEnabled as String] as? Bool == true &&
-                $0[kHISymbolicHotKeyCode as String] as? Int == Int(event.keyCode) &&
-                $0[kHISymbolicHotKeyModifiers as String] as? Int == flags
-        }
+        ShortcutKey.isSystemShortcut(code: Int(event.keyCode), modifiers: event.modifierFlags)
     }
 }

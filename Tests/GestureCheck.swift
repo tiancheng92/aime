@@ -13,18 +13,23 @@ enum GestureCheck {
         precondition(settings.gestures(for: .menu) == GestureAction.menu.standards)
         precondition(settings.gestures(for: .dictate) == GestureAction.dictate.standards)
         let optCmdSpace = ShortcutKey(kVK_Space, "空格", modifiers: [.command, .option])
-        precondition(settings.gesture(for: .menu, slot: 0) == .init(key: optCmdSpace, gesture: .single))
+        precondition(settings.gesture(for: .menu, slot: 0) == .init(key: .languageKey, gesture: .double))
+        precondition(settings.gesture(for: .menu, slot: 1) == .init(key: .unbound, gesture: .single))
+        precondition(settings.gesture(for: .reconvert, slot: 0)
+                     == .init(key: ShortcutKey(kVK_ANSI_Grave, "`", modifiers: .command), gesture: .single))
         precondition(settings.gesture(for: .dictate, slot: 0) == .init(key: .globeKey, gesture: .hold))
-        // Action menu allows double 中/英 in slot 2 while keeping single Opt+Cmd+Space in slot 1.
-        try settings.setGesture(.init(key: .languageKey, gesture: .double), for: .menu, slot: 1)
+        precondition(settings.gestureActions(for: ShortcutKey.languageKey.chord) == [.single: .convert, .double: .menu])
+        precondition(ShortcutAction.toggleEnglish.standard == ShortcutKey(kVK_Space, "空格", modifiers: .control))
+        // Action menu allows single Opt+Cmd+Space in slot 2 while keeping double 中/英 in slot 1.
+        try settings.setGesture(.init(key: optCmdSpace, gesture: .single), for: .menu, slot: 1)
         let reopened = ShortcutSettings(databaseURL: db)
-        precondition(reopened.gesture(for: .menu, slot: 0) == .init(key: optCmdSpace, gesture: .single))
-        precondition(reopened.gesture(for: .menu, slot: 1) == .init(key: .languageKey, gesture: .double))
+        precondition(reopened.gesture(for: .menu, slot: 0) == .init(key: .languageKey, gesture: .double))
+        precondition(reopened.gesture(for: .menu, slot: 1) == .init(key: optCmdSpace, gesture: .single))
         precondition(reopened.gestureActions(for: optCmdSpace.chord) == [.single: .menu])
         precondition(reopened.gestureActions(for: ShortcutKey.languageKey.chord) == [.single: .convert, .double: .menu])
         // Duplicate same-action slot rejected.
         do {
-            try settings.setGesture(.init(key: optCmdSpace, gesture: .single), for: .menu, slot: 1)
+            try settings.setGesture(.init(key: optCmdSpace, gesture: .single), for: .menu, slot: 0)
             preconditionFailure("同一动作的两条快捷键不得重复绑定")
         } catch is ShortcutSettingsError {}
         // Cross-action same key & gesture rejected.

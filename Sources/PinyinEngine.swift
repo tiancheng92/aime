@@ -60,6 +60,28 @@ final class PinyinEngine {
     func readingSyllables(of text: String) -> [String]? {
         correctionHints?.standardSyllables(for: text) ?? AITextCandidate.syllables(of: text)
     }
+    /// The keys that type `text` again in the current scheme, for reconverting a selection: phrase-aware full
+    /// pinyin with `'` before a syllable that starts with a vowel (xi'an, fang'an), or two shuangpin keys a syllable.
+    func spelling(retyping text: String) -> String? {
+        guard !text.isEmpty, text.unicodeScalars.allSatisfy(\.properties.isIdeographic),
+              let syllables = readingSyllables(of: text), syllables.count == text.count else { return nil }
+        let scheme = self.scheme
+        if scheme.isShuangpin {
+            guard let decoder = ShuangpinDecoder.shared(scheme, resources: Self.resourceRoot) else { return nil }
+            var keys = ""
+            for syllable in syllables {
+                guard let code = decoder.keys(for: syllable) else { return nil }
+                keys += code
+            }
+            return keys
+        }
+        var keys = ""
+        for syllable in syllables {
+            if !keys.isEmpty, let first = syllable.first, "aoe".contains(first) { keys += "'" }
+            keys += syllable
+        }
+        return keys
+    }
     var settingsDatabaseURL: URL? { lexicon?.databaseURL }
     var offlineResources: URL? { Self.resourceRoot }
     var offlineSyllables: Set<Substring> { Self.syllables }

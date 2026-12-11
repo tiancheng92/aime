@@ -229,6 +229,10 @@ private enum AIInteractionCheck {
         defer { try? FileManager.default.removeItem(at: temp) }
         let db = temp.appendingPathComponent("settings.sqlite3")
         let shortcuts = ShortcutSettings(databaseURL: db)
+        // These checks press 中/英 twice in a row to convert and change words, and open the menu with a single ⌥⌘Space.
+        // The default double 中/英 would turn two quick conversions into the menu.
+        try shortcuts.setGesture(.init(key: ShortcutKey(kVK_Space, "空格", modifiers: [.command, .option]), gesture: .single),
+                                 for: .menu, slot: 0)
         let lexicon = try PinyinLexicon(url: db)
         let policy = AISettings(databaseURL: db)
         let base = try policy.configuration()
@@ -755,9 +759,9 @@ private enum AIInteractionCheck {
         func inputCount() throws -> Int { try usage.days().reduce(0) { $0 + $1.characters } }
         setText("前。", NSRange(location: 2, length: 0))
         let beforeTyping = try inputCount()
-        key(kVK_ANSI_E, "e", .option)
+        key(kVK_Space, " ", .control)
         pinyin("gongshi")
-        key(kVK_ANSI_E, "e", .option)
+        key(kVK_Space, " ", .control)
         let typed = try inputCount()
         try expect(editor.string == "前。gongshi" && typed == beforeTyping + 7, "英文原文上屏的实际字数不符")
         let beforeMenu = InteractionModel.calls.count
@@ -828,7 +832,7 @@ private enum AIInteractionCheck {
         try await wait("替换模式未写回结果") { editor.string.hasPrefix("回复") }
         try actionStore.save(AIActionSettings())
         setText("LGTM", NSRange(location: 0, length: 4))
-        key(kVK_ANSI_E, "e", .option)
+        key(kVK_Space, " ", .control)
         try expect(editor.composition.inputMode == .english, "试打编辑器未切入英文模式")
         // A real foreground app switch clears a temporary mode override, even for a hidden trial editor.
         try lexicon.setDefaultInputMode(.english)

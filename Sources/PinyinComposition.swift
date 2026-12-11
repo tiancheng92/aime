@@ -11,6 +11,12 @@ final class PinyinComposition {
     private var rawInput: String { segments.map(\.raw).joined() + spelling }
     private var caret = 0
     private var selectingPrefix = false
+    /// The selected text a reconversion replaced. Cancelling the composition puts it back.
+    private var reconverting: String?
+    /// Longest selection a reconversion accepts, in characters.
+    static let reconvertLimit = 32
+    /// Runs when the reconvert key finds nothing selected. The input method switches input sources.
+    var switchInputSource: () -> Void = {}
     private var candidateInput: String {
         guard selectingPrefix else { return spelling }
         var prefix = spelling.prefix(caret)
@@ -250,16 +256,9 @@ final class PinyinComposition {
             return false
         }
         if isLetter(text) || (text == "'" && !spelling.isEmpty) || completesShuangpinPair(text) {
-            if spelling.isEmpty, target.allowsAssistance { compositionOrigin = target.selection.location }
-            // Some IMK clients expose the insertion point only before the first marked text.
             if spelling.isEmpty, target.allowsAssistance {
-                let needsAI = (try? aiSettings.configuration()).map {
-                    $0.sentenceMode.allowsLocal || ($0.sentenceMode.allowsCloud && $0.isConfigured && ($0.manualEnabled || $0.automaticEnabled))
-                } ?? false
-                let needsNeural = engine.currentSettings?.neuralRerankEnabled ?? engine.candidateSettings.neuralRerankEnabled
-                if (needsAI || needsNeural), let start = target.anchor() {
-                    initialContext = (target, start)
-                }
+                compositionOrigin = target.selection.location
+                captureInitialContext(target)
             }
             spelling.insert(contentsOf: text, at: spelling.index(spelling.startIndex, offsetBy: caret))
             caret += 1
@@ -344,6 +343,46 @@ final class PinyinComposition {
         return (65...90).contains(byte) || (97...122).contains(byte)
     }
 
+    /// Some IMK clients expose the insertion point only before the first marked text.
+    private func captureInitialContext(_ target: CompositionTarget) {
+        let needsAI = (try? aiSettings.configuration()).map {
+            $0.sentenceMode.allowsLocal || ($0.sentenceMode.allowsCloud && $0.isConfigured && ($0.manualEnabled || $0.automaticEnabled))
+        } ?? false
+        let needsNeural = engine.currentSettings?.neuralRerankEnabled ?? engine.candidateSettings.neuralRerankEnabled
+        if (needsAI || needsNeural), let start = target.anchor() {
+            initialContext = (target, start)
+        }
+    }
+
+    /// Turns the selected Chinese back into its reading and composes it again; the marked text replaces the
+    /// selection. False when nothing is selected. A selection that cannot be reconverted shows why instead.
+    private func reconvertSelection(_ target: CompositionTarget) -> Bool {
+        let range = target.selection
+        guard range.location != NSNotFound, range.length > 0 else { return false }
+        guard let text = target.text(in: range) else {
+            flash("无法读取选中的文字。", target)
+            return true
+        }
+        guard text.count <= Self.reconvertLimit, text.unicodeScalars.allSatisfy(\.properties.isIdeographic) else {
+            flash("反查仅支持 \(Self.reconvertLimit) 字以内的中文。", target)
+            return true
+        }
+        guard let keys = engine.spelling(retyping: text) else {
+            flash("没有找到「\(text)」的读音。", target)
+            return true
+        }
+        englishCounter.finish()
+        clearAssistance()
+        inputMode = .chinese
+        compositionOrigin = range.location
+        captureInitialContext(target)
+        reconverting = text
+        spelling = keys
+        caret = keys.count
+        update(target)
+        return true
+    }
+
     @discardableResult
     func gestureKey(_ chord: String, pressed: Bool, target: CompositionTarget) -> Bool {
         if !pressed { return gestureRecognizer.up(chord) }
@@ -371,6 +410,13 @@ final class PinyinComposition {
                     actionMenu.directConvert(in: target)
                 }
             case .menu: _ = openActionMenu(target, triggerChord: chord)
+            case .reconvert:
+                guard !recording else { return }
+                // While composing, the key switches input sources as the system shortcut would.
+                guard spelling.isEmpty, phase == .idle || phase == .english, reconvertSelection(target) else {
+                    switchInputSource()
+                    return
+                }
             case .dictate:
                 let held = byGesture[.hold] == .dictate
                 if recording {
@@ -671,6 +717,7 @@ final class PinyinComposition {
         expanded = false
         loadedAllCandidates = false
         spelling = ""; segments.removeAll(); caret = 0; page = 0; words = []
+        reconverting = nil
     }
 
     /// Never leave the zero-width preedit behind: a host may keep marked text when it loses focus.
@@ -723,6 +770,12 @@ final class PinyinComposition {
     }
 
     private func finish(_ text: String, _ target: CompositionTarget, learning word: String? = nil) {
+        // Cancelling a reconversion (Esc, deleting every key, losing focus) restores the text it replaced.
+        if text.isEmpty, let original = reconverting {
+            reset(keepingEdits: true)
+            target.insert(original)
+            return
+        }
         let spelling = rawInput
         let clearingMark = text.isEmpty
         let origin = clearingMark ? NSNotFound : insertionOrigin(in: target)

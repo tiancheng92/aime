@@ -61,6 +61,8 @@ final class AppInputModeSession {
     }
     fileprivate func discardPendingGlobeEvents() { globeMonitor.discardPending() }
     private var gestureHotKeys: [String: ModeSwitchHotKey] = [:]
+    private var returnHotKeys: [String: ModeSwitchHotKey] = [:]
+    private var previousSourceID: String?
     private var gestureBindings: [GestureAction: [GestureBinding]] = [:]
     private var gesturePID: pid_t?
     private var managesGestures = false
@@ -126,24 +128,63 @@ final class AppInputModeSession {
         for (chord, key) in keys {
             let hotKey = gestureHotKeys[chord] ?? ModeSwitchHotKey(requiresCommand: false, onRelease: { front in
                 InputController.sendGesture(chord, pressed: false, from: front)
-            }, onPress: { front in
-                InputController.sendGesture(chord, pressed: true, from: front)
+            }, onPress: { [weak self] front in
+                // Without an editor to reconvert in, the reconvert key still switches input sources.
+                if !InputController.sendGesture(chord, pressed: true, from: front),
+                   ShortcutSettings.shared.gestureActions(for: chord)[.single] == .reconvert {
+                    self?.switchInputSource()
+                }
             })
             gestureHotKeys[chord] = hotKey
+            // The system keeps its own shortcut (Spotlight, input source switching); never take it over.
+            if settings.gestureActions(for: chord).values.contains(.reconvert), key.isSystemShortcut {
+                hotKey.update(pid: nil, binding: nil)
+                if foreground != nil { conflicts.append(key.label + "（系统快捷键）") }
+                continue
+            }
             let status = hotKey.update(pid: foreground, binding: key)
             if status != noErr { conflicts.append(key.label) }
             else if chord.hasPrefix("\(kVK_F20):") { registeredCaps = true }
         }
+        updateReturnHotKeys(front: ownWindow ? nil : front, settings: settings)
         if foreground != nil {
             Self.gestureRegistrationError = conflicts.isEmpty ? nil : "无法注册“" + conflicts.sorted().joined(separator: "、") + "”，请检查与其他快捷键的冲突。"
         }
         CapsLockMapping.shared.update(enabled: sourceSelected && settings.usesLanguageKey && (foreground == nil || registeredCaps))
     }
 
+    /// While another input source is active, the reconvert key switches back, so it toggles both ways.
+    private func updateReturnHotKeys(front: NSRunningApplication?, settings: ShortcutSettings) {
+        let keys = sourceSelected ? [] : ShortcutSettings.shared.gestures(for: .reconvert)
+            .filter { $0.gesture == .single && !$0.key.chord.isEmpty && !$0.key.isSystemShortcut }
+            .map(\.key)
+            // A bare key would stop typing in the other input source.
+            .filter { $0.parts.map { !$0.modifiers.intersection([.command, .control, .option]).isEmpty } ?? false }
+        let chords = Set(keys.map(\.chord))
+        returnHotKeys = returnHotKeys.filter { chords.contains($0.key) }
+        for key in keys {
+            let hotKey = returnHotKeys[key.chord] ?? ModeSwitchHotKey(requiresCommand: false) { [weak self] _ in
+                self?.switchInputSource()
+            }
+            returnHotKeys[key.chord] = hotKey
+            hotKey.update(pid: front?.processIdentifier, binding: key)
+        }
+    }
+
+    /// The other input source the reconvert key returns to; the system's own ⌘Space does the same.
+    func switchInputSource() {
+        if Self.isInputSourceSelected() {
+            if let source = InputSourceSetup.otherKeyboardSource(preferring: previousSourceID) { TISSelectInputSource(source) }
+        } else if let source = InputSourceSetup.aimeSource() {
+            TISSelectInputSource(source)
+        }
+    }
+
     private func observeInputSource() {
         let changed: @MainActor @Sendable () -> Void = { [weak self] in
             guard let self else { return }
             self.sourceSelected = Self.isInputSourceSelected()
+            if !self.sourceSelected, let id = InputSourceSetup.currentSourceID { self.previousSourceID = id }
             let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
             self.updateModeHotKey()
             self.prepareBrowser(id)
@@ -246,6 +287,10 @@ private final class InputControllerCore {
     private var targetHost: AppInputHost?
     private var globe = GlobeKeyState()
 
+    init() {
+        composition.switchInputSource = { AppInputModeSession.shared.switchInputSource() }
+    }
+
     var usesGlobeGesture: Bool { composition.usesGlobeGesture }
 
     static func toggleModeFromHotKey(in host: AppInputHost) {
@@ -282,13 +327,21 @@ private final class InputControllerCore {
         controller.routeGlobe(input, at: time, target: target)
     }
 
-    static func sendGesture(_ chord: String, pressed: Bool, from front: NSRunningApplication) {
+    /// False when no editor took the gesture, for example before the app's first key opens an IMK client.
+    @discardableResult
+    static func sendGesture(_ chord: String, pressed: Bool, from front: NSRunningApplication) -> Bool {
         let host = AppInputHost.resolve(clientID: nil, foregroundID: front.bundleIdentifier,
                                         foregroundPID: front.processIdentifier, client: front)
         guard AppInputModeSession.isInputSourceSelected(), !IsSecureEventInputEnabled(),
               let controller = active, controller.targetHost == host, let target = controller.target,
-              case .system(let client) = target, controller.inputHost(client) == host else { return }
-        controller.composition.gestureKey(chord, pressed: pressed, target: target)
+              case .system(let client) = target, controller.inputHost(client) == host else { return false }
+        let before = controller.composition.inputMode
+        let handled = controller.composition.gestureKey(chord, pressed: pressed, target: target)
+        // Reconverting a selection composes in Chinese even from English mode.
+        if controller.composition.inputMode != before {
+            AppInputModeSession.shared.toggled(to: controller.composition.inputMode, in: host)
+        }
+        return handled
     }
 
     private func routeGlobe(_ input: GlobeKeyState.Input, at time: TimeInterval, target: CompositionTarget) {
@@ -404,7 +457,8 @@ final class InputController: IMKInputController {
         InputControllerCore.observeGlobe(input, at: time)
     }
 
-    @MainActor fileprivate static func sendGesture(_ chord: String, pressed: Bool, from front: NSRunningApplication) {
+    @discardableResult
+    @MainActor fileprivate static func sendGesture(_ chord: String, pressed: Bool, from front: NSRunningApplication) -> Bool {
         InputControllerCore.sendGesture(chord, pressed: pressed, from: front)
     }
 

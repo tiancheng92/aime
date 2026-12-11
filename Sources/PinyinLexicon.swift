@@ -1148,10 +1148,19 @@ final class PinyinLexicon {
         return entries
     }
 
+    /// A term as typed or pasted, without the invisible format characters (zero-width spaces, direction marks,
+    /// soft hyphens) that copied text often carries. The zero-width joiner stays: emoji sequences need it.
+    static func cleanedTerm(_ raw: String) -> String {
+        var scalars = String.UnicodeScalarView()
+        scalars.append(contentsOf: raw.unicodeScalars.filter { $0.properties.generalCategory != .format || $0.value == 0x200D })
+        return String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     func upsertPersonalWord(code rawCode: String, term rawTerm: String, uses: Int = 0, replacing original: PersonalWordEntry? = nil) throws {
-        let term = rawTerm.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !term.isEmpty, term.rangeOfCharacter(from: .controlCharacters) == nil else {
-            throw PinyinDataError("词条不能为空，且不能包含控制字符。")
+        let term = Self.cleanedTerm(rawTerm)
+        guard !term.isEmpty else { throw PinyinDataError("词条不能为空。") }
+        guard term.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw PinyinDataError("词条不能包含换行、制表符等控制字符。")
         }
         let normalizedCode = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -1335,7 +1344,8 @@ final class PinyinLexicon {
         for (index, line) in text.components(separatedBy: "\n").enumerated() {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
-            let columns = trimmed.components(separatedBy: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
+            var columns = trimmed.components(separatedBy: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
+            if !columns.isEmpty { columns[0] = Self.cleanedTerm(columns[0]) }
             guard columns.count == 2, !columns[0].isEmpty,
                   columns[0].rangeOfCharacter(from: .controlCharacters) == nil else {
                 result.invalidLines.append(index + 1)

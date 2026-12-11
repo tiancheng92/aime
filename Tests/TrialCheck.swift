@@ -231,7 +231,7 @@ enum TrialCheck {
             precondition(abs(dx) <= 1 && abs(dy) <= 1, "「\(expected)」笔画中心偏移 \(dx), \(dy) pt")
         }
         for expected in ["中", "英", "中"] {
-            type(kVK_ANSI_E, "e", .option)
+            type(kVK_Space, " ", .control)
             guard let hint = NSApp.windows.compactMap({ $0 as? CandidateWindow }).first(where: \.isVisible),
                   let content = hint.contentView else { preconditionFailure("切换后未显示「\(expected)」提示") }
             content.layoutSubtreeIfNeeded()
@@ -281,6 +281,65 @@ enum TrialCheck {
         precondition(!editor.hasMarkedText() && editor.string == "你好", "本地候选未正常上屏，实际为 \(editor.string)")
         precondition(!panel.isVisible, "上屏后候选窗仍然可见")
 
+        // Reconvert: ⌘` on selected Chinese composes its reading again; nothing selected switches input sources.
+        let reconvertChord = ShortcutKey(kVK_ANSI_Grave, "`", modifiers: .command).chord
+        precondition(settings.gestureActions(for: reconvertChord) == [.single: .reconvert], "反查默认应为 ⌘` 单按")
+        final class Switches: @unchecked Sendable { var count = 0 }
+        let switches = Switches()
+        editor.composition.switchInputSource = { switches.count += 1 }
+        func reconvertKey() {
+            _ = editor.composition.gestureKey(reconvertChord, pressed: true, target: .trial(editor))
+            _ = editor.composition.gestureKey(reconvertChord, pressed: false, target: .trial(editor))
+        }
+        func selectionWords() -> [String] { row.arrangedSubviews.compactMap { ($0 as? NSButton)?.toolTip } }
+        editor.string = "我想去西安旅游"
+        editor.setSelectedRange(NSRange(location: 3, length: 2))
+        reconvertKey()
+        precondition(editor.hasMarkedText() && editor.string == "我想去xi'an旅游" && switches.count == 0,
+                     "选中「西安」后应以 xi'an 重新组字：\(editor.string)")
+        precondition(selectionWords().first == "西安", "反查后首选应为原词：\(selectionWords())")
+        type(kVK_Escape, "\u{1b}")
+        precondition(!editor.hasMarkedText() && editor.string == "我想去西安旅游", "Esc 应恢复原文：\(editor.string)")
+        editor.setSelectedRange(NSRange(location: 3, length: 2))
+        reconvertKey()
+        for _ in 0..<5 { type(kVK_Delete, "\u{7f}") }
+        precondition(!editor.hasMarkedText() && editor.string == "我想去西安旅游", "删光拼音应恢复原文：\(editor.string)")
+        editor.setSelectedRange(NSRange(location: 3, length: 2))
+        reconvertKey()
+        let alternative = selectionWords().dropFirst().first { $0.count == 2 }!
+        type(kVK_ANSI_1, "1")
+        precondition(editor.string == "我想去西安旅游", "数字 1 应上屏原词：\(editor.string)")
+        editor.setSelectedRange(NSRange(location: 3, length: 2))
+        reconvertKey()
+        let index = selectionWords().firstIndex(of: alternative)!
+        type([kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5][index], String(index + 1))
+        precondition(!editor.hasMarkedText() && editor.string == "我想去" + alternative + "旅游", "改选候选失败：\(editor.string)")
+        // Polyphonic characters follow the phrase reading.
+        editor.string = "重庆"
+        editor.setSelectedRange(NSRange(location: 0, length: 2))
+        reconvertKey()
+        precondition(editor.string == "chongqing", "多音字应按词组读音反查：\(editor.string)")
+        type(kVK_Space, " ")
+        precondition(editor.string == "重庆")
+        // English mode: reconverting still composes Chinese.
+        editor.composition.inputMode = .english
+        editor.setSelectedRange(NSRange(location: 0, length: 2))
+        reconvertKey()
+        precondition(editor.composition.inputMode == .chinese && editor.string == "chongqing", "英文模式下也应反查")
+        type(kVK_Escape, "\u{1b}")
+        precondition(editor.string == "重庆")
+        // Nothing selected: switch input sources. Non-Chinese selection: explain, do not switch.
+        editor.setSelectedRange(NSRange(location: 2, length: 0))
+        reconvertKey()
+        precondition(switches.count == 1 && !editor.hasMarkedText(), "没有选中文字时应切换输入法")
+        editor.string = "重庆 OK"
+        editor.setSelectedRange(NSRange(location: 0, length: 5))
+        reconvertKey()
+        precondition(switches.count == 1 && editor.string == "重庆 OK" && !editor.hasMarkedText(), "非中文选区不应切换输入法或改动文字")
+        editor.composition.switchInputSource = {}
+        editor.string = ""
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+
         // 微软双拼: `;` after a lone initial is the `ing` final; after a complete pair it is punctuation.
         try lexicon.setScheme(.mspy)
         editor.string = ""
@@ -295,6 +354,12 @@ enum TrialCheck {
         letters("nihk"); type(kVK_ANSI_Semicolon, ";")
         precondition(!editor.hasMarkedText() && editor.string == "你好；", "完整双拼后的分号应是标点：\(editor.string)")
         try lexicon.setScheme(.flypy)
+        editor.string = "你好"
+        editor.setSelectedRange(NSRange(location: 0, length: 2))
+        reconvertKey()
+        precondition(editor.hasMarkedText() && editor.string == "nihc", "小鹤双拼下反查应给出双拼键：\(editor.string)")
+        type(kVK_Space, " ")
+        precondition(editor.string == "你好", "双拼反查上屏失败：\(editor.string)")
         editor.string = ""
         editor.setSelectedRange(NSRange(location: 0, length: 0))
         letters("x"); type(kVK_ANSI_Semicolon, ";")

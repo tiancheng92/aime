@@ -224,6 +224,17 @@ struct PinyinEngineCheck {
         let date = engine.candidates(for: "rq", limit: 9)
         precondition(!date.contains { $0.first?.isNumber == true }, "双拼下 rq 不应出日期：\(date)")
 
+        // Pasted terms can carry invisible format characters; they are dropped instead of rejecting the word.
+        precondition(PinyinLexicon.cleanedTerm(" 蛮\u{200B}啾\u{FEFF}\u{200E} ") == "蛮啾"
+                     && PinyinLexicon.cleanedTerm("👨\u{200D}💻") == "👨\u{200D}💻", "不可见字符清理错误")
+        try store.upsertPersonalWord(code: "manjiu", term: "蛮\u{200B}啾", uses: 1)
+        let cleaned = try store.personalWords(matching: "蛮啾").map(\.term)
+        precondition(cleaned == ["蛮啾"], "含零宽空格的词条应以清理后的形式保存：\(cleaned)")
+        do {
+            try store.upsertPersonalWord(code: "manjiu", term: "蛮\u{1}啾")
+            preconditionFailure("含控制字符的词条被保存")
+        } catch { precondition(error.localizedDescription.contains("控制字符")) }
+        try store.deletePersonalWord(code: "manjiu", term: "蛮啾")
         // The personal dictionary stores full pinyin and is shared by every scheme.
         try store.upsertPersonalWord(code: "xingquexuan", term: "星阙轩")
         expect("xkqtxr", "星阙轩", "小鹤个人词")

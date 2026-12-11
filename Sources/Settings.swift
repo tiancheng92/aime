@@ -60,7 +60,7 @@ enum ShortcutAction: Hashable {
         case .nextPage: return ShortcutKey(kVK_ANSI_Equal, "=")
         case .insertRaw: return ShortcutKey(kVK_Return, "↩")
         case .cancel: return ShortcutKey(kVK_Escape, "Esc")
-        case .toggleEnglish: return ShortcutKey(kVK_ANSI_E, "E", modifiers: .option)
+        case .toggleEnglish: return ShortcutKey(kVK_Space, "空格", modifiers: .control)
         case .acceptSuggestion: return ShortcutKey(kVK_Tab, "Tab")
         }
     }
@@ -74,16 +74,21 @@ enum ShortcutGesture: String, CaseIterable {
 }
 
 enum GestureAction: String, CaseIterable {
-    case convert, menu, dictate
+    case convert, menu, dictate, reconvert
     static let slotCount = 2
 
     var title: String {
-        switch self { case .convert: return "直接转换／换词"; case .menu: return "动作菜单"; case .dictate: return "听写" }
+        switch self {
+        case .convert: return "直接转换／换词"
+        case .menu: return "动作菜单"
+        case .dictate: return "听写"
+        case .reconvert: return "反查重新组字"
+        }
     }
 
     var allowedGestures: [ShortcutGesture] {
         switch self {
-        case .convert, .menu: return [.single, .double]
+        case .convert, .menu, .reconvert: return [.single, .double]
         case .dictate: return [.hold]
         }
     }
@@ -96,14 +101,21 @@ enum GestureAction: String, CaseIterable {
                 GestureBinding(key: .unbound, gesture: .double)
             ]
         case .menu:
+            // A double press of 中/英 sits beside its single press, which converts.
             return [
-                GestureBinding(key: ShortcutKey(kVK_Space, "空格", modifiers: [.command, .option]), gesture: .single),
-                GestureBinding(key: .unbound, gesture: .double)
+                GestureBinding(key: .languageKey, gesture: .double),
+                GestureBinding(key: .unbound, gesture: .single)
             ]
         case .dictate:
             return [
                 GestureBinding(key: .globeKey, gesture: .hold),
                 GestureBinding(key: .unbound, gesture: .hold)
+            ]
+        case .reconvert:
+            // With nothing selected the key switches input sources.
+            return [
+                GestureBinding(key: ShortcutKey(kVK_ANSI_Grave, "`", modifiers: .command), gesture: .single),
+                GestureBinding(key: .unbound, gesture: .double)
             ]
         }
     }
@@ -159,6 +171,34 @@ struct ShortcutKey: Equatable {
     init(chord: String, label: String) {
         self.chord = chord
         self.label = label
+    }
+
+    /// The key code and modifiers of a recorded chord.
+    var parts: (code: Int, modifiers: NSEvent.ModifierFlags)? {
+        let fields = chord.split(separator: ":", omittingEmptySubsequences: false)
+        guard fields.count == 2, let code = Int(fields[0]), let raw = UInt(fields[1]) else { return nil }
+        return (code, NSEvent.ModifierFlags(rawValue: raw))
+    }
+
+    /// Whether an enabled system shortcut (Spotlight, input source switching…) already owns this key.
+    static func isSystemShortcut(code: Int, modifiers: NSEvent.ModifierFlags) -> Bool {
+        var ref: Unmanaged<CFArray>?
+        guard CopySymbolicHotKeys(&ref) == noErr, let keys = ref?.takeRetainedValue() as? [[String: Any]] else {
+            return false
+        }
+        let masks: [(NSEvent.ModifierFlags, Int)] = [(.control, controlKey), (.option, optionKey),
+                                                      (.shift, shiftKey), (.command, cmdKey)]
+        let flags = masks.reduce(0) { $0 | (modifiers.contains($1.0) ? $1.1 : 0) }
+        return keys.contains {
+            $0[kHISymbolicHotKeyEnabled as String] as? Bool == true &&
+                $0[kHISymbolicHotKeyCode as String] as? Int == code &&
+                $0[kHISymbolicHotKeyModifiers as String] as? Int == flags
+        }
+    }
+
+    var isSystemShortcut: Bool {
+        guard let parts else { return false }
+        return Self.isSystemShortcut(code: parts.code, modifiers: parts.modifiers)
     }
 }
 
@@ -287,12 +327,17 @@ final class ShortcutSettings {
                             let slot1 = action.standard(slot: 1)
                             return (action, [GestureBinding(key: old.key, gesture: coerced), slot1])
                         }
+                        // The action menu then had only its single ⌥⌘Space, added below; keep it that way.
+                        if action == .menu {
+                            return (action, [GestureBinding(key: .unbound, gesture: .single), GestureBinding(key: .unbound, gesture: .double)])
+                        }
                         return (action, action.standards)
                     })
                     // Migrate the removed shortcut_bindings 'actionMenu' key into GestureAction.menu.
+                    // Without a saved row the old action menu used its default of that time, ⌥⌘Space.
                     let menuShortcut: ShortcutKey? = hasLegacyActionMenu
                         ? legacyActionMenu
-                        : GestureAction.menu.standard(slot: 0).key
+                        : ShortcutKey(kVK_Space, "空格", modifiers: [.command, .option])
                     if let key = menuShortcut, var menuSlots = migrated[.menu] {
                         let alreadyPresent = menuSlots.contains { $0.key.chord == key.chord && $0.gesture == .single }
                         if !alreadyPresent {
