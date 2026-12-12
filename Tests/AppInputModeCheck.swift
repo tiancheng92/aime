@@ -77,40 +77,51 @@ struct AppInputModeCheck {
     }
 
     static func checkBrowser(_ store: PinyinLexicon, _ reader: PinyinLexicon) throws {
-        let id = "com.google.Chrome"
-        let chrome = AppInputHost.application(id)
-        try store.setAppRule(.init(bundleID: id, name: "Chrome", mode: .chinese))
+        let id = "test.fixture.browser"
+        let browser = AppInputHost.application(id)
+        try store.setAppRule(.init(bundleID: id, name: "Browser", mode: .chinese))
         try store.setBrowserAddressMode(.english)
         try store.setBrowserSites([.init(kind: .regex, pattern: #"(^|\.)example\.com$"#, mode: .english)])
         var context = BrowserInputContext.page("docs.example.com")
-        let session = AppInputModeSession(store: reader) { _, _ in context }
-        precondition(session.enter(chrome, refresh: true) == .english)
-        session.toggled(to: .chinese, in: chrome)
-        precondition(session.enter(chrome, refresh: true) == .chinese)
+        var ready = false
+        let session = AppInputModeSession(store: reader, readBrowserContext: { _, _ in context },
+                                          supportsBrowser: { ready && $0 == id })
+        precondition(session.enter(browser, refresh: true) == .chinese)
+        ready = true
+        session.browserSupportChanged(in: id)
+        precondition(session.enter(browser, refresh: false) == .english)
+        ready = false
+        session.browserSupportChanged(in: id)
+        precondition(session.enter(browser, refresh: false) == .chinese)
+        ready = true
+        session.browserSupportChanged(in: id)
+        precondition(session.enter(browser, refresh: false) == .english)
+        session.toggled(to: .chinese, in: browser)
+        precondition(session.enter(browser, refresh: true) == .chinese)
         context = .pending
-        precondition(session.enter(chrome, refresh: false) == .chinese)
+        precondition(session.enter(browser, refresh: false) == .chinese)
         context = .page("docs.example.com")
-        precondition(session.enter(chrome, refresh: false) == .chinese)
+        precondition(session.enter(browser, refresh: false) == .chinese)
         session.browserChanged(in: id, to: .addressBar)
         session.browserChanged(in: id, to: context)
-        precondition(session.enter(chrome, refresh: false) == .english)
-        session.toggled(to: .chinese, in: chrome)
+        precondition(session.enter(browser, refresh: false) == .english)
+        session.toggled(to: .chinese, in: browser)
         context = .page("chat.example.com")
-        precondition(session.enter(chrome, refresh: false) == .english)
+        precondition(session.enter(browser, refresh: false) == .english)
         context = .addressBar
-        precondition(session.enter(chrome, refresh: false) == .english)
-        session.toggled(to: .chinese, in: chrome)
+        precondition(session.enter(browser, refresh: false) == .english)
+        session.toggled(to: .chinese, in: browser)
         context = .page("chat.example.com")
-        precondition(session.enter(chrome, refresh: false) == .english)
+        precondition(session.enter(browser, refresh: false) == .english)
         context = .unknown
-        precondition(session.enter(chrome, refresh: false) == .chinese)
+        precondition(session.enter(browser, refresh: false) == .chinese)
         context = .page("unlisted.test")
-        precondition(session.enter(chrome, refresh: false) == .chinese)
+        precondition(session.enter(browser, refresh: false) == .chinese)
         try store.setBrowserAddressMode(nil)
         context = .addressBar
-        precondition(session.enter(chrome, refresh: true) == .chinese)
+        precondition(session.enter(browser, refresh: true) == .chinese)
         try store.removeAppRule(bundleID: id)
-        precondition(session.enter(chrome, refresh: true) == .english)
+        precondition(session.enter(browser, refresh: true) == .english)
         print("浏览器地址栏、站点正则、跨站与临时切换、无网址或无权限时回退通过。")
     }
 }

@@ -1,9 +1,13 @@
 import AVFoundation
+import Accelerate
 import Speech
+import Synchronization
 
 enum DictationEvent: Equatable {
     case recording
-    case partial(String)
+    case recordingEnded
+    case level(Float)
+    case transcript(confirmed: String, partial: String)
     case localFallback
     case final(String)
     case failure(String)
@@ -20,7 +24,38 @@ protocol Dictating: AnyObject {
 @MainActor
 protocol DictationAudioRecording: AnyObject {
     var url: URL { get }
+    func averagePower() -> Float
     func wav() throws -> Data
+}
+
+/// Only a scalar crosses from the audio tap to the main run loop. No PCM is retained.
+final class DictationLevelMeter: Sendable {
+    private let power = Atomic<Float>(-160)
+    @MainActor private var level: Float = 0
+
+    func measure(_ buffer: AVAudioPCMBuffer) {
+        // AVAudioEngine's input node supplies Float32 PCM before any recognizer conversion.
+        guard buffer.frameLength > 0, let channels = buffer.floatChannelData else {
+            power.store(-160, ordering: .relaxed)
+            return
+        }
+        var loudest: Float = 0
+        for channel in 0..<Int(buffer.format.channelCount) {
+            var rms: Float = 0
+            vDSP_rmsqv(channels[channel], buffer.stride, &rms, vDSP_Length(buffer.frameLength))
+            if rms.isFinite { loudest = max(loudest, rms) }
+        }
+        power.store(loudest > 0 ? 20 * log10(loudest) : -160, ordering: .relaxed)
+    }
+
+    /// Map -55...-10 dBFS to the display range, with a fast attack and slower release at 30 Hz.
+    @MainActor func sample(recorderPower: Float? = nil) -> Float {
+        let dB = recorderPower ?? power.load(ordering: .relaxed)
+        let target = dB.isFinite ? min(1, max(0, (dB + 55) / 45)) : 0
+        level += (target - level) * (target > level ? 0.65 : 0.25)
+        if level < 0.005 { level = 0 }
+        return level
+    }
 }
 
 @MainActor
@@ -49,17 +84,24 @@ final class MicrophoneWAV: NSObject, DictationAudioRecording, AVAudioRecorderDel
         }
         super.init()
         recorder.delegate = self
+        recorder.isMeteringEnabled = true
         guard recorder.record(forDuration: Double(Self.seconds)) else { throw AIError("麦克风启动失败，请检查声音输入设备。") }
     }
 
     nonisolated func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
         let report = self.report
-        report(flag ? .partial("录音已结束") : .failure("录音中断，请检查声音输入设备。"))
+        report(flag ? .recordingEnded : .failure("录音中断，请检查声音输入设备。"))
     }
 
     nonisolated func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
         let report = self.report
         report(.failure("录音编码失败，请重新开始听写。"))
+    }
+
+    func averagePower() -> Float {
+        guard recorder.isRecording else { return -160 }
+        recorder.updateMeters()
+        return recorder.averagePower(forChannel: 0)
     }
 
     func wav() throws -> Data {
@@ -103,10 +145,10 @@ final class DictationSession: Dictating {
     private var task: SFSpeechRecognitionTask?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var engine: AVAudioEngine?
+    private var levelTimer: Timer?
     private var deviceChange: NSObjectProtocol?
     private var timeout: DispatchWorkItem?
     private var lastPartial = ""
-    /// `ModernTranscription.Live` on macOS 26+, kept untyped for the older deployment target.
     private var live: ModernTranscription.Live?
     private let useModern: @MainActor () -> Bool
     /// Personal phrases offered to the recognizer as likely words.
@@ -182,12 +224,30 @@ final class DictationSession: Dictating {
             audio = try makeRecording { [weak self] event in
                 DispatchQueue.main.async {
                     guard let self, self.id == id, self.audio != nil, self.transcription == nil else { return }
-                    if case .failure = event { self.finish(event) }
-                    else { self.receive?(event) }
+                    if case .failure = event { self.finish(event); return }
+                    if case .recordingEnded = event { self.stopMetering() }
+                    self.receive?(event)
                 }
             }
-            receive?(.recording)
+            didStartRecording()
         } catch { finish(.failure(error.localizedDescription)) }
+    }
+
+    private func didStartRecording(_ meter: DictationLevelMeter = DictationLevelMeter()) {
+        let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            MainActor.assumeIsolated {
+                self.receive?(.level(meter.sample(recorderPower: self.audio?.averagePower())))
+            }
+        }
+        levelTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        receive?(.recording)
+    }
+
+    private func stopMetering() {
+        levelTimer?.invalidate()
+        levelTimer = nil
     }
 
     private func configIsCurrent() -> Bool {
@@ -301,9 +361,12 @@ final class DictationSession: Dictating {
         self.request = request
         // The read-only tap buffer is Sendable; the request reads its own copy on the audio thread.
         nonisolated(unsafe) let feed = request
+        let meter = DictationLevelMeter()
         do {
             try input.installAudioTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
-                feed.append(AVAudioPCMBuffer(copying: buffer))
+                let pcm = AVAudioPCMBuffer(copying: buffer)
+                meter.measure(pcm)
+                feed.append(pcm)
             }
         } catch {
             finish(.failure("麦克风启动失败：\(error.localizedDescription)"))
@@ -317,7 +380,7 @@ final class DictationSession: Dictating {
                 guard let event = Self.deviceRecognitionEvent(text: text, isFinal: result?.isFinal == true,
                                                               error: error, stopped: self.engine == nil,
                                                               lastPartial: &self.lastPartial) else { return }
-                if case .partial = event { self.receive?(event) }
+                if case .transcript = event { self.receive?(event) }
                 else { self.finish(event) }
             }
         }
@@ -336,7 +399,7 @@ final class DictationSession: Dictating {
         }
         // End the buffer before the recognizer's roughly one-minute task limit.
         schedule(after: 55, id: id) { $0.stop() }
-        receive?(.recording)
+        didStartRecording(meter)
     }
 
     private func recordModern(id: UUID) {
@@ -347,15 +410,16 @@ final class DictationSession: Dictating {
             return
         }
         let live = ModernTranscription.Live()
+        let meter = DictationLevelMeter()
         self.live = live
         self.engine = engine
         let vocabulary = vocabulary()
         Task { @MainActor [weak self] in
             do {
-                try await live.start(on: engine, vocabulary: vocabulary, onText: { [weak self] text in
+                try await live.start(on: engine, vocabulary: vocabulary, meter: meter, onText: { [weak self] confirmed, partial in
                     guard let self, self.id == id, self.live === live else { return }
-                    self.lastPartial = text
-                    self.receive?(.partial(text))
+                    self.lastPartial = confirmed + partial
+                    self.receive?(.transcript(confirmed: confirmed, partial: partial))
                 }, onEnd: { [weak self] result in
                     guard let self, self.id == id, self.live === live else { return }
                     switch result {
@@ -367,10 +431,10 @@ final class DictationSession: Dictating {
                         else { self.finish(.failure("普通话听写失败：\(error.localizedDescription)")) }
                     }
                 })
-                guard let self, self.id == id, self.live === live else { return }
+                guard let self, self.id == id, self.live === live, self.engine === engine else { return }
                 try engine.start()
             } catch {
-                guard let self, self.id == id, self.live === live else { return }
+                guard let self, self.id == id, self.live === live, self.engine === engine else { return }
                 // Fall back to the legacy recognizer for this session.
                 live.cancel()
                 engine.inputNode.removeTap(onBus: 0)
@@ -389,7 +453,7 @@ final class DictationSession: Dictating {
             }
             // Stay within the two-minute recording limit shared with cloud dictation.
             self.schedule(after: 115, id: id) { $0.stop() }
-            self.receive?(.recording)
+            self.didStartRecording(meter)
         }
     }
 
@@ -406,7 +470,7 @@ final class DictationSession: Dictating {
         }
         if !text.isEmpty {
             lastPartial = text
-            return .partial(text)
+            return .transcript(confirmed: "", partial: text)
         }
         return nil
     }
@@ -425,11 +489,12 @@ final class DictationSession: Dictating {
 
     func stop() {
         guard let id, transcription == nil else { return }
+        stopMetering()
         if let audio {
             recognize(audio, id: id)
             return
         }
-        guard task != nil || live != nil else {
+        guard task != nil || live?.hasStarted == true else {
             finish(.failure("听写尚未开始。"))
             return
         }
@@ -439,6 +504,7 @@ final class DictationSession: Dictating {
     }
 
     func cancel() {
+        stopMetering()
         id = nil
         receive = nil
         lastPartial = ""
@@ -463,7 +529,7 @@ final class DictationSession: Dictating {
     private func releaseMicrophone() {
         if let deviceChange { NotificationCenter.default.removeObserver(deviceChange) }
         deviceChange = nil
-        if let engine {
+        if let engine, live?.hasStarted != false {
             engine.stop()
             engine.inputNode.removeTap(onBus: 0)
         }

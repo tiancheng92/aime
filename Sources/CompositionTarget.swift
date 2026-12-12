@@ -517,6 +517,20 @@ extension CompositionTarget {
         return try accessibleActionField(from: element)
     }
 
+    // Task.yield() can resume inside the same IMK callback, while the host is still
+    // waiting for our reply. Defer the AX read and retry only a transient IPC failure.
+    static func postCommitFocus(_ lookup: () -> FocusedElementLookup) async
+        -> FocusedElementLookup {
+        for delay in [4, 8, 16] {
+            do { try await Task.sleep(for: .milliseconds(delay)) }
+            catch { break }
+            let focus = lookup()
+            if case .unavailable(.cannotComplete) = focus { continue }
+            return focus
+        }
+        return .unavailable(.cannotComplete)
+    }
+
     /// IMK supplies the document anchor even without Accessibility permission. A focused element that is not
     /// a plain text field (a web area or custom editor) is treated the same way: only the anchor is checked.
     /// Secure fields never get predictions.

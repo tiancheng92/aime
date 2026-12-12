@@ -37,11 +37,11 @@ check PinyinEngineCheck Sources/PinyinEngine.swift Sources/PinyinTypoCorrection.
 check MCPCheck Sources/MCPServer.swift "${conversion[@]}"
 check AppInputModeCheck "${sources[@]}"
 check BrowserFocusCheck Sources/BrowserFocus.swift
-check UsageStatisticsCheck Sources/UsageStatistics.swift Sources/EnglishInputCounter.swift Sources/CompositionTarget.swift Sources/InputSourceSetup.swift Sources/Settings.swift
+check UsageStatisticsCheck Tests/MockInputEnvironment.swift Sources/UsageStatistics.swift Sources/EnglishInputCounter.swift Sources/CompositionTarget.swift Sources/InputSourceSetup.swift Sources/Settings.swift
 check SettingsWindowCheck "${sources[@]}"
-check TrialCheck "${sources[@]}"
-check AIInteractionCheck "${sources[@]}"
-check DictationInteractionCheck "${sources[@]}"
+check TrialCheck Tests/MockInputEnvironment.swift "${sources[@]}"
+check AIInteractionCheck Tests/MockInputEnvironment.swift "${sources[@]}"
+check DictationInteractionCheck Tests/MockInputEnvironment.swift "${sources[@]}"
 if [[ "${1:-}" == --host ]]; then
     check HostCheck -parse-as-library Sources/Settings.swift "${conversion[@]}"
 fi

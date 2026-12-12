@@ -5,6 +5,59 @@ final class FlippedDocumentView: NSView {
     override var isFlipped: Bool { true }
 }
 
+/// Limit wallpaper tint so the dark sidebar stays neutral beside the content.
+final class SettingsBackdrop: NSView {
+    let sidebar: Bool
+
+    init(sidebar: Bool) {
+        self.sidebar = sidebar
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let top: Int, bottom: Int, alpha: CGFloat
+        if dark {
+            top = sidebar ? 0x1b1b1d : 0x111112
+            bottom = sidebar ? 0x101011 : 0x080809
+            alpha = sidebar && !opaque ? 0.97 : 1
+        } else {
+            top = sidebar ? 0xe9eff7 : 0xfafcff
+            bottom = sidebar ? 0xe0e6ef : 0xeff2f7
+            alpha = sidebar && !opaque ? 0.92 : 1
+        }
+        NSGradient(starting: SettingsLayout.rgb(top, alpha), ending: SettingsLayout.rgb(bottom, alpha))?
+            .draw(in: bounds, angle: -90)
+        guard sidebar, !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast else { return }
+
+        // A small wave of the same dots as the input mark, confined below the navigation.
+        let theme = CandidateTheme.current
+        let dots = NSBezierPath()
+        for column in 0...44 {
+            let x = CGFloat(column) * 5
+            for row in 0...10 {
+                let t = CGFloat(row) / 10
+                let wave = sin(x / 37 - t * 2.4)
+                let y = 6 + t * 42 + wave * (10 + 13 * t)
+                let radius = 0.48 + (1 - t) * 0.56
+                dots.appendOval(in: NSRect(x: x - radius, y: y - radius, width: 2 * radius, height: 2 * radius))
+            }
+        }
+        let start = theme.accent.withAlphaComponent(dark ? 0.52 : 0.39)
+        let end = (dark ? theme.skin.secondary : theme.actionTint).withAlphaComponent(0.04)
+        NSGradient(starting: start, ending: end)?.draw(in: dots, angle: 75)
+    }
+}
+
 final class SettingsCardBox: NSBox {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -26,12 +79,14 @@ final class SettingsCardBox: NSBox {
 
     private func updateColors() {
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        fillColor = dark ? NSColor.white.withAlphaComponent(0.052) : NSColor.white.withAlphaComponent(0.76)
-        borderColor = dark ? NSColor.white.withAlphaComponent(0.12) : NSColor.black.withAlphaComponent(0.08)
-        layer?.shadowColor = NSColor.black.cgColor
-        layer?.shadowOpacity = dark ? 0 : 0.045
-        layer?.shadowRadius = 4
-        layer?.shadowOffset = CGSize(width: 0, height: -1)
+        let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        fillColor = dark ? SettingsLayout.rgb(0x1b1b1d) : .white
+        borderColor = dark ? NSColor.white.withAlphaComponent(contrast ? 0.48 : 0.18)
+                           : SettingsLayout.rgb(0x435976, contrast ? 0.50 : 0.25)
+        layer?.shadowColor = SettingsLayout.rgb(dark ? 0x000000 : 0x21222a).cgColor
+        layer?.shadowOpacity = dark ? 0.28 : 0.075
+        layer?.shadowRadius = dark ? 4 : 7
+        layer?.shadowOffset = CGSize(width: 0, height: -2)
     }
 }
 
@@ -60,16 +115,19 @@ final class SettingsInsetContainer: NSView {
 
     private func updateColors() {
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        layer?.backgroundColor = (dark ? NSColor.black.withAlphaComponent(0.22) : NSColor.textBackgroundColor.withAlphaComponent(0.88)).cgColor
-        layer?.borderColor = (dark ? NSColor.white.withAlphaComponent(0.11) : NSColor.black.withAlphaComponent(0.085)).cgColor
+        layer?.backgroundColor = SettingsLayout.rgb(dark ? 0x121213 : 0xf7f8fa).cgColor
+        layer?.borderColor = (dark ? NSColor.white.withAlphaComponent(0.12) : SettingsLayout.rgb(0x3e5987, 0.16)).cgColor
     }
 }
 
-final class SettingsMetricTile: NSView {
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
+final class SettingsTintedTile: NSView {
+    private let tint: NSColor
+
+    init(tint: NSColor, radius: CGFloat = 9) {
+        self.tint = tint
+        super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 9
+        layer?.cornerRadius = radius
         layer?.cornerCurve = .continuous
         layer?.borderWidth = 0.5
         updateColors()
@@ -90,8 +148,9 @@ final class SettingsMetricTile: NSView {
     private func updateColors() {
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = (dark ? NSColor.white.withAlphaComponent(0.035) : NSColor.black.withAlphaComponent(0.024)).cgColor
-            layer?.borderColor = (dark ? NSColor.white.withAlphaComponent(0.09) : NSColor.black.withAlphaComponent(0.06)).cgColor
+            let color = tint
+            layer?.backgroundColor = color.withAlphaComponent(dark ? 0.09 : 0.05).cgColor
+            layer?.borderColor = color.withAlphaComponent(dark ? 0.18 : 0.13).cgColor
         }
     }
 }
@@ -100,7 +159,7 @@ final class SettingsHairlineView: NSView {
     override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 1) }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.separatorColor.withAlphaComponent(0.48).setFill()
+        NSColor.labelColor.withAlphaComponent(NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.4 : 0.16).setFill()
         NSRect(x: 0, y: floor(bounds.midY), width: bounds.width, height: 0.5).fill()
     }
 }
@@ -110,9 +169,14 @@ enum SettingsLayout {
     nonisolated static let horizontalInset: CGFloat = 28
     nonisolated static let verticalInset: CGFloat = 22
     nonisolated static let groupSpacing: CGFloat = 22
-    nonisolated static let cardRadius: CGFloat = 11
+    nonisolated static let cardRadius: CGFloat = 15
     nonisolated static let cardPaddingH: CGFloat = 18
     nonisolated static let cardPaddingV: CGFloat = 14
+
+    static func rgb(_ hex: Int, _ alpha: CGFloat = 1) -> NSColor {
+        NSColor(srgbRed: CGFloat((hex >> 16) & 255) / 255, green: CGFloat((hex >> 8) & 255) / 255,
+                blue: CGFloat(hex & 255) / 255, alpha: alpha)
+    }
 
     static func animateTransition(on view: NSView, duration: CFTimeInterval = 0.16) {
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
@@ -235,7 +299,7 @@ enum SettingsLayout {
 
     static func heading(_ title: String) -> NSTextField {
         let label = NSTextField(labelWithString: title)
-        label.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        label.font = .systemFont(ofSize: 14, weight: .semibold)
         label.textColor = .labelColor
         return label
     }
@@ -268,6 +332,20 @@ enum SettingsLayout {
             view.heightAnchor.constraint(equalToConstant: 14)
         ])
         return view
+    }
+
+    static func badge(_ content: NSView, tint: NSColor, width: CGFloat = 20) -> NSView {
+        let tile = SettingsTintedTile(tint: tint, radius: 5)
+        tile.translatesAutoresizingMaskIntoConstraints = false
+        content.translatesAutoresizingMaskIntoConstraints = false
+        tile.addSubview(content)
+        NSLayoutConstraint.activate([
+            tile.widthAnchor.constraint(equalToConstant: width),
+            tile.heightAnchor.constraint(equalToConstant: 20),
+            content.centerXAnchor.constraint(equalTo: tile.centerXAnchor),
+            content.centerYAnchor.constraint(equalTo: tile.centerYAnchor)
+        ])
+        return tile
     }
 
     static func row(title: String, subtitle: String? = nil, control: NSView) -> NSStackView {
@@ -306,7 +384,7 @@ enum SettingsLayout {
         headerRow.orientation = .horizontal
         headerRow.alignment = .centerY
         headerRow.spacing = tint == nil ? 6 : 7
-        headerRow.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 3, right: 2)
+        headerRow.edgeInsets = NSEdgeInsets(top: 0, left: 1, bottom: 1, right: 1)
         if let symbol, let tint {
             headerRow.addArrangedSubview(SettingsIconTile(symbol: symbol, color: tint, size: 18))
         } else if let symbol {
@@ -378,85 +456,93 @@ final class SettingsColumnStack: NSStackView {
     }
 }
 
-/// A rounded square filled with a colour and a white SF Symbol, in the style of System Settings.
-final class SettingsIconTile: NSView {
-    private let color: NSColor
-    private let side: CGFloat
-    private let gradient = CAGradientLayer()
-    private let image = NSImageView()
+/// Tinted insets distinguish page titles and links from section headings.
+final class SettingsIconTile: NSImageView {
+    private let large: Bool
+
+    // Symbol-specific alignment insets would stretch the square tile vertically.
+    override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsets() }
 
     init(symbol: String, color: NSColor, size: CGFloat = 20) {
-        self.color = color
-        side = size
+        large = size > 24
         super.init(frame: NSRect(x: 0, y: 0, width: size, height: size))
-        wantsLayer = true
-        layer?.cornerRadius = size * 0.26
-        layer?.cornerCurve = .continuous
-        layer?.masksToBounds = true
-        gradient.frame = bounds
-        gradient.startPoint = CGPoint(x: 0.5, y: 1)
-        gradient.endPoint = CGPoint(x: 0.5, y: 0)
-        layer?.addSublayer(gradient)
-        image.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: size * 0.54, weight: .semibold))
-        image.contentTintColor = .white
-        image.imageScaling = .scaleProportionallyDown
-        image.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(image)
+        image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: large ? 19 : 13, weight: .medium))
+        imageScaling = .scaleProportionallyDown
+        contentTintColor = color
+        setAccessibilityElement(false)
         translatesAutoresizingMaskIntoConstraints = false
-        setContentHuggingPriority(.required, for: .horizontal)
-        setContentCompressionResistancePriority(.required, for: .horizontal)
         NSLayoutConstraint.activate([
             widthAnchor.constraint(equalToConstant: size),
-            heightAnchor.constraint(equalToConstant: size),
-            image.centerXAnchor.constraint(equalTo: centerXAnchor),
-            image.centerYAnchor.constraint(equalTo: centerYAnchor),
-            image.widthAnchor.constraint(equalToConstant: size * 0.78),
-            image.heightAnchor.constraint(equalToConstant: size * 0.78)
+            heightAnchor.constraint(equalToConstant: size)
         ])
-        updateColors()
     }
 
     required init?(coder: NSCoder) { nil }
 
-    override func layout() {
-        super.layout()
-        gradient.frame = bounds
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateColors()
-    }
-
-    private func updateColors() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            let base = color.usingColorSpace(.sRGB) ?? color
-            let top = base.blended(withFraction: 0.22, of: .white) ?? base
-            gradient.colors = [top.cgColor, base.cgColor]
+    override func draw(_ dirtyRect: NSRect) {
+        if large, let tint = contentTintColor {
+            let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 11, yRadius: 11)
+            let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let from = tint.withAlphaComponent(dark ? 0.21 : 0.08)
+            let to = tint.withAlphaComponent(dark ? 0.055 : 0.16)
+            NSGradient(starting: from, ending: to)?.draw(in: path, angle: isFlipped ? 65 : -65)
+            tint.withAlphaComponent(dark ? 0.32 : 0.18).setStroke()
+            path.lineWidth = 0.5
+            path.stroke()
         }
+        super.draw(dirtyRect)
+    }
+}
+
+/// Keep the full guide tile clickable and preserve standard keyboard navigation.
+private final class SettingsGuideButton: NSButton {
+    private var hovering = false {
+        didSet {
+            guard hovering != oldValue else { return }
+            if window?.isVisible == true { SettingsLayout.animateTransition(on: self, duration: 0.14) }
+            needsDisplay = true
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovering = true }
+    override func mouseExited(with event: NSEvent) { hovering = false }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        hovering = false
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard hovering || isHighlighted else { return }
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 13, yRadius: 13)
+        CandidateTheme.current.accent.withAlphaComponent(isHighlighted ? 0.13 : 0.045).setFill()
+        path.fill()
+        CandidateTheme.current.accent.withAlphaComponent(0.4).setStroke()
+        path.stroke()
     }
 }
 
 /// A lightly tinted callout that explains, in plain words, what a page or feature does.
 final class SettingsTipView: NSView {
     private let tint: NSColor
+    private(set) var button: NSButton?
 
-    init(symbol: String, tint: NSColor, title: String?, text: String) {
+    init(symbol: String, tint: NSColor, title: String?, text: String, destination: String? = nil) {
         self.tint = tint
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 9
         layer?.cornerCurve = .continuous
         layer?.borderWidth = 0.5
-        let icon = SettingsLayout.statusBadge(symbol: symbol, tint: tint)
+        let icon: NSView = destination == nil ? SettingsLayout.statusBadge(symbol: symbol, tint: tint)
+            : SettingsIconTile(symbol: symbol, color: tint, size: 34)
         let body = SettingsLayout.caption(text)
-        body.textColor = .labelColor.withAlphaComponent(0.78)
+        body.textColor = .secondaryLabelColor
         body.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         var lines: [NSView] = []
         if let title {
             let heading = NSTextField(labelWithString: title)
-            heading.font = .systemFont(ofSize: 12, weight: .semibold)
+            heading.font = .systemFont(ofSize: destination == nil ? 12 : 13, weight: .semibold)
             heading.textColor = .labelColor
             lines.append(heading)
         }
@@ -466,10 +552,35 @@ final class SettingsTipView: NSView {
         text.alignment = .leading
         text.spacing = 4
         let row = NSStackView(views: [icon, text])
-        row.alignment = .top
+        row.alignment = destination == nil ? .top : .centerY
         row.spacing = 10
         row.translatesAutoresizingMaskIntoConstraints = false
         addSubview(row)
+        if let destination {
+            body.font = .systemFont(ofSize: 11.5)
+            text.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            let spacer = NSView()
+            spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+            row.addArrangedSubview(spacer)
+            row.addArrangedSubview(SettingsLayout.statusBadge(symbol: "chevron.right", tint: .secondaryLabelColor))
+            let link = SettingsGuideButton(title: "", target: nil, action: nil)
+            link.identifier = NSUserInterfaceItemIdentifier(destination)
+            link.isBordered = false
+            link.setButtonType(.momentaryLight)
+            link.setAccessibilityLabel("从\(title ?? destination)前往\(destination)设置")
+            link.toolTip = "前往「\(destination)」"
+            link.addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .inVisibleRect, .mouseEnteredAndExited],
+                                                 owner: link, userInfo: nil))
+            link.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(link)
+            NSLayoutConstraint.activate([
+                link.leadingAnchor.constraint(equalTo: leadingAnchor),
+                link.trailingAnchor.constraint(equalTo: trailingAnchor),
+                link.topAnchor.constraint(equalTo: topAnchor),
+                link.bottomAnchor.constraint(equalTo: bottomAnchor)
+            ])
+            button = link
+        }
         NSLayoutConstraint.activate([
             row.topAnchor.constraint(equalTo: topAnchor, constant: 12),
             row.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
@@ -489,8 +600,13 @@ final class SettingsTipView: NSView {
     private func updateColors() {
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = tint.withAlphaComponent(dark ? 0.14 : 0.075).cgColor
-            layer?.borderColor = tint.withAlphaComponent(dark ? 0.3 : 0.2).cgColor
+            let paper = SettingsLayout.rgb(dark ? 0x1c1c1e : 0xffffff)
+            let ink = tint.usingColorSpace(.sRGB) ?? tint
+            let link = button != nil
+            layer?.cornerRadius = link ? 13 : 9
+            layer?.backgroundColor = (link ? paper : paper.blended(withFraction: 0.035, of: ink) ?? paper).cgColor
+            let border: NSColor = link ? .labelColor : ink
+            layer?.borderColor = border.withAlphaComponent(link ? 0.14 : 0.20).cgColor
         }
     }
 }
@@ -606,27 +722,25 @@ final class SettingsAnimator {
 extension SettingsLayout {
     static var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
-    /// Springs a view up into place while fading it in. The model layer is untouched, so layout is unaffected.
-    static func reveal(_ view: NSView, offset: CGFloat = 14, delay: CFTimeInterval = 0) {
+    /// Signed, short travel leaves the control at its actual hit target throughout.
+    /// Replacing the animation keys also handles a change of direction mid-flight.
+    static func reveal(_ view: NSView, offset: CGFloat = 6, delay: CFTimeInterval = 0) {
         guard !reduceMotion else { return }
         view.wantsLayer = true
         guard let layer = view.layer else { return }
-        let begin = CACurrentMediaTime() + delay
-        let move = CASpringAnimation(keyPath: "transform.translation.y")
-        // Transforms apply in the superview's coordinates; start below the final position either way.
+        let begin = layer.convertTime(CACurrentMediaTime(), from: nil) + delay
+        let move = CABasicAnimation(keyPath: "transform.translation.y")
         move.fromValue = view.superview?.isFlipped == true ? offset : -offset
         move.toValue = 0
-        move.mass = 1
-        move.stiffness = 260
-        move.damping = 22
-        move.duration = move.settlingDuration
+        move.duration = 0.27
+        move.timingFunction = CAMediaTimingFunction(controlPoints: 0.19, 0.88, 0.25, 1)
         move.beginTime = begin
         move.fillMode = .backwards
         let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 0
+        fade.fromValue = 0.18
         fade.toValue = 1
-        fade.duration = 0.32
-        fade.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+        fade.duration = 0.17
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
         fade.beginTime = begin
         fade.fillMode = .backwards
         layer.add(move, forKey: "settings.reveal.move")
@@ -634,7 +748,7 @@ extension SettingsLayout {
     }
 
     /// Scales a view from `from` to full size around its centre with a bouncy spring.
-    static func pop(_ view: NSView, from scale: CGFloat = 0.72) {
+    static func pop(_ view: NSView, from scale: CGFloat = 0.94) {
         guard !reduceMotion else { return }
         view.wantsLayer = true
         guard let layer = view.layer else { return }
@@ -647,13 +761,13 @@ extension SettingsLayout {
         spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
         spring.mass = 1
         spring.stiffness = 320
-        spring.damping = 14
+        spring.damping = 26
         spring.duration = spring.settlingDuration
         layer.add(spring, forKey: "settings.pop")
     }
 
-    /// Reveals the cards and tips of a page one after another, top to bottom.
-    static func revealPage(_ page: NSView) {
+    /// Stage by vertical position so a pair of columns moves in sync.
+    static func revealPage(_ page: NSView, direction: CGFloat) {
         guard !reduceMotion else { return }
         func blocks(in view: NSView) -> [NSView] {
             if let side = view as? SettingsColumnStack { return side.arrangedSubviews.flatMap(blocks) }
@@ -673,13 +787,14 @@ extension SettingsLayout {
             }
             queue += view.subviews.filter { !$0.isHidden }
         }
-        guard let column else { reveal(page, offset: 8); return }
-        let ordered = column.arrangedSubviews.flatMap(blocks).sorted {
-            let first = $0.convert($0.bounds, to: nil), second = $1.convert($1.bounds, to: nil)
-            return abs(first.maxY - second.maxY) > 1 ? first.maxY > second.maxY : first.minX < second.minX
-        }
-        for (index, view) in ordered.prefix(14).enumerated() {
-            reveal(view, offset: 12, delay: Double(index) * 0.028)
+        let offset = 9 * direction
+        guard let column else { reveal(page, offset: offset); return }
+        let height = max(1, page.bounds.height)
+        for view in column.arrangedSubviews.flatMap(blocks) where !view.visibleRect.isEmpty {
+            let frame = view.convert(view.bounds, to: page)
+            let top = page.isFlipped ? frame.minY : height - frame.maxY
+            let distance = direction > 0 ? top : height - top - frame.height
+            reveal(view, offset: offset, delay: 0.065 * min(1, max(0, distance / height)))
         }
     }
 }

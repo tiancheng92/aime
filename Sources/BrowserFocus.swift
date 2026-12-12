@@ -19,11 +19,25 @@ final class BrowserFocus {
     static let shared = BrowserFocus()
     var onConfirmedContext: ((String, BrowserInputContext) -> Void)?
 
+    var onSupportChanged: ((String) -> Void)?
+    private var browsers = Set<String>()
+    private var launchObserver: NSObjectProtocol?
+
     static func supports(_ bundleID: String?) -> Bool {
-        switch bundleID {
-        case "com.apple.Safari", "com.apple.SafariTechnologyPreview",
-             "com.google.Chrome", "com.google.Chrome.canary", "com.google.Chrome.beta", "com.google.Chrome.dev": return true
-        default: return false
+        guard let bundleID else { return false }
+        return shared.browsers.contains(bundleID)
+    }
+
+    // A web app may not advertise HTML document types. Accept system registration for both web
+    // schemes, or one registration plus a declaration that it can display HTML documents.
+    nonisolated static func browserCandidate(http: Bool, https: Bool, documents: [[String: Any]]) -> Bool {
+        guard http || https else { return false }
+        if http && https { return true }
+        return documents.contains { type in
+            guard type["CFBundleTypeRole"] as? String == "Viewer" else { return false }
+            return (type["LSItemContentTypes"] as? [String])?.contains("public.html") == true ||
+                (type["CFBundleTypeMIMETypes"] as? [String])?.contains("text/html") == true ||
+                (type["CFBundleTypeExtensions"] as? [String])?.contains("html") == true
         }
     }
 
@@ -38,7 +52,40 @@ final class BrowserFocus {
     private var cached = BrowserInputContext.unknown
     private var lastRead: TimeInterval = 0
 
-    private init() {}
+    private init() {
+        refreshBrowsers()
+        launchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.activationPolicy == .regular else { return }
+            MainActor.assumeIsolated { self?.refreshBrowsers() }
+        }
+    }
+
+    private func refreshBrowsers() {
+        // Launch Services lookup is local and never opens the URLs. Keep it and all bundle reads
+        // off the IMK callback path. Query again when a newly installed app launches.
+        worker.async { [weak self] in
+            let http = Set(NSWorkspace.shared.urlsForApplications(toOpen: URL(string: "http://example.invalid/")!))
+            let https = Set(NSWorkspace.shared.urlsForApplications(toOpen: URL(string: "https://example.invalid/")!))
+            let ids = Set(http.union(https).compactMap { url -> String? in
+                guard let bundle = Bundle(url: url) else { return nil }
+                let documents = bundle.object(forInfoDictionaryKey: "CFBundleDocumentTypes") as? [[String: Any]] ?? []
+                guard Self.browserCandidate(http: http.contains(url), https: https.contains(url),
+                                            documents: documents) else { return nil }
+                return bundle.bundleIdentifier
+            })
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let changed = self.browsers.symmetricDifference(ids)
+                self.browsers = ids
+                if let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier, changed.contains(front) {
+                    self.onSupportChanged?(front)
+                }
+            }
+        }
+    }
 
     func context(for bundleID: String?, refresh: Bool) -> BrowserInputContext {
         guard Self.supports(bundleID), let bundleID, AXIsProcessTrusted(),
@@ -106,10 +153,9 @@ final class BrowserFocus {
                 let app = AXUIElementCreateApplication(pid)
                 AXUIElementSetMessagingTimeout(app, 0.12)
                 if needsObserver {
-                    // Chromium creates its AX tree lazily. This opt-in only affects the target process.
-                    if browser.hasPrefix("com.google.Chrome") {
-                        AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-                    }
+                    // Browsers with lazy accessibility trees may require an explicit opt-in.
+                    // Unsupported attributes have no effect, including for native AX trees.
+                    AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
                     freshObserver = Self.observe(app, pid: pid)
                 }
                 result = Self.read(app)
@@ -149,9 +195,14 @@ final class BrowserFocus {
         return result
     }
 
-    nonisolated static func isAddressBar(identifier: String?, classes: [String], roles: [String]) -> Bool {
-        roles.contains("AXToolbar") && !roles.contains("AXWebArea") &&
-            (identifier == "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD" || classes.contains("OmniboxViewViews"))
+    nonisolated static func isAddressBar(identifier: String?, domID: String? = nil,
+                                        classes: [String], roles: [String]) -> Bool {
+        // Web content can supply its own toolbar, DOM identifiers and class names.
+        guard roles.contains("AXToolbar"), !roles.contains("AXWebArea"),
+              roles.first == "AXTextField" || roles.first == "AXComboBox" else { return false }
+        return identifier == "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD" ||
+            classes.contains("OmniboxViewViews") || classes.contains("OmniboxViewMac") ||
+            identifier == "urlbar-input" || domID == "urlbar-input" || classes.contains("urlbar-input")
     }
 
     nonisolated static func pageContext(windowDocument: String?, reachedWindow: Bool, webAreaURL: @autoclosure () -> String?) -> BrowserInputContext {
@@ -178,8 +229,9 @@ final class BrowserFocus {
             }
             node = element(current, kAXParentAttribute)
         }
-        if roles.contains("AXToolbar"), outerWebArea == nil,
+        if reachedWindow, roles.contains("AXToolbar"), outerWebArea == nil,
            isAddressBar(identifier: attribute(focus, "AXIdentifier") as? String,
+                        domID: attribute(focus, "AXDOMIdentifier") as? String,
                         classes: attribute(focus, "AXDOMClassList") as? [String] ?? [], roles: roles) {
             return .addressBar
         }

@@ -28,6 +28,7 @@ struct PinyinCandidateSettings: Hashable {
     var neuralRerankEnabled = true
     var pinyinCorrectionHintEnabled = true
     var offlineCorrectionEnabled = true
+    var followupCorrectionEnabled = true
     var predictionEnabled = false
     static let predictionCounts = 1...20
     var predictionCount = 3
@@ -460,7 +461,7 @@ final class PinyinLexicon {
             SELECT name, value FROM pinyin_preferences WHERE name IN (
                 'system_dictionary','input_scheme','candidate_page_size','emoji_enabled','fuzzy_natural_rank',
                 'neural_rerank_enabled','pinyin_correction_hint_enabled','offline_correction_enabled',
-                'prediction_enabled','prediction_count','continuous_prediction_enabled')
+                'followup_correction_enabled','prediction_enabled','prediction_count','continuous_prediction_enabled')
             UNION ALL SELECT 'option', name FROM pinyin_options WHERE enabled=1
             """) { row in
             let key = String(cString: sqlite3_column_text(row, 0))
@@ -481,6 +482,8 @@ final class PinyinLexicon {
                 result.pinyinCorrectionHintEnabled = value != "0"
             } else if key == "offline_correction_enabled" {
                 result.offlineCorrectionEnabled = value != "0"
+            } else if key == "followup_correction_enabled" {
+                result.followupCorrectionEnabled = value != "0"
             } else if key == "prediction_enabled" {
                 result.predictionEnabled = value == "1"
             } else if key == "prediction_count" {
@@ -557,6 +560,11 @@ final class PinyinLexicon {
         notify(.pinyinCandidateSettingsChanged)
     }
 
+    func setFollowupCorrectionEnabled(_ enabled: Bool) throws {
+        try setPreference("followup_correction_enabled", enabled ? "1" : "0")
+        notify(.pinyinCandidateSettingsChanged)
+    }
+
     func setPredictionEnabled(_ enabled: Bool) throws {
         try setPreference("prediction_enabled", enabled ? "1" : "0")
         notify(.pinyinCandidateSettingsChanged)
@@ -584,14 +592,38 @@ final class PinyinLexicon {
 
     /// `weight` 2 for an accepted prediction (offered from then on), 1 for a word typed right after a commit
     /// (offered from the second time).
-    func recordPredictionHabit(after previous: String, next: String, weight: Int) throws {
-        guard weight > 0, let key = Self.predictionKey(after: previous), Self.isPredictableWord(next) else { return }
+    @discardableResult
+    func recordPredictionHabit(after previous: String, next: String, weight: Int) throws -> String? {
+        guard weight > 0, let key = Self.predictionKey(after: previous), Self.isPredictableWord(next) else { return nil }
         try run("""
             INSERT INTO prediction_habits(previous,next,uses,updated) VALUES(?,?,?,?)
             ON CONFLICT(previous,next) DO UPDATE SET uses=uses+excluded.uses, updated=excluded.updated
             """, [key, next, String(weight), String(Int(Date().timeIntervalSince1970))])
         habitWrites += 1
         if habitWrites % 100 == 0 { try prunePredictionHabits() }
+        return key
+    }
+
+    /// Move only this commit's contribution. Do not recreate a habit cleared while
+    /// the suggestion was visible, or erase earlier intentional uses of the pair.
+    func correctPredictionHabits(from original: String, to corrected: String, before: String?, after: String?) throws {
+        guard before != nil || after != nil else { return }
+        func move(_ previous: String, _ next: String, to newPrevious: String, _ newNext: String) throws {
+            guard let key = Self.predictionKey(after: previous), Self.isPredictableWord(next) else { return }
+            try run("UPDATE prediction_habits SET uses=uses-1 WHERE previous=? AND next=? AND uses>0", [key, next])
+            guard sqlite3_changes(db) == 1 else { return }
+            try run("DELETE FROM prediction_habits WHERE previous=? AND next=? AND uses=0", [key, next])
+            try recordPredictionHabit(after: newPrevious, next: newNext, weight: 1)
+        }
+        try run("BEGIN IMMEDIATE")
+        do {
+            if let before { try move(before, original, to: before, corrected) }
+            if let after { try move(original, after, to: corrected, after) }
+            try run("COMMIT")
+        } catch {
+            try? run("ROLLBACK")
+            throw error
+        }
     }
 
     /// Keep the store bounded: forget the least used, oldest pairs first.

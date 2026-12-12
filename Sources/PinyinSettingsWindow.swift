@@ -3,6 +3,52 @@ import ApplicationServices
 import ServiceManagement
 import UniformTypeIdentifiers
 
+/// The preview is the actual candidate strip. Draw its backdrop separately
+/// so the pattern never moves or participates in pointer tracking.
+private final class CandidatePreviewBackdrop: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        NotificationCenter.default.addObserver(self, selector: #selector(redraw),
+                                               name: .candidateThemeChanged, object: nil)
+    }
+    required init?(coder: NSCoder) { nil }
+    @objc private func redraw() {
+        needsDisplay = true
+        ThemeSwatch.animateChange(on: self)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let tint = CandidateTheme.current.accent
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 11, yRadius: 11)
+        if dark {
+            SettingsLayout.rgb(0x101011).setFill()
+            path.fill()
+        } else {
+            let paper = CandidateTheme.current.skin.paper
+            NSGradient(starting: paper, ending: .white)?.draw(in: path, angle: 90)
+        }
+        tint.withAlphaComponent(0.20).setStroke()
+        path.lineWidth = 0.5
+        path.stroke()
+        guard !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast else { return }
+        path.addClip()
+        if dark {
+            NSGradient(starting: tint.withAlphaComponent(0.13), ending: tint.withAlphaComponent(0))?
+                .draw(in: bounds.insetBy(dx: 0, dy: -bounds.height), relativeCenterPosition: .zero)
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current?.cgContext.setAlpha(dark ? 0.34 : 0.26)
+        ThemeSwatch.drawPattern(CandidateTheme.current, in: bounds, dark: dark)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+}
+
 @MainActor
 final class PinyinSettingsPane: NSObject {
     /// 「拼音」: scheme, ranking and fuzzy pinyin.
@@ -32,10 +78,14 @@ final class PinyinSettingsPane: NSObject {
     private let dictionaryMenu = NSPopUpButton(frame: .zero, pullsDown: false)
     private let schemeMenu = NSPopUpButton(frame: .zero, pullsDown: false)
     private var savedScheme = PinyinScheme.quanpin
+    private let candidatePreview = SettingsCandidatePreview()
+    private let themeButtons = CandidateTheme.allCases.map { ThemeSwatch(theme: $0) }
+    var openSettings: ((String) -> Void)?
     private let pageSizeMenu = NSPopUpButton(frame: .zero, pullsDown: false)
     private lazy var emojiToggle = NSButton(checkboxWithTitle: "Emoji 词库", target: self, action: #selector(changeEmoji))
     private lazy var correctionHintToggle = NSButton(checkboxWithTitle: "拼错时提示正确拼音", target: self, action: #selector(changeCorrectionHint))
     private lazy var correctionToggle = NSButton(checkboxWithTitle: "智能纠错", target: self, action: #selector(changePredictionSetting(_:)))
+    private lazy var followupCorrectionToggle = NSButton(checkboxWithTitle: "后文纠错", target: self, action: #selector(changePredictionSetting(_:)))
     private let sentenceModeMenu = NSPopUpButton()
     var didChangeSentenceMode: (() -> Void)?
     private lazy var predictionToggle = NSButton(checkboxWithTitle: "上屏预测", target: self, action: #selector(changePredictionSetting(_:)))
@@ -88,6 +138,19 @@ final class PinyinSettingsPane: NSObject {
     private func buildInputTab() {
         let input = SettingsLayout.column(in: inputView)
 
+        let themes = NSStackView(views: themeButtons)
+        themes.orientation = .horizontal
+        themes.distribution = .fillEqually
+        themes.spacing = 8
+        themes.setAccessibilityLabel("候选框主题")
+        for button in themeButtons {
+            button.target = self
+            button.action = #selector(changeCandidateTheme(_:))
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshTheme),
+                                               name: .candidateThemeChanged, object: nil)
+        refreshTheme()
+
         pageSizeMenu.setAccessibilityLabel("每页候选数")
         pageSizeMenu.toolTip = "默认每页显示 \(PinyinCandidateSettings().pageSize) 个候选词。"
         pageSizeMenu.widthAnchor.constraint(greaterThanOrEqualToConstant: 68).isActive = true
@@ -98,15 +161,37 @@ final class PinyinSettingsPane: NSObject {
         pageSizeMenu.selectItem(withTag: PinyinCandidateSettings().pageSize)
         pageSizeMenu.target = self
         pageSizeMenu.action = #selector(changePageSize)
-        let pageSizeRow = SettingsLayout.row(title: "每页候选数",
-                                             subtitle: "候选框一次显示几个词（1–9）。数量少更清爽，数量多翻页更少。", control: pageSizeMenu)
+        let preview = CandidatePreviewBackdrop()
+        candidatePreview.translatesAutoresizingMaskIntoConstraints = false
+        preview.addSubview(candidatePreview)
+        let count = NSStackView(views: [NSTextField(labelWithString: "每页候选数"), pageSizeMenu])
+        count.alignment = .centerY
+        let candidates = NSStackView(views: [preview, themes])
+        candidates.orientation = .vertical
+        candidates.alignment = .leading
+        candidates.spacing = 10
+        NSLayoutConstraint.activate([
+            preview.widthAnchor.constraint(equalTo: candidates.widthAnchor),
+            preview.heightAnchor.constraint(equalToConstant: 74),
+            themes.widthAnchor.constraint(equalTo: candidates.widthAnchor),
+            candidatePreview.centerXAnchor.constraint(equalTo: preview.centerXAnchor),
+            candidatePreview.centerYAnchor.constraint(equalTo: preview.centerYAnchor),
+            candidatePreview.widthAnchor.constraint(lessThanOrEqualTo: preview.widthAnchor, constant: -24)
+        ])
 
         let fontHelp = NSButton(title: "生僻字字体…", target: self, action: #selector(showFontHelp))
         fontHelp.bezelStyle = .rounded
         let fontRow = SettingsLayout.row(title: "生僻字显示",
-                                         subtitle: "候选词里出现方块「□」时，说明系统缺少这个字的字体，可按说明免费安装补全。", control: fontHelp)
+                                         subtitle: "如果候选词显示为「□」，可按说明安装扩展字体。", control: fontHelp)
+        let hint = NSStackView(views: [SettingsLayout.statusBadge(symbol: "cursorarrow.motionlines", tint: .secondaryLabelColor),
+                                       SettingsLayout.caption("移动鼠标预览选词效果")])
+        hint.spacing = 4
+        hint.alignment = .centerY
+        let options = NSStackView(views: [hint, count])
+        options.alignment = .centerY
+        options.spacing = 20
         SettingsLayout.group("候选框", symbol: "rectangle.and.text.magnifyingglass", tint: .systemBlue,
-                             in: input, rows: [pageSizeRow, fontRow])
+                             in: input, rows: [candidates, fontRow], trailing: options, rowSpacing: 11, paddingV: 12)
 
         loginStatus.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         loginStatus.textColor = .secondaryLabelColor
@@ -116,7 +201,7 @@ final class PinyinSettingsPane: NSObject {
         loginTrailing.spacing = 8
         let loginSpacer = NSView()
         loginSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let loginToggleRow = SettingsLayout.toggleRow(loginToggle, detail: "开机登录后自动把 AIME 设为当前输入法，不用每次手动切换。")
+        let loginToggleRow = SettingsLayout.toggleRow(loginToggle, detail: "登录 Mac 后自动切换到 AIME。")
         let loginRow = NSStackView(views: [loginToggleRow, loginSpacer, loginTrailing])
         loginRow.alignment = .centerY
 
@@ -142,28 +227,45 @@ final class PinyinSettingsPane: NSObject {
         accessRow.alignment = .centerY
         accessRow.spacing = 12
 
-        SettingsLayout.group("系统集成", symbol: "gearshape.2.fill", tint: .systemGray, in: input, rows: [loginRow, accessRow])
+        SettingsLayout.group("系统集成", symbol: "gearshape.2.fill", tint: .systemGray, in: input, rows: [loginRow, accessRow], rowSpacing: 14, paddingV: 16)
 
-        let guide: [(String, String, NSColor, String)] = [
-            ("keyboard.fill", "打字", .systemBlue, "直接输入拼音，按空格或数字键选词；按中英文切换键可随时切到英文。"),
-            ("sparkles", "整句建议", .systemPurple, "在「拼音」里选择本机或云端建议。打拼音时，按 Tab（默认）采用整句。"),
-            ("wand.and.stars", "动作菜单", .systemPink, "选中一段文字后按动作菜单快捷键，可以一键润色、解释或翻译。"),
-            ("mic.fill", "语音输入", .systemRed, "按住听写快捷键（默认地球键）说话，松开就把语音转成文字。")
+        let guide: [(String, String, NSColor, String, String)] = [
+            ("keyboard.fill", "选词与翻页", .systemBlue, "用空格或数字选词，设置翻页按键。", "快捷键"),
+            ("sparkles", "整句建议", .systemPurple, "选择本机或云端建议，按 Tab 接受整句。", "拼音"),
+            ("wand.and.stars", "动作菜单", .systemPink, "选中文字后，快速润色、解释或翻译。", "AI 功能"),
+            ("mic.fill", "语音输入", .systemRed, "默认按住地球键（Fn）说话，松开输入。", "语音输入")
         ]
-        let (left, right) = SettingsLayout.columns(in: input, spacing: 12, spacingAfter: 10)
         let heading = SettingsLayout.heading("快速上手")
         let headingRow = NSStackView(views: [SettingsIconTile(symbol: "graduationcap.fill", color: .systemGreen, size: 18), heading])
+        headingRow.alignment = .centerY
         headingRow.spacing = 7
-        headingRow.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 1, right: 2)
-        input.insertArrangedSubview(headingRow, at: input.arrangedSubviews.count - 1)
-        for (index, (symbol, title, color, text)) in guide.enumerated() {
-            let side = index.isMultiple(of: 2) ? left : right
-            SettingsLayout.addTip(text, title: title, symbol: symbol, tint: color, to: side, spacingAfter: 10)
+        headingRow.edgeInsets = NSEdgeInsets(top: 0, left: 2, bottom: 1, right: 2)
+        input.addArrangedSubview(headingRow)
+        for index in stride(from: 0, to: guide.count, by: 2) {
+            let links = guide[index...index + 1].map { symbol, title, color, text, destination in
+                let link = SettingsTipView(symbol: symbol, tint: color, title: title, text: text,
+                                           destination: destination)
+                link.button?.target = self
+                link.button?.action = #selector(openGuide(_:))
+                return link
+            }
+            let row = NSStackView(views: links)
+            row.alignment = .top
+            row.distribution = .fillEqually
+            row.spacing = 12
+            input.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: input.widthAnchor).isActive = true
+            links[0].heightAnchor.constraint(equalTo: links[1].heightAnchor).isActive = true
+            input.setCustomSpacing(10, after: row)
         }
 
         inputStatus.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         inputStatus.textColor = .secondaryLabelColor
         input.addArrangedSubview(inputStatus)
+    }
+
+    @objc private func openGuide(_ sender: NSButton) {
+        if let page = sender.identifier?.rawValue { openSettings?(page) }
     }
 
     private func buildPinyinTab() {
@@ -184,16 +286,17 @@ final class PinyinSettingsPane: NSObject {
         sentenceModeMenu.target = self
         sentenceModeMenu.action = #selector(changeSentenceMode)
         let sentenceRow = SettingsLayout.row(title: "整句建议", control: sentenceModeMenu)
-        let sentenceHint = SettingsLayout.caption("只转换当前拼音。「本机优先」自动在本机转换，可手动请求云端。「云端优先」仅在云端请求（含重试）失败后采用本机结果。")
+        let sentenceHint = SettingsLayout.caption("只转换当前拼音。本机优先时，可手动请求云端。云端优先时，重试失败后自动使用本机结果。")
         SettingsLayout.group("拼音与整句", symbol: "character.cursor.ibeam", tint: .systemBlue, in: left,
-                             rows: [schemeRow, sentenceRow, sentenceHint], separated: false, rowSpacing: 9)
+                             rows: [schemeRow, sentenceRow, sentenceHint], separated: false, rowSpacing: 10, spacingAfter: 17)
 
         neuralRerankToggle.toolTip = "使用内置知意 CoreML 模型结合光标前文实时优化候选顺序，完全离线运行于 Apple 神经网络引擎。"
         let rerankRow = SettingsLayout.toggleRow(neuralRerankToggle, detail: "根据前文在本机优化候选顺序。")
         let correctionRow = SettingsLayout.toggleRow(correctionToggle, detail: "拼音打错时，在本机尝试纠正并推荐候选。")
         let hintRow = SettingsLayout.toggleRow(correctionHintToggle, detail: "在候选词旁标出读音，例如「角色 jué sè」。")
+        let followupRow = SettingsLayout.toggleRow(followupCorrectionToggle, detail: "在本机结合后文检查刚上屏的同音词，确认后才替换。")
         SettingsLayout.group("候选与纠错", symbol: "brain.head.profile", tint: .systemPurple, in: left,
-                             rows: [rerankRow, correctionRow, hintRow], separated: false, rowSpacing: 10)
+                             rows: [rerankRow, correctionRow, hintRow, followupRow], separated: false, rowSpacing: 10, spacingAfter: 0)
 
         predictionCountMenu.setAccessibilityLabel("预测数量")
         for count in PinyinCandidateSettings.predictionCounts {
@@ -211,7 +314,7 @@ final class PinyinSettingsPane: NSObject {
                                            control: clearHabitsButton)
         refreshShortcutHints()
         SettingsLayout.group("上屏预测", symbol: "text.bubble.fill", tint: .systemTeal, in: right,
-                             rows: [predictionRow, countRow, continuationRow, habitsRow, predictionHint], rowSpacing: 9)
+                             rows: [predictionRow, countRow, continuationRow, habitsRow, predictionHint], rowSpacing: 11, spacingAfter: 0)
 
         let options = NSGridView()
         options.columnSpacing = 22
@@ -232,12 +335,11 @@ final class PinyinSettingsPane: NSObject {
         }
         options.column(at: 0).width = 36
         fuzzyNaturalToggle.toolTip = "开启后，常用模糊音词条可随使用频次与上下文语法自然排到首位；关闭时始终优先保留精确全拼首项。"
-        let explain = SettingsLayout.caption("勾选后，两种读音互相通用。例如勾选 z/zh，打「zi」也能出「只」；勾选 an/ang，打「fan」也能出「方」。"
-                                             + "支持双向匹配（如 f/hu 也能让 fan 匹配 huan）。")
+        let explain = SettingsLayout.caption("勾选后，两种读音可以互相匹配。例如，勾选 z/zh 后，输入「zi」也能找到「只」。")
         let naturalRow = SettingsLayout.toggleRow(fuzzyNaturalToggle,
-                                                  detail: "关闭时，拼音完全匹配的词永远排第一；打开后，常用的模糊音词也可能排到第一。")
+                                                  detail: "开启后，常用的模糊音词可以排到第一位。关闭时，优先显示读音完全匹配的词。")
         SettingsLayout.group("模糊音", symbol: "ear.fill", tint: .systemOrange, in: content,
-                             rows: [explain, options, SettingsLayout.hairline(), naturalRow], separated: false, rowSpacing: 12)
+                             rows: [explain, options, SettingsLayout.hairline(), naturalRow], separated: false, rowSpacing: 10, spacingAfter: 12)
 
         pinyinMessage.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         pinyinMessage.textColor = .secondaryLabelColor
@@ -398,20 +500,23 @@ final class PinyinSettingsPane: NSObject {
         let shortcuts = ShortcutSettings.shared
         let next = shortcuts.label(for: .nextPage), previous = shortcuts.label(for: .previousPage)
         predictionHint.stringValue = "每行最多显示「通用」中的「每页候选数」。按 \(next) 展开或下移，展开后按 \(previous) 上移或在首行收起。"
-            + "按高亮行编号或点击选词。Esc 关闭，空格、方向键和其他按键正常输入。"
+            + "按词前的数字或点击选词。Esc 关闭，空格、方向键和其他按键正常输入。"
     }
 
     func refresh() {
         refreshSystemIntegration()
         refreshShortcutHints()
         refreshSentenceMode()
+        refreshTheme()
         do {
             let connection = try store ?? PinyinLexicon(url: PinyinLexicon.settingsURL)
             let settings = try connection.candidateSettings()
             pageSizeMenu.selectItem(withTag: settings.pageSize)
+            candidatePreview.setPageSize(settings.pageSize)
             emojiToggle.state = settings.emojiEnabled ? .on : .off
             correctionHintToggle.state = settings.pinyinCorrectionHintEnabled ? .on : .off
             correctionToggle.state = settings.offlineCorrectionEnabled ? .on : .off
+            followupCorrectionToggle.state = settings.followupCorrectionEnabled ? .on : .off
             predictionToggle.state = settings.predictionEnabled ? .on : .off
             predictionCountMenu.selectItem(withTag: settings.predictionCount)
             continuationToggle.state = settings.continuousPredictionEnabled ? .on : .off
@@ -442,6 +547,7 @@ final class PinyinSettingsPane: NSObject {
         emojiToggle.isEnabled = store != nil
         correctionHintToggle.isEnabled = store != nil
         correctionToggle.isEnabled = store != nil
+        followupCorrectionToggle.isEnabled = store != nil
         predictionToggle.isEnabled = store != nil
         updatePredictionControls()
         neuralRerankToggle.isEnabled = store != nil
@@ -559,10 +665,25 @@ final class PinyinSettingsPane: NSObject {
         }
     }
 
+    @objc private func refreshTheme() {
+        for button in themeButtons {
+            let active = button.theme == CandidateTheme.current
+            if active != (button.state == .on) { ThemeSwatch.animateChange(on: button) }
+            button.state = active ? .on : .off
+        }
+    }
+
+    @objc private func changeCandidateTheme(_ sender: ThemeSwatch) {
+        guard CandidateTheme.current != sender.theme else { return }
+        CandidateTheme.current = sender.theme
+        SettingsLayout.pop(sender, from: 0.96)
+    }
+
     @objc private func changePageSize() {
         guard let store else { return }
         do {
             try store.setCandidatePageSize(pageSizeMenu.selectedTag())
+            candidatePreview.setPageSize(pageSizeMenu.selectedTag())
             inputStatus.stringValue = ""
         } catch {
             refresh()
@@ -651,6 +772,7 @@ final class PinyinSettingsPane: NSObject {
         do {
             switch sender {
             case correctionToggle: try store.setOfflineCorrectionEnabled(sender.state == .on)
+            case followupCorrectionToggle: try store.setFollowupCorrectionEnabled(sender.state == .on)
             case predictionToggle: try store.setPredictionEnabled(sender.state == .on)
             case predictionCountMenu: try store.setPredictionCount(predictionCountMenu.selectedTag())
             case continuationToggle: try store.setContinuousPredictionEnabled(sender.state == .on)

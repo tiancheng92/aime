@@ -348,6 +348,9 @@ final class NeuralReranker: @unchecked Sendable {
     let tokenizer: ZhiyiTokenizer
     let ngram: ZhiyiNGramTable
     private let model: MLModel
+    // Foreground ranking and OfflineInput share one encoder. Keep only the synchronous
+    // Core ML call serialized; tokenization and input arrays are request-local.
+    private let predictionLock = NSLock()
 
     private struct CacheKey: Hashable, Sendable {
         let context: String
@@ -666,6 +669,8 @@ final class NeuralReranker: @unchecked Sendable {
             "sliding_mask": MLFeatureValue(multiArray: slideArr),
             "marker_pos": MLFeatureValue(multiArray: markerArr),
         ]) else { return nil }
-        return try? model.prediction(from: provider)
+        return predictionLock.withLock {
+            try? model.prediction(from: provider)
+        }
     }
 }

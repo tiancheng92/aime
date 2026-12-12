@@ -12,61 +12,72 @@ private final class MockSystemClient: NSObject, IMKTextInput {
     var marked = NSRange(location: NSNotFound, length: 0)
     var requiresExactReadsWithoutLength = false
     var staleMarkedOrigin: Int?
+    var selectionDelay: Duration = .zero
+    private var previousSelection: (range: NSRange, until: ContinuousClock.Instant)?
+    /// A client may report a document offset and caret rectangle but refuse all substring reads.
+    var reportsOffsetsWithScreenCaret = false
     var screenCaret: NSRect?
+    // A synchronous IMK query can let the host deliver another key before the query returns.
+    var onNextSelectionRead: (() -> Void)?
+    var onNextPlacementRead: (() -> Void)?
+    var afterNextInsertion: (() -> Void)?
     var insertions = 0
 
     func reset(_ value: String = "", caret: Int? = nil) {
+        previousSelection = nil
         text = value
         selection = NSRange(location: caret ?? value.utf16.count, length: 0)
         marked = NSRange(location: NSNotFound, length: 0)
     }
 
-    func insertText(_ string: Any!, replacementRange: NSRange) {
-        insertions += 1
+    private func replace(_ string: Any?, range: NSRange) -> NSRange {
         let value = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
         let ns = text as NSString
         let target: NSRange
-        if replacementRange.location != NSNotFound {
-            target = replacementRange
+        if range.location != NSNotFound {
+            target = range
         } else if marked.location != NSNotFound {
             target = marked
         } else {
             target = selection
         }
-        let clamped = NSRange(location: min(max(0, target.location), ns.length),
-                              length: min(max(0, target.length), max(0, ns.length - min(max(0, target.location), ns.length))))
+        let start = min(max(0, target.location), ns.length)
+        let clamped = NSRange(location: start, length: min(max(0, target.length), ns.length - start))
         text = ns.replacingCharacters(in: clamped, with: value)
+        return NSRange(location: start, length: value.utf16.count)
+    }
+
+    func insertText(_ string: Any!, replacementRange: NSRange) {
+        insertions += 1
+        previousSelection = selectionDelay > .zero ? (selection, ContinuousClock.now + selectionDelay) : nil
+        let inserted = replace(string, range: replacementRange)
         marked = NSRange(location: NSNotFound, length: 0)
-        selection = NSRange(location: clamped.location + value.utf16.count, length: 0)
+        selection = NSRange(location: NSMaxRange(inserted), length: 0)
+        if let afterNextInsertion { self.afterNextInsertion = nil; afterNextInsertion() }
     }
 
     func setMarkedText(_ string: Any!, selectionRange: NSRange, replacementRange: NSRange) {
-        let value = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
-        let ns = text as NSString
-        let target: NSRange
-        if replacementRange.location != NSNotFound {
-            target = replacementRange
-        } else if marked.location != NSNotFound {
-            target = marked
-        } else {
-            target = selection
-        }
-        let clamped = NSRange(location: min(max(0, target.location), ns.length),
-                              length: min(max(0, target.length), max(0, ns.length - min(max(0, target.location), ns.length))))
-        text = ns.replacingCharacters(in: clamped, with: value)
-        if value.isEmpty {
+        previousSelection = nil
+        let inserted = replace(string, range: replacementRange)
+        if inserted.length == 0 {
             marked = NSRange(location: NSNotFound, length: 0)
-            selection = NSRange(location: clamped.location, length: 0)
+            selection = inserted
         } else {
-            marked = NSRange(location: clamped.location, length: value.utf16.count)
-            let caret = min(max(0, selectionRange.location), value.utf16.count)
-            selection = NSRange(location: clamped.location + caret, length: selectionRange.length)
+            marked = inserted
+            let caret = min(max(0, selectionRange.location), inserted.length)
+            selection = NSRange(location: inserted.location + caret, length: selectionRange.length)
         }
     }
 
-    func selectedRange() -> NSRange { screenCaret == nil ? selection : NSRange(location: 0, length: 0) }
+    private var hidesOffsets: Bool { screenCaret != nil && !reportsOffsetsWithScreenCaret }
+    func selectedRange() -> NSRange {
+        if let onNextSelectionRead { self.onNextSelectionRead = nil; onNextSelectionRead() }
+        if hidesOffsets { return NSRange(location: 0, length: 0) }
+        if let previousSelection, ContinuousClock.now < previousSelection.until { return previousSelection.range }
+        return selection
+    }
     func markedRange() -> NSRange {
-        if screenCaret != nil, marked.length > 0, marked.location != NSNotFound {
+        if hidesOffsets, marked.length > 0, marked.location != NSNotFound {
             return NSRange(location: 0, length: marked.length)
         }
         if let staleMarkedOrigin, marked.length > 0, marked.location != NSNotFound {
@@ -80,11 +91,12 @@ private final class MockSystemClient: NSObject, IMKTextInput {
         return NSAttributedString(string: str)
     }
     func length() -> Int {
-        if requiresExactReadsWithoutLength || screenCaret != nil { return 0 }
+        if requiresExactReadsWithoutLength || hidesOffsets { return 0 }
         return (text as NSString).length
     }
     func characterIndex(for point: NSPoint, tracking mappingMode: IMKLocationToOffsetMappingMode, inMarkedRange: UnsafeMutablePointer<ObjCBool>!) -> Int { 0 }
     func attributes(forCharacterIndex index: Int, lineHeightRectangle lineRect: UnsafeMutablePointer<NSRect>!) -> [AnyHashable : Any]! {
+        if let onNextPlacementRead { self.onNextPlacementRead = nil; onNextPlacementRead() }
         if let screenCaret { lineRect?.pointee = screenCaret }
         return [:]
     }
@@ -132,6 +144,7 @@ enum TrialCheck {
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temp) }
         _ = NSApplication.shared
+        testCandidateDepth()
         var imkResult: Result<Void, Error>?
         Task { @MainActor in
             do {
@@ -277,9 +290,35 @@ enum TrialCheck {
         }
         let choices = row.arrangedSubviews.compactMap { $0 as? NSButton }
         precondition(choices.count == 5 && choices.first?.title.contains("你好") == true && panel.frame.width > 50)
+        let ordinaryRowHeight = row.fittingSize.height
+        let ordinaryButtonHeight = choices[0].intrinsicContentSize.height
         type(kVK_Space, " ")
         precondition(!editor.hasMarkedText() && editor.string == "你好", "本地候选未正常上屏，实际为 \(editor.string)")
-        precondition(!panel.isVisible, "上屏后候选窗仍然可见")
+        precondition(!panel.isPresenting && (!panel.isVisible || panel.ignoresMouseEvents),
+                     "上屏后必须立即停止接收选词操作")
+        let hideDeadline = Date().addingTimeInterval(1)
+        while panel.isVisible && Date() < hideDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(!panel.isVisible, "淡出结束后候选窗仍然可见")
+
+        // Use a real NSTextView as well as the IMK mock, with the default local settings.
+        editor.string = ""
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        for spelling in ["gongshi", "qimanhou"] {
+            letters(spelling)
+            type(kVK_Space, " ")
+        }
+        precondition(editor.string == "公式期满后", "未保留原始上屏结果：\(editor.string)")
+        let correctionDeadline = Date().addingTimeInterval(4)
+        while !panel.isPresenting && Date() < correctionDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        guard let correction = (stack.arrangedSubviews.last as? NSStackView)?.arrangedSubviews.first as? NSButton else { preconditionFailure("纠错没有复用候选按钮") }
+        precondition(panel.isVisible && correction.title == "后文纠错　公式 → 公示　[Tab]"
+                     && !correction.isAccessibilitySelected() && panel.selectedSlot == -1 && correction.isKind(of: Swift.type(of: choices[0]))
+                     && correction.frame.height == ordinaryButtonHeight && correction.frame.width >= correction.intrinsicContentSize.width
+                     && stack.fittingSize.height == ordinaryRowHeight, "后文纠错应和普通首选同高，快捷键和候选在同一行")
+        type(kVK_Tab, "\t")
+        while panel.isVisible && Date() < correctionDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(editor.string == "公示期满后" && editor.selectedRange() == NSRange(location: 5, length: 0),
+                     "试打窗口未在原位完成纠错：\(editor.string)")
 
         // Reconvert: ⌘` on selected Chinese composes its reading again; nothing selected switches input sources.
         let reconvertChord = ShortcutKey(kVK_ANSI_Grave, "`", modifiers: .command).chord
@@ -399,6 +438,15 @@ enum TrialCheck {
         showTestPage(["甲", "乙", "丙"], selected: 1)
         let middle = row.arrangedSubviews[1] as! NSButton
         let third = row.arrangedSubviews[2] as! NSButton
+        guard let root = panel.contentView?.layer, let contentLayer = stack.layer,
+              let glass = root.sublayers?.first(where: { $0.name == "candidate-glass" }),
+              let reflection = glass.sublayers?.first(where: { $0.name == "candidate-reflection" }),
+              let pill = row.layer?.sublayers?.first(where: { $0.name == "candidate-selection" }) else {
+            preconditionFailure("候选窗缺少内容、玻璃或高亮层")
+        }
+        let thirdFrame = third.convert(third.bounds, to: nil)
+        checkFlatLayers(root, glass, contentLayer, pill)
+        precondition(!glass.isHidden && glass.bounds.width < stack.frame.width && reflection.opacity == 0)
         precondition(middle.isAccessibilitySelected() && !third.isAccessibilitySelected())
         third.updateTrackingAreas()
         precondition(third.trackingAreas.contains { $0.owner as? NSButton === third && $0.options.contains(.activeAlways) })
@@ -411,10 +459,19 @@ enum TrialCheck {
         let oldMotion = movement(at: third)
         panel.sendEvent(oldMotion)
         precondition(panel.selectedSlot == 2 && third.isAccessibilitySelected() && hoveredSlots == [2])
+        checkFlatLayers(root, glass, contentLayer, pill)
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            precondition(reflection.opacity == 1 && pill.transform.m11 > 1, "悬停应显示高光并放大选中块")
+        }
+        precondition(third.convert(third.bounds, to: nil) == thirdFrame && !panel.isKeyWindow,
+                     "悬停不得改变点击位置或抢占输入焦点")
         third.mouseExited(with: oldMotion)
         precondition(panel.selectedSlot == 2)
         panel.highlight(slot: 0)
         third.mouseMoved(with: oldMotion)
+        checkFlatLayers(root, glass, contentLayer, pill)
+        precondition(reflection.opacity == 0 && CATransform3DIsIdentity(pill.transform),
+                     "键盘选词后应清除指针高光并还原选中块")
         precondition(panel.selectedSlot == 0 && hoveredSlots == [2], "过期鼠标事件覆盖了键盘选择")
         precondition(third.value(forKey: "isHovered") as? Bool == true, "真实移动后应显示悬停底")
         click(middle)
@@ -427,6 +484,159 @@ enum TrialCheck {
         precondition(panel.isVisible && panel.screen?.visibleFrame.contains(panel.frame) == true,
                      "宿主暂时没有光标位置时，普通候选窗仍应在屏幕内")
         panel.dismiss()
+        // The decoder can publish a second list of the same width before
+        // the preceding expansion has even committed to the window server.
+        if let screen = NSScreen.main {
+            let visible = screen.visibleFrame
+            let caret = NSRect(x: visible.minX + 20, y: visible.midY, width: 1, height: 20)
+            func refresh(_ words: [String], _ style: CandidateDetailStyle = .plain, detail: String? = nil) {
+                panel.show(words: words[...], at: caret, clientLevel: 0, target: .trial(editor), settings: settings,
+                           detail: detail, detailStyle: style) { _ in }
+                panel.contentView?.layoutSubtreeIfNeeded()
+            }
+            refresh(["中", "种"])
+            let entrance = root.animation(forKey: "pop-opacity")
+            let offset = root.animation(forKey: "strip-offset")
+            guard let emblem = panel.contentView?.subviews.compactMap({ $0 as? CandidateEmblem }).first,
+                  let dots = emblem.layer?.sublayers?.first(where: { $0.name == "candidate-emblem" }) as? CAGradientLayer
+            else { preconditionFailure("候选窗缺少点阵标识") }
+            let left = dots.frame.minX
+            let right = emblem.bounds.maxX - 1 - dots.frame.maxX
+            let firstKey = row.arrangedSubviews[0].convert(row.arrangedSubviews[0].bounds, to: emblem).minX
+            precondition(left >= 8 && left == right && abs(firstKey - emblem.bounds.maxX + 0.5 - right) <= 1,
+                         "标志左右留白及分隔线到首选词的间距应均衡")
+            let rise = dots.animation(forKey: "signal") as? CABasicAnimation
+            precondition(dots.mask is CAShapeLayer && !dots.isHidden && emblem.layer?.animation(forKey: "signal") == nil,
+                         "动效仅作用于点阵，不应带动分隔线")
+            guard let strokes = (dots.mask as? CAShapeLayer)?.path else { preconditionFailure("缺少点阵轮廓") }
+            precondition(emblem.bounds.contains(dots.frame) && strokes.contains(CGPoint(x: 11, y: 19)) &&
+                         strokes.contains(CGPoint(x: 1, y: 1)) && strokes.contains(CGPoint(x: 21, y: 1)) &&
+                         !strokes.contains(CGPoint(x: 11, y: 7)), "点阵应保留 AIME 标志的斜腿和中间留白")
+            if CandidateMotion.reduceMotion {
+                precondition(rise == nil)
+            } else {
+                precondition(rise?.keyPath == "locations" && dots.startPoint.y < dots.endPoint.y &&
+                             dots.startPoint.x == dots.endPoint.x, "点阵应从下往上点亮")
+            }
+            checkFlatLayers(root, glass, contentLayer, pill)
+            refresh(["中国人民银行", "中国", "中"])
+            checkFlatLayers(root, glass, contentLayer, pill)
+            if !CandidateMotion.reduceMotion {
+                precondition(rise === dots.animation(forKey: "signal"), "连续输入不能打断入场光波")
+                precondition(entrance != nil && entrance === root.animation(forKey: "pop-opacity"),
+                             "改变候选宽度时不能中断或重播淡入")
+                precondition(offset != nil && offset === root.animation(forKey: "strip-offset") &&
+                             offset?.duration == entrance?.duration, "入场的轻移和透明度应同步，刷新不能打断")
+                let original = glass.animation(forKey: "surface-width")
+                let reveal = row.arrangedSubviews[0].layer?.animation(forKey: "slot-width")
+                let shift = row.arrangedSubviews[1].layer?.animation(forKey: "slot-x")
+                let cap = pill.animation(forKey: "pill-resize")
+                precondition(original != nil && original?.duration == reveal?.duration &&
+                             original?.duration == shift?.duration && original?.duration == cap?.duration,
+                             "文字、选中块与玻璃边缘必须同步伸缩")
+                refresh(["中国人民银行", "中间", "中"])
+                precondition(original === glass.animation(forKey: "surface-width") &&
+                             shift === row.arrangedSubviews[1].layer?.animation(forKey: "slot-x") &&
+                             cap === pill.animation(forKey: "pill-resize"),
+                             "同宽刷新不能重启伸缩动画")
+            }
+            panel.highlight(slot: 2)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+            panel.dismiss(animated: true)
+            if CandidateMotion.reduceMotion {
+                precondition(entrance == nil && !panel.isVisible, "减弱动态效果时应直接显示和隐藏")
+            } else {
+                precondition(panel.isVisible && !panel.isPresenting && panel.ignoresMouseEvents &&
+                             root.animation(forKey: "dismiss-opacity") != nil, "退场期间不能拦截输入")
+                RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+            }
+            refresh(["接着打", "接"])
+            precondition(panel.selectedSlot == 0 && pill.animation(forKey: "pill-move") == nil,
+                         "新一轮的高亮应直接落在首词，不能从旧词的位置滑过来")
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+            precondition(panel.isPresenting && !panel.ignoresMouseEvents && root.animation(forKey: "dismiss-opacity") == nil &&
+                         (row.arrangedSubviews.first as? NSButton)?.toolTip == "接着打",
+                         "旧的退场不能关闭或禁用下一轮候选")
+            panel.dismiss(animated: true)
+            panel.dismiss()
+            precondition(!panel.isVisible && dots.animation(forKey: "signal") == nil, "失焦应立即结束退场和点阵动效")
+            refresh(["中", "种"])
+            emblem.stopSignal()
+            refresh(["中", "种"])
+            precondition(dots.animation(forKey: "signal") == nil, "相同的候选不能重播光波")
+            panel.highlight(slot: 1)
+            let sweep = dots.animation(forKey: "signal")
+            if !CandidateMotion.reduceMotion {
+                guard let sweep, let rise else { preconditionFailure("缺少点阵入场或切词动效") }
+                precondition(dots.startPoint.x < dots.endPoint.x && sweep.duration < rise.duration)
+                panel.highlight(slot: 0)
+                precondition(sweep === dots.animation(forKey: "signal"), "快速切词不应反复重启扫光")
+                // An idle Core Animation transaction can still have the finished sweep attached.
+                let expired = sweep.copy() as! CAAnimation
+                expired.beginTime -= expired.duration + 1
+                dots.add(expired, forKey: "signal")
+                panel.highlight(slot: 1)
+                precondition((dots.animation(forKey: "signal")?.beginTime ?? 0) > expired.beginTime,
+                             "已经播完的光波不能挡住下一次切词")
+                emblem.stopSignal()
+                panel.highlight(slot: 0)
+                precondition(dots.startPoint.x > dots.endPoint.x && dots.animation(forKey: "signal") != nil)
+            } else {
+                precondition(sweep == nil)
+            }
+            refresh(["明"])
+            RunLoop.main.run(until: Date().addingTimeInterval(0.18))
+            panel.dismiss(animated: true)
+            panel.show(words: ["我们一起", "去上班", "吃晚饭", "早点回家"][...], at: caret, clientLevel: 0,
+                       target: .trial(editor), settings: settings, prediction: true,
+                       onHover: { hoveredSlots.append($0) }) { pickedSlots.append($0) }
+            panel.contentView?.layoutSubtreeIfNeeded()
+            CATransaction.flush()
+            guard let last = row.arrangedSubviews.last as? NSButton else { preconditionFailure("未显示预测词") }
+            panel.sendEvent(movement(at: last))
+            precondition(dots.isHidden && dots.animation(forKey: "signal") == nil, "预测标签不能残留点阵动效")
+            precondition(last.isAccessibilitySelected() && hoveredSlots.last == 3 && pickedSlots == [1],
+                         "新预测不能继承上一轮候选的裁剪范围，最右侧的词应立即可悬停")
+            panel.dismiss()
+            let gridWords = ["你好", "你还", "你很", "霓虹", "拟合", "你会", "你画", "你和"]
+            func gridPage(at anchor: NSRect, expanded: Bool) {
+                panel.show(words: gridWords.prefix(expanded ? gridWords.count : 2), at: anchor, clientLevel: 0,
+                           target: .trial(editor), settings: settings, expandedColumns: expanded ? 2 : nil) { _ in }
+                panel.contentView?.layoutSubtreeIfNeeded()
+            }
+            gridPage(at: caret, expanded: false)
+            gridPage(at: caret, expanded: true)
+            if !CandidateMotion.reduceMotion && panel.frame.maxY < caret.minY {
+                let expansion = root.animation(forKey: "expand-bounds")
+                gridPage(at: caret, expanded: true)
+                precondition(expansion != nil && expansion === root.animation(forKey: "expand-bounds"),
+                             "相同的候选网格刷新不能打断展开")
+                RunLoop.main.run(until: Date().addingTimeInterval(0.26))
+                gridPage(at: caret, expanded: false)
+                precondition(root.sublayers?.contains { $0.name == "folding-rows" } == true, "折叠时其余行应平滑退出")
+                gridPage(at: caret, expanded: true)
+                precondition(root.sublayers?.contains { $0.name == "folding-rows" } == false, "重新展开不能残留旧行")
+            }
+            panel.dismiss()
+            let low = NSRect(x: caret.minX, y: visible.minY + 55, width: 1, height: 20)
+            gridPage(at: low, expanded: false)
+            gridPage(at: low, expanded: true)
+            precondition(panel.frame.minY >= low.maxY && root.animation(forKey: "expand-bounds") == nil,
+                         "光标下方空间不足时应直接显示首行，不能从网格末尾开始")
+            gridPage(at: low, expanded: false)
+            precondition(panel.frame.maxY <= low.minY, "收起不能让窗口扫过光标")
+            panel.dismiss()
+            testCaretTracking(panel, at: caret, editor: editor, settings: settings)
+            refresh(["转换", "润色", "解释", "翻译"], .actionMenu)
+            precondition(!glass.isHidden && !panel.isKeyWindow)
+            refresh(["取消"], .waiting(action: "解释"), detail: "正在解释…")
+            refresh(["复制解释", "关闭"], .explanation, detail: String(repeating: "这是一个较长的解释段落。", count: 80))
+            guard let scroll = stack.arrangedSubviews.compactMap({ $0 as? NSScrollView }).first(where: { $0.documentView is NSTextView }),
+                  let text = scroll.documentView as? NSTextView else { preconditionFailure("缺少动作结果正文") }
+            precondition(!glass.isHidden && text.frame.width <= scroll.contentSize.width + 1 &&
+                         scroll.contentView.bounds.minX == 0, "等待框切换长解释时不应二次加宽或水平截断")
+            panel.dismiss()
+        }
         type(kVK_ANSI_N, "n")
         type(kVK_Escape, "\u{1b}")
         precondition(!editor.hasMarkedText() && editor.string == "你好", "取消未删除组合")
@@ -642,11 +852,16 @@ enum TrialCheck {
                      buttons[1].toolTip == initialWords[1] && buttons[1].isAccessibilitySelected())
         let firstRect = buttons[0].convert(buttons[0].bounds, to: nil)
         let nextRow = buttons[cols].convert(buttons[cols].bounds, to: nil)
-        precondition(nextRow.maxY <= firstRect.minY + 1, "第二行应在首行下方")
+        precondition(nextRow.maxY <= firstRect.minY - 6, "展开候选行之间应保留至少 6 pt 间距")
         type(kVK_DownArrow, "\u{f701}")
         precondition(panel.selectedSlot == cols + 1)
+        let gridPill = buttons[0].superview?.layer?.sublayers?.first { $0.name == "candidate-selection" }
+        if !CandidateMotion.reduceMotion {
+            precondition(gridPill?.animation(forKey: "pill-bounce") != nil, "跨行时应有选中块回弹")
+        }
         type(kVK_LeftArrow, "\u{f702}")
         precondition(panel.selectedSlot == cols)
+        precondition(gridPill?.animation(forKey: "pill-bounce") == nil, "同一行切换应停止跨行回弹")
         type(kVK_UpArrow, "\u{f700}")
         precondition(panel.selectedSlot == 0)
         type(kVK_RightArrow, "\u{f703}")
@@ -657,11 +872,31 @@ enum TrialCheck {
                      !activeRow[1].title.hasPrefix("2"), "展开后按 = 应向下一行并移动编号")
         let numberedWord = activeRow[cols].toolTip!
         type(kVK_ANSI_1, "1")
-        precondition(editor.string == beforeArrows + numberedWord && !editor.hasMarkedText() && !panel.isVisible,
-                     "数字键应直接选中高亮所在行的对应候选")
+        precondition(editor.string == beforeArrows + numberedWord && !editor.hasMarkedText() && !panel.isPresenting,
+                     "数字键应直接选中当前行的对应候选")
 
         letters("shi")
         precondition(!row.isHidden && panel.selectedSlot == 0, "新一轮组字应恢复单行")
+        func toggleGrid(_ label: String) {
+            guard let root = panel.contentView,
+                  let button = root.subviews.compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityLabel() == label }) else {
+                preconditionFailure("缺少「\(label)」，面板控件为 \(panel.contentView?.subviews.map { $0.accessibilityLabel() ?? "-" } ?? [])")
+            }
+            let center = NSPoint(x: button.frame.midX, y: button.frame.midY)
+            precondition(root.hitTest(center) === button && !panel.isKeyWindow)
+            button.performClick(nil)
+            root.layoutSubtreeIfNeeded()
+        }
+        let beforeToggle = editor.string
+        toggleGrid("展开候选")
+        precondition(row.isHidden && gridButtons().count > panel.columnCount)
+        type(kVK_DownArrow, "\u{f701}")
+        let selected = gridButtons()[panel.columnCount].toolTip!
+        toggleGrid("收起候选")
+        precondition(!row.isHidden && visibleWords().first == selected && panel.selectedSlot == 0)
+        precondition(editor.string == beforeToggle && editor.hasMarkedText() && !panel.isKeyWindow,
+                     "点击展开和收起必须保留组字、选中项和输入焦点")
+        type(kVK_ANSI_Minus, "-")
         type(kVK_ANSI_Equal, "=")
         panel.contentView?.layoutSubtreeIfNeeded()
         let secondRowButton = gridButtons()[panel.columnCount]
@@ -793,6 +1028,197 @@ enum TrialCheck {
         print("试打窗口已验证分词、展开候选后的导航和上屏、局部改词、取消、混输与自定义快捷键。热输入 \(deltas.count) 次，从分发按键到同步更新候选窗 p95 为 \(String(format: "%.2f", p95)) 毫秒。")
     }
 
+    static func checkFlatLayers(_ root: CALayer, _ glass: CALayer, _ content: CALayer, _ pill: CALayer) {
+        for layer in [root, glass, content] {
+            precondition(CATransform3DIsIdentity(layer.transform) && CATransform3DIsIdentity(layer.sublayerTransform),
+                         "窗口、玻璃和文字不得随指针倾斜或产生视差")
+            // Opening can animate a vertical offset while its final transform is already identity.
+            for key in layer.animationKeys() ?? [] {
+                guard let path = (layer.animation(forKey: key) as? CAPropertyAnimation)?.keyPath else { continue }
+                precondition(path != "transform" && !path.hasPrefix("transform.rotation") && !path.hasPrefix("sublayerTransform"),
+                             "弹出和伸缩动画不得改变面板角度或移动文字图层")
+            }
+        }
+        let pose = pill.transform
+        precondition(CATransform3DIsAffine(pose) && pose.m12 == 0 && pose.m21 == 0 && pose.m41 == 0 &&
+                     pose.m11 == pose.m22 && pose.m11 > 0, "选中块只允许等比缩放和上下移动")
+    }
+
+    static func testCaretTracking(_ panel: CandidateWindow, at caret: NSRect,
+                                  editor: NSTextView, settings: ShortcutSettings) {
+        func show(_ x: CGFloat, _ y: CGFloat = 0, count: Int = 2, client: NSTextView? = nil) {
+            panel.show(words: Array(repeating: "世界", count: count)[...], at: caret.offsetBy(dx: x, dy: y),
+                       clientLevel: 0, target: .trial(client ?? editor), settings: settings) { _ in }
+            CATransaction.flush()
+        }
+        defer { panel.dismiss() }
+        show(0, count: 6)
+        let start = panel.frame.minX
+        show(16)
+        if CandidateMotion.reduceMotion {
+            precondition(panel.frame.minX == start + 16)
+        } else {
+            precondition(panel.frame.minX == start, "输入下一个字母时，候选条不应立即跳到光标")
+        }
+        // The shrink completion must not put the window back at the first
+        // target after another identical-width list moved the caret.
+        show(32.75)
+        show(32.75)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.32))
+        precondition(panel.frame.minX == start + 33, "候选条收窄后应保持在最新光标位置，实际为 \(panel.frame)，应为 \(start + 33)，可见 \(panel.isVisible)")
+        show(32.75)
+        precondition(panel.frame.minX == start + 33, "相同的非整数光标位置不应产生抖动")
+        show(48)
+        show(8, -24)
+        precondition(panel.frame.minX == start + 8, "换行时不应从上一行滑过来")
+        let other = NSTextView()
+        show(24, -24, client: other)
+        precondition(panel.frame.minX == start + 24, "换输入框时不应继续跟随旧光标")
+    }
+
+    static func testCandidateDepth() {
+        // Forward changes carry the velocity already on screen. Reversals stop
+        // at the visible edge, and neither direction passes the requested width.
+        let growth = CandidateMotion.Resize(from: 200, to: 350, at: 0, velocity: 0)
+        let mid = growth.sample(at: 0.075)
+        let next = CandidateMotion.Resize(from: mid.width, to: 470, at: 0.075, velocity: mid.velocity)
+        let shrink = CandidateMotion.Resize(from: mid.width, to: 125, at: 0.075, velocity: mid.velocity)
+        precondition(abs(next.sample(at: 0.075).velocity - mid.velocity) < 0.01)
+        precondition(shrink.sample(at: 0.075).velocity == 0)
+        let step = CandidateMotion.Selection(from: .zero, to: CGPoint(x: 64, y: 0), at: 0, previous: nil)
+        let halfway = step.motion.sample(at: 0.05)
+        let current = CGPoint(x: halfway.width, y: 0)
+        let forward = CandidateMotion.Selection(from: current, to: CGPoint(x: 128, y: 0), at: 0.05, previous: step)
+        let back = CandidateMotion.Selection(from: current, to: .zero, at: 0.05, previous: step)
+        precondition(abs(forward.motion.sample(at: 0.05).velocity - halfway.velocity) < 0.01)
+        precondition(back.motion.sample(at: 0.05).velocity == 0)
+        let typing = CandidateMotion.Resize(following: 100, to: 112, at: 0, previous: nil)
+        let partial = typing.sample(at: 0.04)
+        let more = CandidateMotion.Resize(following: partial.width, to: 124, at: 0.04, previous: typing)
+        let erase = CandidateMotion.Resize(following: partial.width, to: 100, at: 0.04, previous: typing)
+        precondition(abs(more.sample(at: 0.04).velocity - partial.velocity) < 0.01)
+        precondition(erase.sample(at: 0.04).velocity == 0)
+        for resize in [growth, next, shrink, step.motion, forward.motion, back.motion, typing, more, erase] {
+            var width = resize.start
+            for i in 0...60 {
+                let current = resize.sample(at: resize.time + Double(i) / 240).width
+                precondition(resize.end > resize.start ? current >= width : current <= width)
+                width = current
+            }
+            precondition(abs(width - resize.end) < 0.01)
+        }
+
+        let depth = CandidateDepth()
+        let backing = CALayer()
+        backing.bounds.size = CGSize(width: 360, height: 38)
+        depth.install(on: backing)
+        backing.addSublayer(depth.row)
+        depth.row.frame = CGRect(x: 10, y: 5, width: 60, height: 28)
+        depth.select(depth.row)
+        let content = CALayer()
+        content.contentsScale = 2
+        depth.content = content
+        depth.configure(enabled: true, reduceMotion: false)
+        depth.updateColors(appearance: NSAppearance(named: .darkAqua)!, flipped: false)
+        let restingShadow = depth.row.shadowOpacity
+        depth.layout(CGSize(width: 250, height: 38), flipped: false)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        depth.layoutFace(of: depth.row, fromWidth: 90)
+        CATransaction.commit()
+        let face = depth.row.sublayers!.first { $0.name == "candidate-key-face" }!
+        let sheen = face.sublayers!.first { $0.name == "candidate-key-sheen" }!
+        precondition(face.frame.minY > 0 && face.frame.maxY == depth.row.bounds.height &&
+                     face.animation(forKey: "face-width") != nil, "选中块需要留出底边，并同步变宽")
+        let glass = backing.sublayers!.first { $0.name == "candidate-glass" }!
+        let reflection = glass.sublayers!.first { $0.name == "candidate-reflection" }!
+        let point = CGPoint(x: 30, y: 20)
+        depth.follow(point, overSelection: true)
+        checkFlatLayers(backing, glass, content, depth.row)
+        precondition(reflection.position == point && reflection.opacity == 1)
+        precondition(sheen.opacity == 1 && face.masksToBounds && face.bounds.contains(sheen.position),
+                     "悬停光泽应限制在选中块内")
+        let beam = glass.sublayers!.first { $0.name == "candidate-progress" }!
+        let rail = depth.row.sublayers!.first { $0.name == "candidate-light-rail" }!
+        precondition(rail.bounds.width == depth.row.bounds.width && rail.animation(forKey: "rail-width") != nil)
+        depth.setProcessing(true)
+        let sweep = beam.animation(forKey: "sweep")
+        depth.setProcessing(true)
+        precondition(sweep != nil && sweep === beam.animation(forKey: "sweep"), "刷新候选不应重启整句建议光束")
+        depth.setProcessing(false, fade: true)
+        precondition(beam.animation(forKey: "sweep") == nil && beam.animation(forKey: "fade") != nil && beam.opacity == 0)
+        depth.setProcessing(false)
+        precondition(beam.animationKeys()?.isEmpty != false, "关闭时应移除光束动画")
+        let previousX = sheen.position.x
+        depth.follow(CGPoint(x: 45, y: 20), overSelection: true)
+        precondition(sheen.position.x > previousX, "选中块上的局部光泽应跟随指针")
+        depth.follow(point, overSelection: true)
+        precondition(depth.row.transform.m11 > 1 && depth.row.transform.m42 > 0)
+        depth.configure(enabled: true, reduceMotion: false, keepPointer: true)
+        precondition(reflection.position == point && reflection.opacity == 1, "连续听写更新应保留指针高光")
+        let other = CGPoint(x: 225, y: 8)
+        depth.follow(other, overSelection: false)
+        checkFlatLayers(backing, glass, content, depth.row)
+        precondition(reflection.position == other && reflection.opacity == 1 && sheen.opacity == 0 &&
+                     CATransform3DIsIdentity(depth.row.transform),
+                     "高光应跟随指针，移开选中项时应还原选中块")
+        depth.follow(CGPoint(x: 295, y: 20), overSelection: false)
+        precondition(CATransform3DIsIdentity(glass.transform) && reflection.opacity == 0, "透明余量不应响应鼠标")
+        depth.follow(point, overSelection: true, pressed: true)
+        checkFlatLayers(backing, glass, content, depth.row)
+        precondition(depth.row.transform.m11 < 1 && depth.row.transform.m42 < 0 && depth.row.shadowOpacity < 0.5)
+        depth.release()
+        precondition(depth.row.shadowOpacity == restingShadow, "松开后选中词的阴影应恢复初始深度")
+        precondition(CATransform3DIsIdentity(depth.row.transform) && reflection.opacity == 0, "拖出松手不应残留按压效果")
+        depth.follow(point, overSelection: true)
+        depth.setProcessing(true)
+        depth.motionChanged(reduceMotion: true)
+        precondition(beam.animationKeys()?.isEmpty != false && beam.opacity == 1 && rail.animationKeys()?.isEmpty != false,
+                     "减少动态效果应保留静态进度提示")
+        depth.setProcessing(false)
+        depth.follow(point, overSelection: true)
+        checkFlatLayers(backing, glass, content, depth.row)
+        precondition(CATransform3DIsIdentity(depth.row.transform) && reflection.opacity == 0 && sheen.opacity == 0,
+                     "减少动态效果应即时停止跟随")
+        precondition(depth.row.animation(forKey: "transform") == nil && face.animation(forKey: "face-width") == nil)
+        checkSkinMotion()
+    }
+
+    static func checkSkinMotion() {
+        let original = CandidateTheme.current
+        defer { CandidateTheme.current = original }
+        let backing = CALayer()
+        let depth = CandidateDepth()
+        depth.install(on: backing)
+        let glass = backing.sublayers!.first { $0.name == "candidate-glass" }!
+        let trim = glass.sublayers!.first { $0.name == "candidate-trim" } as! CAReplicatorLayer
+        for (pill, flipped) in [(depth.row, false), (depth.grid, true)] {
+            depth.select(pill)
+            for appearance in [NSAppearance.Name.darkAqua, .aqua] {
+                for theme in CandidateTheme.allCases {
+                    CandidateTheme.current = theme
+                    depth.updateColors(appearance: NSAppearance(named: appearance)!, flipped: flipped)
+                    depth.motionChanged(reduceMotion: false)
+                    depth.layout(CGSize(width: 413, height: 42), flipped: flipped)
+                    precondition(trim.isHidden == (appearance == .aqua || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast))
+                    precondition(trim.bounds.width * CGFloat(trim.instanceCount) >= glass.bounds.width && trim.bounds.height <= 7)
+                    pill.bounds.size = CGSize(width: 74, height: 30)
+                    depth.layoutFace(of: pill, fromWidth: 46)
+                    depth.illuminateSelection(towardRight: !flipped)
+                    let rail = pill.sublayers!.first { $0.animation(forKey: "rail-glow") != nil }!
+                    precondition(rail.animation(forKey: "rail-width") != nil)
+                    if theme == .ice {
+                        precondition(abs(rail.frame.midY - (flipped ? pill.bounds.height : 0)) < 1)
+                        precondition((rail.shadowOpacity > 0) == (appearance == .darkAqua))
+                    }
+                    depth.motionChanged(reduceMotion: true)
+                    depth.illuminateSelection(towardRight: flipped)
+                    precondition(rail.animationKeys()?.isEmpty != false, "减少动态效果应立即停止皮肤动画")
+                }
+            }
+        }
+    }
+
     static func testEnglishAppendWithoutLength(database: URL) throws {
         let client = MockSystemClient()
         client.requiresExactReadsWithoutLength = true
@@ -867,7 +1293,8 @@ enum TrialCheck {
         let db = temp.appendingPathComponent("imk.sqlite3")
         let ai = AISettings(databaseURL: db)
         let engine = PinyinEngine(resources: resources, userDirectory: temp.appendingPathComponent("rime"), databaseURL: db)
-        let composition = PinyinComposition(engine: engine, settings: ShortcutSettings(databaseURL: db),
+        let shortcuts = ShortcutSettings(databaseURL: db)
+        let composition = PinyinComposition(engine: engine, settings: shortcuts,
                                             aiSettings: ai, service: AIService(settings: ai))
         defer { composition.reset() }
         let first = MockSystemClient(), second = MockSystemClient()
@@ -890,7 +1317,7 @@ enum TrialCheck {
         }
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         func panelViews() -> [NSView] {
-            guard let view = NSApp.windows.compactMap({ $0 as? CandidateWindow }).first(where: \.isVisible)?.contentView
+            guard let view = NSApp.windows.compactMap({ $0 as? CandidateWindow }).first(where: \.isPresenting)?.contentView
             else { return [] }
             return descendants(view).filter { !$0.isHiddenOrHasHiddenAncestor }
         }
@@ -952,6 +1379,21 @@ enum TrialCheck {
             try await waitFor("无应用标识时数字未接受预测") { first.text == "明天" + chosen }
         }
         first.staleMarkedOrigin = nil
+        // After inserting text some clients still report the caret at the end of the preedit.
+        for delay in [4, 12, 30] {
+            first.selectionDelay = .milliseconds(delay)
+            try await showPrediction()
+            precondition(first.selectedRange() == NSRange(location: 2, length: 0),
+                         "宿主延迟 \(delay) 毫秒时，预测应等待上屏后的光标位置")
+        }
+        commitWord()
+        try await Task.sleep(for: .milliseconds(3))
+        first.bundleID = "invalid.aime.mock.inactive"
+        try await Task.sleep(for: .milliseconds(150))
+        precondition(panelViews().isEmpty && !send(first, kVK_ANSI_1, "1") && first.text == "明天",
+                     "等待上屏后的光标位置时失去焦点，不能再显示或接受预测")
+        first.bundleID = ""
+        first.selectionDelay = .zero
         for (code, text, flags) in [(kVK_Tab, "\t", NSEvent.ModifierFlags()), (kVK_ANSI_S, "s", .command),
                                     (kVK_ANSI_1, "¡", .option), (kVK_ANSI_1, "1", [.option, .command])] {
             try await showPrediction()
@@ -974,15 +1416,118 @@ enum TrialCheck {
         // IMK can return NSNotFound for both fields once the host commits the word.
         try await showPrediction(unmarked: NSRange(location: NSNotFound, length: NSNotFound))
         let chosen = panelViews().compactMap { ($0 as? NSButton)?.toolTip }.first!
+        first.marked = NSRange(location: first.selection.location, length: 0)
         precondition(send(first, kVK_ANSI_1, "1"))
         try await waitFor("返回 IMK 回调后未上屏预测词") { first.text == "明天" + chosen }
+        func pageWords() -> [String] {
+            panelViews().compactMap { $0 as? NSButton }.filter { !$0.title.hasPrefix("后文纠错　") }.compactMap(\.toolTip)
+        }
+        enum Reentry { case selectionRead, placementRead, afterInsertion }
+        func checkReentry(_ point: Reentry) async throws {
+            try await showPrediction()
+            let word = pageWords().first!
+            let writes = first.insertions
+            precondition(send(first, kVK_ANSI_1, "1"))
+            let immediate = first.screenCaret != nil
+            precondition(first.text == (immediate ? "明天" + word : "明天"))
+            var nextWords = [String]()
+            let typeNext: () -> Void = {
+                precondition(send(first, kVK_ANSI_N, "n"))
+                nextWords = pageWords()
+            }
+            switch point {
+            case .selectionRead: first.onNextSelectionRead = typeNext
+            case .placementRead: first.onNextPlacementRead = typeNext
+            case .afterInsertion: first.afterNextInsertion = typeNext
+            }
+            try await waitFor("预测期间未触发重入按键 \(point)") { !nextWords.isEmpty }
+            // Allow any stale continuous prediction to finish its delayed reads.
+            try await Task.sleep(for: .milliseconds(90))
+            precondition(first.insertions == writes + 1 && first.text == "明天" + word + "n"
+                         && first.marked.length == 1 && pageWords() == nextWords,
+                         "重入的下一键已经组字，旧预测不应覆盖正文或候选窗 \(point)")
+        }
+        try await checkReentry(.selectionRead)
+        try await checkReentry(.afterInsertion)
+        // A new key can enter IMK before the deferred focus check for a numbered prediction.
+        // The chosen word must precede the new key, even when both callbacks run in one turn.
+        for (code, key, flags) in [(kVK_ANSI_N, "n", NSEvent.ModifierFlags()), (kVK_Space, " ", []),
+                                   (kVK_ANSI_2, "2", []), (kVK_ANSI_S, "s", .command)] {
+            try await showPrediction()
+            let choice = panelViews().compactMap { ($0 as? NSButton)?.toolTip }.first!
+            let writes = first.insertions
+            precondition(send(first, kVK_ANSI_1, "1") && first.text == "明天")
+            let handled = send(first, code, key, flags)
+            let composing = code == kVK_ANSI_N
+            precondition(handled == composing, "预测改变了下一键的处理方式")
+            try await Task.sleep(for: .milliseconds(30))
+            precondition(first.text == "明天" + choice + (composing ? "n" : "") && first.insertions == writes + 1,
+                         "连按时漏掉预测、重复上屏或吞掉了下一键")
+        }
+        try await showPrediction()
+        precondition(send(first, kVK_ANSI_1, "1"))
+        first.selection.location = 0
+        precondition(!send(first, kVK_Space, " ") && first.text == "明天", "移动光标后仍上屏了预测")
+        try await showPrediction()
+        precondition(send(first, kVK_ANSI_1, "1"))
+        first.reset("今天")
+        precondition(!send(first, kVK_Space, " ") && first.text == "今天", "相同光标位置的其他文档误收预测")
+        try await showPrediction()
+        precondition(send(first, kVK_ANSI_1, "1"))
+        second.reset(first.text)
+        precondition(!send(second, kVK_Space, " "))
+        try await Task.sleep(for: .milliseconds(30))
+        precondition(first.text == "明天" && second.text == "明天", "切换客户端后仍上屏了预测")
         let field = AXUIElementCreateApplication(1001)
         let timeout = CompositionTarget.FocusedElementLookup.unavailable(.cannotComplete)
+        var focusReads = 0
+        let recovered = await CompositionTarget.postCommitFocus {
+            focusReads += 1
+            return focusReads < 3 ? timeout : .element(field)
+        }
+        precondition(focusReads == 3 && recovered.matches(field, allowTransientTimeout: false),
+                     "上屏后宿主短暂阻塞时应重试焦点查询")
+        focusReads = 0
+        let missing = await CompositionTarget.postCommitFocus {
+            focusReads += 1
+            return .unavailable(.noValue)
+        }
+        precondition(focusReads == 1 && !missing.matches(field), "明确失焦不能改用之后的输入框")
+        focusReads = 0
+        let blocked = await CompositionTarget.postCommitFocus {
+            focusReads += 1
+            return timeout
+        }
+        precondition(focusReads == 3 && !blocked.matches(field, allowTransientTimeout: false),
+                     "持续超时不能无限重试或当作焦点已确认")
         precondition(timeout.matches(field, allowTransientTimeout: true))
         precondition(!timeout.matches(field, allowTransientTimeout: false))
         precondition(!CompositionTarget.FocusedElementLookup.element(AXUIElementCreateApplication(1002)).matches(field))
-        // A terminal may have no readable document or logical offsets, only a screen caret.
+        // A readable caret offset does not imply that the host can return the preceding text.
         first.screenCaret = NSRect(x: 80, y: 100, width: 1, height: 18)
+        first.reportsOffsetsWithScreenCaret = true
+        try await showPrediction()
+        let offsetChoice = panelViews().compactMap { ($0 as? NSButton)?.toolTip }.first!
+        precondition(first.selectedRange() == NSRange(location: 2, length: 0))
+        precondition(send(first, kVK_ANSI_1, "1") && first.text == "明天", "有逻辑光标时仍应在回调后复核焦点")
+        try await waitFor("无法读取前文时应根据本次上屏内容预测并允许数字选词") { first.text == "明天" + offsetChoice }
+        for selection in [NSRange(location: 1, length: 0), NSRange(location: 0, length: 2)] {
+            try await showPrediction()
+            first.selection = selection
+            precondition(!send(first, kVK_ANSI_1, "1") && first.text == "明天" && panelViews().isEmpty,
+                         "无法读取前文时，屏幕坐标未变也应识别光标或选区变化")
+        }
+        try await showPrediction()
+        first.screenCaret?.origin.y += 20
+        precondition(!send(first, kVK_ANSI_1, "1") && first.text == "明天" && panelViews().isEmpty,
+                     "无法读取前文时，文档偏移未变也应识别屏幕光标变化")
+        try await showPrediction()
+        precondition(send(first, kVK_ANSI_1, "1"))
+        first.screenCaret?.origin.x += 10
+        try await Task.sleep(for: .milliseconds(80))
+        precondition(first.text == "明天" && panelViews().isEmpty, "数字选词回调后屏幕光标变化，不能写入预测或数字")
+        // A terminal may have no readable document or logical offsets, only a screen caret.
+        first.reportsOffsetsWithScreenCaret = false
         try await showPrediction()
         precondition(!send(first, kVK_Space, " ") && first.text == "明天" && panelViews().isEmpty,
                      "只有屏幕光标时应透传空格")
@@ -994,10 +1539,20 @@ enum TrialCheck {
         first.screenCaret?.origin.x += 10
         precondition(!send(first, kVK_ANSI_1, "1") && first.text == "明天" + suggestion && panelViews().isEmpty,
                      "屏幕光标改变后误收了预测按键")
+        try await showPrediction()
+        first.screenCaret?.origin.x += 1
+        precondition(!send(first, kVK_ANSI_1, "1") && first.text == "明天", "光标轻微漂移也不能确认预测")
+        try await showPrediction()
+        first.screenCaret?.origin.x += 1
+        precondition(send(first, kVK_Escape, "\u{1b}"), "预测可见时轻微光标漂移不应让 Esc 透传")
+        try await waitFor("关闭预测后不应留下临时组字或改动正文") {
+            panelViews().isEmpty && first.marked.length == 0 && first.text == "明天"
+        }
+        try await checkReentry(.selectionRead)
+        try await checkReentry(.placementRead)
         try store.setPredictionCount(20)
         try store.setCandidatePageSize(9)
         try await showPrediction()
-        func pageWords() -> [String] { panelViews().compactMap { ($0 as? NSButton)?.toolTip } }
         let predicted = await OfflineInput.shared.predictions(resources: resources, context: "明天", limit: 20)
         // 20 is a limit: weak words are dropped instead of padding the list.
         precondition(predicted.count > 9 && predicted.count <= 20 && pageWords() == Array(predicted.prefix(9)),
@@ -1008,7 +1563,7 @@ enum TrialCheck {
             + [(kVK_ANSI_Minus, "-", backRow)]
         for (key, symbol, start) in steps {
             precondition(send(first, key, symbol))
-            try await waitFor("导航后残留了临时组字或高亮行错误") {
+            try await waitFor("导航后残留了临时组字或选中词错误") {
                 let buttons = panelViews().compactMap { $0 as? NSButton }
                 return first.text == "明天" && first.marked.length == 0 && pageWords() == predicted &&
                     buttons.first(where: { $0.isAccessibilitySelected() })?.toolTip == predicted[start]
@@ -1024,7 +1579,101 @@ enum TrialCheck {
         commitWord()
         try await Task.sleep(for: .milliseconds(120))
         precondition(panelViews().isEmpty && !send(first, kVK_Space, " "), "没有文本和光标位置时不应拦截空格")
-        print("模拟 IMK 通过跨客户端切换、光标移动、整句失效、过期起点、无应用标识及仅提供屏幕光标的预测检查。")
+        print("模拟 IMK 通过跨客户端切换、数字选词连按、光标延迟与移动、整句失效、过期起点、无应用标识及无前文的预测检查。")
+
+        first.screenCaret = nil
+        try store.setPredictionEnabled(false)
+        try store.setNeuralRerankEnabled(false)
+        try store.setOfflineCorrectionEnabled(false)
+        let saved = try ai.configuration()
+        var off = saved
+        off.sentenceMode = .off
+        try ai.save(off, replacing: saved, keys: [:])
+        func append(_ spelling: String, explicit: Bool = false) {
+            for c in spelling {
+                precondition(send(first, letterKeys[Int(c.asciiValue! - 97)], String(c)))
+            }
+            precondition(explicit ? send(first, kVK_ANSI_1, "1") : send(first, kVK_Space, " "))
+        }
+        func startCorrection(explicit: Bool = false, next: String = "jiaman") {
+            composition.reset()
+            first.reset("🧪（）", caret: 3)
+            append("bangwoba")
+            append("youxiang", explicit: explicit)
+            precondition(first.text == "🧪（帮我把邮箱）", "首选词异常 \(first.text)")
+            append(next)
+        }
+        func correctionButton(_ key: String = "Tab") -> NSButton? {
+            panelViews().compactMap { $0 as? NSButton }.first {
+                $0.title == "后文纠错　邮箱 → 油箱　[\(key)]" && !$0.isAccessibilitySelected()
+            }
+        }
+        func showCorrection(_ key: String = "Tab") async throws {
+            startCorrection()
+            try await waitFor("未显示后文纠错：\(first.text)") { correctionButton(key) != nil }
+            precondition(first.text == "🧪（帮我把邮箱加满）", "按键确认前不得改动原文")
+        }
+        try await showCorrection()
+        let caret = first.selection, inserts = first.insertions
+        precondition(send(first, kVK_Tab, "\t"))
+        try await waitFor("后文纠错未替换或重复插入") { first.text == "🧪（帮我把油箱加满）" && panelViews().isEmpty }
+        precondition(first.selection == caret && first.insertions == inserts + 1, "必须一次替换并保持句尾光标")
+        try await showCorrection()
+        precondition(send(first, kVK_Escape, "\u{1b}") && panelViews().isEmpty && first.text.contains("邮箱"))
+        try await showCorrection()
+        first.selection.location -= 1
+        precondition(!send(first, kVK_Tab, "\t") && first.text.contains("邮箱"))
+        try await showCorrection()
+        second.reset(first.text, caret: first.selection.location)
+        precondition(!send(second, kVK_Tab, "\t") && second.text.contains("邮箱"))
+        try await showCorrection()
+        mockSecureInput.withLock { $0 = true }
+        precondition(!send(first, kVK_Tab, "\t") && first.text.contains("邮箱") && panelViews().isEmpty)
+        mockSecureInput.withLock { $0 = false }
+        try await showCorrection()
+        precondition(send(first, kVK_Tab, "\t"))
+        first.text = "🧪（帮我把邮箱清空）"
+        try await Task.sleep(for: .milliseconds(100))
+        precondition(first.text == "🧪（帮我把邮箱清空）", "原文改变后发生迟到写回")
+        startCorrection(explicit: true)
+        try await Task.sleep(for: .milliseconds(160))
+        precondition(panelViews().isEmpty && !send(first, kVK_Tab, "\t"), "不能建议修改数字键明确选定的词")
+        startCorrection(next: "dizhi")
+        try await Task.sleep(for: .milliseconds(160))
+        precondition(first.text.contains("邮箱地址") && panelViews().isEmpty, "邮箱地址不应被纠正")
+        try await showCorrection()
+        try store.setFollowupCorrectionEnabled(false)
+        precondition(!send(first, kVK_Tab, "\t") && first.text.contains("邮箱"))
+        startCorrection()
+        try await Task.sleep(for: .milliseconds(160))
+        precondition(panelViews().isEmpty && !send(first, kVK_Tab, "\t"), "关闭后文纠错后不应再拦截 Tab")
+        try store.setFollowupCorrectionEnabled(true)
+        try store.setPredictionEnabled(true)
+        try store.clearPredictionHabits()
+        try shortcuts.set(ShortcutKey(kVK_Tab, "Tab", modifiers: .option), for: .acceptSuggestion)
+        for _ in 0..<2 {
+            try await showCorrection("⌥Tab")
+            precondition(!pageWords().isEmpty, "纠错建议不应挤掉上屏预测")
+            precondition(send(first, kVK_Tab, "\t", .option))
+            try await waitFor("后文纠错未遵守自定义快捷键") { first.text.contains("油箱加满") && panelViews().isEmpty }
+        }
+        let former = try store.predictionHabits(after: "邮箱", limit: 5)
+        let corrected = try store.predictionHabits(after: "油箱", limit: 5)
+        let preceding = try store.predictionHabits(after: "帮我把", limit: 5)
+        precondition(former.isEmpty && corrected == ["加满"] && preceding == ["油箱"], "预测记住了已纠正的搭配")
+        try await showCorrection("⌥Tab")
+        let words = pageWords()
+        precondition(!correctionButton("⌥Tab")!.isAccessibilitySelected(), "不应同时高亮纠错和预测")
+        precondition(send(first, kVK_ANSI_Equal, "="))
+        guard let button = correctionButton("⌥Tab") else { preconditionFailure("展开预测后丢失纠错") }
+        precondition(pageWords().starts(with: words) && button.frame.height == button.intrinsicContentSize.height)
+        button.performClick(nil)
+        try await waitFor("点击后文纠错未生效") { first.text.contains("油箱加满") && panelViews().isEmpty }
+        try await showCorrection("⌥Tab")
+        let next = pageWords()[0]
+        precondition(send(first, kVK_ANSI_1, "1"))
+        try await waitFor("纠错同时出现时数字仍应选择预测") { first.text.contains("邮箱加满" + next) }
+        print("模拟 IMK 通过后文纠错、明确选词保护、原文与焦点核验、自定义快捷键及预测共存检查。")
     }
 
     static func testSystemBracketSelection(engine: PinyinEngine, settings: ShortcutSettings, ai: AISettings) throws {

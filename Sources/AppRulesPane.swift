@@ -16,6 +16,7 @@ final class AppRulesPane: NSView {
     private let status = SettingsLayout.caption("")
     private let defaultMode = NSPopUpButton(frame: .zero, pullsDown: false)
     private let list = NSStackView()
+    private let emptyState = NSStackView()
     private let applicationPage = NSView()
     private lazy var add = NSButton(title: "添加应用…", target: self, action: #selector(chooseApplication))
     private lazy var browserButton = NSButton(title: "浏览器规则…", target: self, action: #selector(showBrowserRules))
@@ -44,7 +45,7 @@ final class AppRulesPane: NSView {
         browserButton.bezelStyle = .rounded
         let browserRow = SettingsLayout.row(
             title: "浏览器规则",
-            subtitle: "在 Chrome、Safari 里，可以让地址栏或指定网站（如 GitHub）默认用英文。",
+            subtitle: "在兼容的浏览器中，可为地址栏或指定网站（如 GitHub）设置默认输入模式。",
             control: browserButton
         )
         SettingsLayout.group("全局与浏览器", symbol: "globe", tint: .systemGreen, in: column, rows: [defaultRow, browserRow])
@@ -80,6 +81,27 @@ final class AppRulesPane: NSView {
         ])
 
         let (_, appsBox) = SettingsLayout.group("按应用例外", symbol: "macwindow.on.rectangle", tint: .systemBlue, in: column, rows: [scroll], separated: false, trailing: add, spacingAfter: 8)
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: "macwindow.on.rectangle", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 32, weight: .regular))
+        icon.contentTintColor = .secondaryLabelColor
+        let heading = SettingsLayout.heading("还没有添加应用例外")
+        let hint = SettingsLayout.caption("点「添加应用…」，为常用应用单独选择中文或英文。")
+        emptyState.orientation = .vertical
+        emptyState.alignment = .centerX
+        emptyState.spacing = 7
+        emptyState.addArrangedSubview(icon)
+        emptyState.addArrangedSubview(heading)
+        emptyState.addArrangedSubview(hint)
+        emptyState.setCustomSpacing(12, after: icon)
+        emptyState.translatesAutoresizingMaskIntoConstraints = false
+        emptyState.isHidden = true
+        appsBox.contentView?.addSubview(emptyState)
+        NSLayoutConstraint.activate([
+            emptyState.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
+            emptyState.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
+            emptyState.widthAnchor.constraint(lessThanOrEqualTo: scroll.widthAnchor)
+        ])
         appsBox.setContentHuggingPriority(.defaultLow, for: .vertical)
         column.addArrangedSubview(status)
         column.bottomAnchor.constraint(equalTo: applicationPage.bottomAnchor, constant: -16).isActive = true
@@ -122,18 +144,7 @@ final class AppRulesPane: NSView {
         browserPage?.reload()
         defaultMode.isEnabled = store != nil
         for row in list.arrangedSubviews { list.removeArrangedSubview(row); row.removeFromSuperview() }
-        if rules.isEmpty {
-            let icon = SettingsLayout.statusBadge(symbol: "macwindow.on.rectangle", tint: .tertiaryLabelColor)
-            let empty = SettingsLayout.caption("暂无应用例外，点击右上角「添加应用…」可为指定 App 设定默认中英文模式。")
-            empty.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            let emptyRow = NSStackView(views: [icon, empty])
-            emptyRow.alignment = .centerY
-            emptyRow.spacing = 8
-            emptyRow.edgeInsets = NSEdgeInsets(top: 8, left: 2, bottom: 8, right: 2)
-            list.addArrangedSubview(emptyRow)
-            emptyRow.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true
-            return
-        }
+        emptyState.isHidden = store == nil || !rules.isEmpty
         for (index, rule) in rules.enumerated() {
             if index > 0 {
                 let divider = SettingsLayout.hairline()

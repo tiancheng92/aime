@@ -77,10 +77,7 @@ def apply_rules(syllables: list[str], rules: list[str]) -> dict[str, set[str]]:
             updated = {} if op == "xform" else {s: set(o) for s, o in script.items()}
             for spelling, origins in script.items():
                 result = pattern.sub(replacement, spelling)
-                if op == "xform":
-                    if result:
-                        updated.setdefault(result, set()).update(origins)
-                elif result != spelling and result:
+                if result and (op == "xform" or result != spelling):
                     updated.setdefault(result, set()).update(origins)
             script = updated
         else:
@@ -103,8 +100,7 @@ def main() -> None:
 
     for layout, name in LAYOUTS:
         rules = algebra_block(algebra_text, name) + [r"erase/^.*\d.*$/"]
-        script = apply_rules(syllables, rules)
-        codes = {code: origins for code, origins in script.items()}
+        codes = apply_rules(syllables, rules)
         alphabet = BASE_ALPHABET + (";" if any(";" in code for code in codes) else "")
         bad = [code for code in codes if len(code) != 2 or any(ch not in alphabet for ch in code)]
         if bad:
@@ -117,7 +113,7 @@ def main() -> None:
         swaps = []
         for code in sorted(codes):
             swapped = code[::-1]
-            if code[0] != code[1] and swapped not in codes:
+            if swapped not in codes:
                 swaps.append((code, swapped))
         all_rules = rules + [f"derive/^{re.escape(a)}$/{b}/" for a, b in swaps]
 

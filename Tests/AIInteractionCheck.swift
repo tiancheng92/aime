@@ -206,12 +206,37 @@ private enum AIInteractionCheck {
     }
 
     static var panel: CandidateWindow? {
-        NSApp.windows.compactMap { $0 as? CandidateWindow }.first { $0.isVisible }
+        NSApp.windows.compactMap { $0 as? CandidateWindow }.first { $0.isPresenting }
     }
 
     static var detail: String {
         guard let content = panel?.contentView else { return "" }
         return descendants(content).compactMap { $0 as? NSTextView }.first?.string ?? ""
+    }
+
+    static func checkActionMenu(_ numbers: ClosedRange<Int>, rows: Int) async throws {
+        guard let panel, let view = panel.contentView else { throw CheckFailure("动作菜单未显示") }
+        view.layoutSubtreeIfNeeded()
+        let buttons = descendants(view).compactMap { $0 as? NSButton }.sorted { $0.tag < $1.tag }
+        try expect(buttons.count == numbers.count, "动作按钮数量不符或残留了旧按钮")
+        try expect(buttons.allSatisfy { view.bounds.contains(view.convert($0.bounds, from: $0)) },
+                   "菜单打开时所有动作按钮都应在窗口内")
+        let frames = buttons.map { view.convert($0.bounds, from: $0) }
+        try expect(Set(frames.map(\.midY)).count == rows, "动作菜单没有按内容宽度分行")
+        for (slot, number) in numbers.enumerated() {
+            let button = buttons[slot], frame = frames[slot]
+            try expect(button.tag == slot && button.accessibilityLabel()?.hasPrefix("\(number) ") == true,
+                       "动作分行后编号或槽位改变")
+            try expect(view.hitTest(NSPoint(x: frame.midX, y: frame.midY)) === button, "动作 \(number) 无法点击")
+        }
+        if rows > 1, let last = buttons.last {
+            let center = NSPoint(x: last.bounds.midX, y: last.bounds.midY)
+            let hover = NSEvent.mouseEvent(with: .mouseMoved, location: last.convert(center, to: nil), modifierFlags: [],
+                                           timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                                           context: nil, eventNumber: 1, clickCount: 0, pressure: 0)!
+            panel.sendEvent(hover)
+            try expect(last.isAccessibilitySelected() && panel.selectedSlot == last.tag, "第二行动作悬停选错按钮")
+        }
     }
 
     static func waitForConversion(after count: Int) async throws -> InteractionModel.Call {
@@ -781,6 +806,7 @@ private enum AIInteractionCheck {
                    chords(.explanation("说明")) == [enter.chord, escape.chord],
                    "各预览状态注册的按键不符")
         openMenu()
+        try await checkActionMenu(1...4, rows: 1)
         try expect(menuButton("1 转换") != nil && menuButton("4 翻译") != nil && InteractionModel.calls.count == beforeMenu,
                    "中文菜单编号错误，或打开菜单就发起请求")
         key(kVK_ANSI_1, "1")
@@ -789,14 +815,20 @@ private enum AIInteractionCheck {
         menuButton("1 转换")?.performClick(nil)
         try await wait("再次转换没有用原始拼音换词") { editor.string == "前。工时" }
         editor.setSelectedRange((editor.string as NSString).range(of: "工时"))
-        openMenu()
-        InteractionModel.holdNextReply()
-        key(kVK_ANSI_4, "4")
-        try await wait("翻译请求未到达模拟服务") { InteractionModel.isReplyHeld }
-        cancel()
-        InteractionModel.releaseReply()
-        try await Task.sleep(for: .milliseconds(300))
-        try expect(editor.string == "前。工时" && panel == nil, "取消翻译后仍然写回了译文")
+        for byClick in [false, true] {
+            openMenu()
+            InteractionModel.holdNextReply()
+            key(kVK_ANSI_4, "4")
+            try await wait("翻译请求未到达模拟服务") { InteractionModel.isReplyHeld }
+            if byClick {
+                try await wait("慢请求没有显示取消按钮") { menuButton("Esc 取消") != nil }
+                try expect(detail == "正在翻译…" && menuButton("关闭") == nil, "等待卡重复显示取消提示或关闭按钮")
+                menuButton("取消")?.performClick(nil)
+            } else { cancel() }
+            InteractionModel.releaseReply()
+            try await Task.sleep(for: .milliseconds(300))
+            try expect(editor.string == "前。工时" && panel == nil, "取消翻译后仍然写回了译文")
+        }
         openMenu()
         try await checkDelayedWrite("working hours", expectedDocument: "前。working hours", expectedRequests: 1) {
             key(kVK_ANSI_4, "4")
@@ -830,7 +862,33 @@ private enum AIInteractionCheck {
         openMenu()
         key(kVK_ANSI_2, "2")
         try await wait("替换模式未写回结果") { editor.string.hasPrefix("回复") }
+        var fullMenu = AIActionSettings()
+        for index in fullMenu.custom.indices {
+            fullMenu.setEnabled(.custom(index), true)
+            fullMenu.update(index) { $0.name = "自定义\(index)"; $0.prompt = "操作\(index) {{文本}}" }
+        }
+        try actionStore.save(fullMenu)
+        setText(customText, NSRange(location: 2, length: 0))
+        openMenu()
+        try await checkActionMenu(1...9, rows: 2)
+        let firstAction = menuButton("1 转换")
+        key(kVK_ANSI_9, "9")
+        try await wait("第二行数字选错动作") { menuButton("复制结果") != nil && InteractionModel.calls.last?.user.hasPrefix("操作4 ") == true }
+        let customResult = detail
+        let copy = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+                                    windowNumber: window.windowNumber, context: nil, characters: "c",
+                                    charactersIgnoringModifiers: "c", isARepeat: false, keyCode: UInt16(kVK_ANSI_C))!
+        try expect(editor.composition.handle(copy, client: .trial(editor)) &&
+                   clipboard.string(forType: .string) == customResult && menuButton("已复制") != nil,
+                   "⌘C 未复制自定义结果或未显示成功反馈")
         try actionStore.save(AIActionSettings())
+        openMenu()
+        try await checkActionMenu(1...4, rows: 1)
+        try await Task.sleep(for: .milliseconds(600))
+        try await checkActionMenu(1...4, rows: 1)
+        try expect(firstAction === menuButton("1 转换") && menuButton("已复制") == nil,
+                   "复制反馈盖住了新菜单，或分行后没有复用原按钮")
+        cancel()
         setText("LGTM", NSRange(location: 0, length: 4))
         key(kVK_Space, " ", .control)
         try expect(editor.composition.inputMode == .english, "试打编辑器未切入英文模式")
@@ -841,6 +899,8 @@ private enum AIInteractionCheck {
         try await wait("英文模式未显示只读解释") { detail.contains("评审通过") && menuButton("复制解释") != nil }
         menuButton("复制解释")?.performClick(nil)
         try expect(clipboard.string(forType: .string) == "表示评审通过。", "复制解释未写入完整结果")
+        try expect(menuButton("已复制") != nil, "点击复制解释没有显示成功反馈")
+        try await wait("显示复制成功后未自动关闭") { panel == nil }
         try expect(editor.string == "LGTM" && panel == nil, "关闭解释改写了原文")
         let review = "评审意见：LGTM。"
         let selectedTerm = (review as NSString).range(of: "LGTM")
@@ -850,8 +910,9 @@ private enum AIInteractionCheck {
         try await wait("回车复制用例未打开解释卡") { detail == "表示评审通过。" }
         clipboard.clearContents()
         confirm()
-        try expect(clipboard.string(forType: .string) == "表示评审通过。" && panel == nil,
+        try expect(clipboard.string(forType: .string) == "表示评审通过。" && menuButton("已复制") != nil,
                    "解释卡未消费回车并复制完整解释")
+        try await wait("回车复制的反馈未关闭") { panel == nil }
         try expect(editor.string == review && editor.selectedRange() == selectedTerm,
                    "回车复制解释改写了正文或丢失了选区")
         setText("ship", NSRange(location: 0, length: 4))
@@ -928,7 +989,7 @@ private enum AIInteractionCheck {
         convertGesture()
         try await wait("未针对刚输入的拼写请求") { InteractionModel.isReplyHeld }
         try expect(panel == nil, "快速结果返回前不应立即闪出等待面板")
-        try await wait("慢请求没有显示可取消的进度") { detail.contains("Esc") }
+        try await wait("慢请求没有显示可取消的进度") { detail == "正在转换…" && menuButton("Esc 取消") != nil }
         convertGesture()
         InteractionModel.releaseReply()
         try await wait("直接转换覆盖了已有前文或漏掉最后的拼音字母") { editor.string == prefix + "公式" }
@@ -947,10 +1008,13 @@ private enum AIInteractionCheck {
         let exhaustedCount = InteractionModel.calls.count
         convertGesture()
         try expect(InteractionModel.calls.count == exhaustedCount, "已知耗尽后再次发起请求")
+        try actionStore.save(fullMenu)
         openMenu()
+        try await checkActionMenu(0...9, rows: 2)
         try expect(menuButton("0 恢复原文（⌥Esc）") != nil && menuButton("1 转换") != nil, "恢复原文应固定为 0、转换固定为 1")
         key(kVK_ANSI_0, "0")
         try expect(editor.string == prefix + "gongshi" && InteractionModel.calls.count == exhaustedCount, "多轮换词后本地恢复原文失败")
+        try actionStore.save(AIActionSettings())
 
         for _ in 0..<3 {
             setText("devflow", NSRange(location: 7, length: 0))
@@ -1152,7 +1216,7 @@ private enum AIInteractionCheck {
                     guard let button = findSegment(word) else { throw CheckFailure("找不到预测「\(word)」") }
                     let label = slot / width == selected / width ? "\(slot % width + 1) \(word)" : word
                     try expect((button.enclosingScrollView != nil) == (columns != nil) && button.accessibilityLabel() == label,
-                               "第 \(line) 行预测布局错误或未仅对高亮行编号，应为「\(label)」")
+                               "第 \(line) 行预测布局错误或未仅对当前行编号，应为「\(label)」")
                 }
             }
             key(kVK_ANSI_Equal, "=")

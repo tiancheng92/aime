@@ -50,6 +50,31 @@ enum ZhiyiDecoderCheck {
         precondition(pages.count == 20 && Set(pages).count == 20, "多页预测被单步束宽截断")
         precondition(model.predict(context: "他说下班以后", limit: 1) == ["我们"])
         precondition(model.predict(context: "他说下班以后", limit: 0).isEmpty)
+
+        let mail = ["又想", "油箱", "幽香", "有想", "优享"]
+        let formula = ["共识", "公示", "攻势", "公事", "工时"]
+        let checks: [(String, String, [String], String, String?)] = [
+            ("帮我把", "邮箱", ["油箱", "幽香", "油香", "优享", "又想"], "加满", "油箱"),
+            ("", "邮箱", mail, "加满", "油箱"),
+            ("", "邮箱", mail, "地址", nil),
+            ("我们的QQ", "邮箱", mail, "加满", nil), // Strong evidence from the left blocks a false correction.
+            ("", "公式", formula, "期满后", "公示"),
+            ("", "公式", formula, "推导", nil),
+            ("", "公式", formula, "的", nil),
+            ("", "反应", ["反映", "帆影"], "客户提出的问题", "反映"),
+            ("", "反应", ["反映", "帆影"], "速度", nil),
+            ("", "借口", ["接口", "街口", "戒口", "解扣", "截口"], "超时", "接口"),
+            ("", "邮箱", ["又想"], "加满", nil), // Never synthesize a word absent from the candidates.
+            ("", "邮箱", [], "加满", nil),
+            ("", "邮箱", mail, "", nil),
+            ("", "邮箱", mail, "加满" + String(repeating: "油", count: 128), nil),
+        ]
+        for (context, original, alternatives, following, expected) in checks {
+            let result = await OfflineInput.shared.followupCorrection(
+                resources: resources, context: context, original: original, alternatives: alternatives, following: following)
+            precondition(result == expected, "后文纠错偏差，\(context)[\(original)]\(following) → \(result ?? "无")")
+        }
+
         // App ranking: no junk or invented repeats, varied starts, words already on screen left out.
         precondition(OfflineInput.isJunk("留留留留") && OfflineInput.isJunk("公司公司") && OfflineInput.isJunk("哈哈哈")
                      && !OfflineInput.isJunk("看看") && !OfflineInput.isJunk("谢谢您") && !OfflineInput.isJunk("问问题"))
@@ -76,11 +101,13 @@ enum ZhiyiDecoderCheck {
         }
         let cancelled = Task.detached {
             withUnsafeCurrentTask { $0?.cancel() }
-            return model.compose(context: "", spelling: "womenmingtianjian", syllables: syllables) == nil &&
+            let correction = await OfflineInput.shared.followupCorrection(
+                resources: resources, context: "", original: "邮箱", alternatives: mail, following: "加满")
+            return correction == nil && model.compose(context: "", spelling: "womenmingtianjian", syllables: syllables) == nil &&
                 model.predict(context: "他说下班以后", limit: 5).isEmpty
         }
         let stopped = await cancelled.value
         precondition(stopped)
-        print("知意整句、简拼与分隔符、下一词、边界及取消检查通过")
+        print("知意整句、简拼与分隔符、后文纠错、下一词、边界及取消检查通过")
     }
 }

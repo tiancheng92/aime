@@ -71,8 +71,8 @@ enum ModernTranscription {
         return { task.cancel() }
     }
 
-    /// Streams microphone audio into the analyzer. `onText` receives the whole transcript so far
-    /// (finalized plus volatile text); `onEnd` receives the final transcript once the input ends.
+    /// Streams microphone audio into the analyzer. `onText` separates confirmed and provisional text.
+    /// `onEnd` receives the final transcript once the input ends.
     @MainActor
     final class Live {
         private var input: AsyncStream<AnalyzerInput>.Continuation?
@@ -81,6 +81,7 @@ enum ModernTranscription {
         private var finalized = ""
         private var volatile = ""
         private var ended = false
+        var hasStarted: Bool { analyzer != nil }
 
         /// Converts tap buffers on the audio thread; the converter is used only there.
         private final class Converter: @unchecked Sendable {
@@ -94,9 +95,11 @@ enum ModernTranscription {
             }
             /// Nonisolated so the tap block is not inferred to be main-actor isolated: it runs on the audio
             /// thread, and an isolation check there crashes the input method.
-            nonisolated func install(on node: AVAudioInputNode, format: AVAudioFormat) throws {
+            nonisolated func install(on node: AVAudioInputNode, format: AVAudioFormat, meter: DictationLevelMeter) throws {
                 try node.installAudioTap(onBus: 0, bufferSize: 4096, format: format) { [self] buffer, _ in
-                    push(AVAudioPCMBuffer(copying: buffer))
+                    let pcm = AVAudioPCMBuffer(copying: buffer)
+                    meter.measure(pcm)
+                    push(pcm)
                 }
             }
             nonisolated func push(_ buffer: AVAudioPCMBuffer) {
@@ -117,8 +120,8 @@ enum ModernTranscription {
         }
 
         /// Installs the microphone tap and starts analysis. Throws when no analyzer format is available.
-        func start(on engine: AVAudioEngine, vocabulary: [String],
-                   onText: @escaping @MainActor (String) -> Void,
+        func start(on engine: AVAudioEngine, vocabulary: [String], meter: DictationLevelMeter,
+                   onText: @escaping @MainActor (String, String) -> Void,
                    onEnd: @escaping @MainActor (Result<String, Error>) -> Void) async throws {
             let module = ModernTranscription.transcriber(live: true)
             let node = engine.inputNode
@@ -126,10 +129,12 @@ enum ModernTranscription {
             guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module], considering: natural) else {
                 throw AIError("本机语音识别不支持当前麦克风格式。")
             }
+            // The user may have released the shortcut while awaiting the audio format.
+            guard !ended else { throw CancellationError() }
             let (stream, input) = AsyncStream<AnalyzerInput>.makeStream()
             self.input = input
             let converter = Converter(from: natural, to: format, input: input)
-            try converter.install(on: node, format: natural)
+            try converter.install(on: node, format: natural, meter: meter)
             let analyzer = SpeechAnalyzer(modules: [module])
             self.analyzer = analyzer
             work = Task { @MainActor [weak self] in
@@ -140,8 +145,8 @@ enum ModernTranscription {
                         guard let self else { return }
                         let text = String(result.text.characters)
                         if result.isFinal { self.finalized += text; self.volatile = "" } else { self.volatile = text }
-                        let current = DictationText.tidy(self.finalized + self.volatile)
-                        if !current.isEmpty { onText(current) }
+                        let current = Self.preview(finalized: self.finalized, volatile: self.volatile)
+                        if !current.confirmed.isEmpty || !current.partial.isEmpty { onText(current.confirmed, current.partial) }
                     }
                     guard let self, !self.ended else { return }
                     self.ended = true
@@ -152,6 +157,14 @@ enum ModernTranscription {
                     onEnd(.failure(error))
                 }
             }
+        }
+
+        /// Tidy across the boundary so a space between English words survives.
+        static func preview(finalized: String, volatile: String) -> (confirmed: String, partial: String) {
+            let confirmed = DictationText.tidy(finalized)
+            let full = DictationText.tidy(finalized + volatile)
+            guard full.hasPrefix(confirmed) else { return ("", full) }
+            return (confirmed, String(full.dropFirst(confirmed.count)))
         }
 
         /// Ends the audio input; the final transcript arrives through `onEnd`.

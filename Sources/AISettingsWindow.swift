@@ -286,8 +286,8 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
         let (_, stack) = SettingsLayout.scrollableColumn(in: dictationView, footer: NSStackView(views: [dictationStatus]))
         let steps: [(String, String, String)] = [
             ("hand.point.down.fill", "1. 按住快捷键", "默认是键盘左下角的地球键（Fn），可在「快捷键」页修改。"),
-            ("waveform", "2. 说话", "候选框上方会显示波形和识别中的文字，可以中英混着说。"),
-            ("text.cursor", "3. 松开", "文字立即输入。连好 AI 后会自动去掉「嗯、啊」并补上标点。")
+            ("waveform", "2. 说话", "波形跟随音量变化。实时识别时，临时文字颜色稍浅。"),
+            ("text.cursor", "3. 松开", "识别完成后输入文字。连接 AI 后，还会自动润色和补标点。")
         ]
         let tips = steps.map { SettingsLayout.tip($0.2, title: $0.1, symbol: $0.0, tint: .systemRed) }
         let row = NSStackView(views: tips)
@@ -339,8 +339,8 @@ final class AISettingsPane: NSObject, NSTabViewDelegate, NSComboBoxDelegate {
         SettingsLayout.group("识别方式", symbol: "mic.fill", tint: .systemRed, in: stack,
                              rows: [dictationRow, SettingsLayout.hairline(), modelRow, helpRow], separated: false, rowSpacing: 13)
 
-        SettingsLayout.addTip("说话过程中如果切换了窗口或移动了光标，文字不会打到别处，而是复制到剪贴板；最近 10 条听写也能在输入法菜单的「最近听写」里找到（只保存在内存中）。按 Esc 可放弃本次听写。",
-                              title: "不会丢字", symbol: "tray.full.fill", tint: .systemOrange, to: stack)
+        SettingsLayout.addTip("切换窗口或移动光标后，听写内容会复制到剪贴板。输入法菜单的「最近听写」保留最近 10 条记录，只存于内存。按 Esc 可放弃本次听写。",
+                              title: "找回听写内容", symbol: "tray.full.fill", tint: .systemOrange, to: stack)
     }
 
     func refresh() {

@@ -29,6 +29,7 @@ final class AppInputModeSession {
             guard let id else { focus.stop(); return .unknown }
             return focus.context(for: id, refresh: refresh)
         }
+        focus.onSupportChanged = { [weak session] id in session?.browserSupportChanged(in: id) }
         focus.onConfirmedContext = { [weak session] id, context in session?.browserChanged(in: id, to: context) }
         guard !CommandLine.arguments.contains("--trial") else { return session }
         session.modeHotKey = ModeSwitchHotKey(onPress: { front in
@@ -66,13 +67,16 @@ final class AppInputModeSession {
     private var gestureBindings: [GestureAction: [GestureBinding]] = [:]
     private var gesturePID: pid_t?
     private var managesGestures = false
+    private let supportsBrowser: (String?) -> Bool
     private let readBrowserContext: ((String?, Bool) -> BrowserInputContext)?
     private var browserRules = BrowserRules()
     private var browserContext = BrowserInputContext.unknown
     private var browserMode: AppInputMode?
 
-    init(store: PinyinLexicon?, readBrowserContext: ((String?, Bool) -> BrowserInputContext)? = nil) {
+    init(store: PinyinLexicon?, readBrowserContext: ((String?, Bool) -> BrowserInputContext)? = nil,
+         supportsBrowser: ((String?) -> Bool)? = nil) {
         self.store = store
+        self.supportsBrowser = supportsBrowser ?? { BrowserFocus.supports($0) }
         self.readBrowserContext = readBrowserContext
         if let store {
             ruleObserver = DistributedNotificationCenter.default().addObserver(
@@ -146,7 +150,7 @@ final class AppInputModeSession {
             if status != noErr { conflicts.append(key.label) }
             else if chord.hasPrefix("\(kVK_F20):") { registeredCaps = true }
         }
-        updateReturnHotKeys(front: ownWindow ? nil : front, settings: settings)
+        updateReturnHotKeys(front: ownWindow ? nil : front)
         if foreground != nil {
             Self.gestureRegistrationError = conflicts.isEmpty ? nil : "无法注册“" + conflicts.sorted().joined(separator: "、") + "”，请检查与其他快捷键的冲突。"
         }
@@ -154,7 +158,7 @@ final class AppInputModeSession {
     }
 
     /// While another input source is active, the reconvert key switches back, so it toggles both ways.
-    private func updateReturnHotKeys(front: NSRunningApplication?, settings: ShortcutSettings) {
+    private func updateReturnHotKeys(front: NSRunningApplication?) {
         let keys = sourceSelected ? [] : ShortcutSettings.shared.gestures(for: .reconvert)
             .filter { $0.gesture == .single && !$0.key.chord.isEmpty && !$0.key.isSystemShortcut }
             .map(\.key)
@@ -211,9 +215,15 @@ final class AppInputModeSession {
 
     private var hasBrowserRules: Bool { browserRules.addressBarMode != nil || !browserRules.sites.isEmpty }
 
+    // Browser capabilities can finish loading after the first IMK activation.
+    func browserSupportChanged(in bundleID: String) {
+        prepareBrowser(bundleID)
+        if activeHost?.bundleID == bundleID, !hasBrowserRules { updateBrowser(.unknown) }
+    }
+
     private func prepareBrowser(_ bundleID: String?) {
         guard let readBrowserContext else { return }
-        if sourceSelected, BrowserFocus.supports(bundleID), let saved = try? store?.browserRules() {
+        if sourceSelected, supportsBrowser(bundleID), let saved = try? store?.browserRules() {
             browserRules = saved
         } else {
             browserRules = BrowserRules()
@@ -257,7 +267,7 @@ final class AppInputModeSession {
             defaultMode = updated.defaultMode
             rulesChanged = false
         }
-        if let readBrowserContext, BrowserFocus.supports(host.bundleID) {
+        if let readBrowserContext, supportsBrowser(host.bundleID) {
             if sourceSelected, reload, let saved = try? store?.browserRules() { browserRules = saved }
             let context = hasBrowserRules ? readBrowserContext(host.bundleID, refresh) : .unknown
             if context == .pending { return rule ?? defaultMode }
@@ -539,17 +549,8 @@ final class InputController: IMKInputController {
         return menu
     }
 
-    static func versionMenuTitle(bundle: Bundle = .main) -> String {
-        let short = (bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let build = (bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        switch (short?.isEmpty == false ? short : nil, build?.isEmpty == false ? build : nil) {
-        case let (s?, b?) where s != b: return "版本 \(s) (\(b))"
-        case let (s?, _): return "版本 \(s)"
-        case let (_, b?): return "版本 \(b)"
-        default: return "版本 dev"
-        }
+    static func versionMenuTitle() -> String {
+        "版本 \(MCPServer.bundleVersion())"
     }
 
     @MainActor @objc private func openSettings(_ sender: Any?) {

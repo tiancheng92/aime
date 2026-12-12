@@ -31,12 +31,12 @@ def clean_toned(raw: str) -> str:
 
 
 def expand_readings(syllables: list[str], allow_ng_as_en: bool) -> list[str]:
-    if not allow_ng_as_en or "ng" not in syllables:
-        return [" ".join("eng" if s == "ng" else s for s in syllables)]
     primary = " ".join("eng" if s == "ng" else s for s in syllables)
+    if not allow_ng_as_en or "ng" not in syllables:
+        return [primary]
     # Standard Mandarin pinyin users type `en` for `嗯` phrases (e.g. `enen` -> `嗯嗯`).
     alias = " ".join("en" if s == "ng" else s for s in syllables)
-    return [primary] if primary == alias else [primary, alias]
+    return [primary, alias]
 
 
 def iter_table_rows(archive: zipfile.ZipFile, name: str):

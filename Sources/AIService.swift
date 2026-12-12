@@ -20,33 +20,14 @@ struct AIResponseUsage {
     private(set) var usd: Double?
 
     init?(_ data: Data, endpoint: AIEndpoint, at date: Date) {
-        guard let reply = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let usage = reply["usage"] as? [String: Any] else { return nil }
-        func tokens(_ value: Any?) -> Int? {
-            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
-                  let count = number as? Int, count >= 0 else { return nil }
-            return count
-        }
-        let details = usage["prompt_tokens_details"] as? [String: Any]
-        let inputDetails = usage["input_token_details"] as? [String: Any]
-        let hit = tokens(usage["prompt_cache_hit_tokens"])
-            ?? tokens(details?["cached_tokens"])
-            ?? tokens(inputDetails?["cached_tokens"])
-        let miss = tokens(usage["prompt_cache_miss_tokens"])
-        if let reported = tokens(usage["prompt_tokens"]) ?? tokens(usage["input_tokens"]) { input = reported }
-        else if let hit, let miss, hit <= Int.max - miss { input = hit + miss }
-        else { input = nil }
-        output = tokens(usage["completion_tokens"]) ?? tokens(usage["output_tokens"])
-        total = tokens(usage["total_tokens"])
-        if let input, let hit, hit <= input, miss == nil || miss == input - hit { cachedInput = hit }
-        else if let input, hit == nil, let miss, miss <= input { cachedInput = input - miss }
-        else { cachedInput = nil }
-
-        if !endpoint.changedOrigin(from: AIEndpoint(baseURL: "https://openrouter.ai")),
-           let cost = usage["cost"] as? NSNumber, CFGetTypeID(cost) != CFBooleanGetTypeID(),
-           cost.doubleValue.isFinite, cost.doubleValue >= 0 {
+        guard let usage = ResponseUsage(data) else { return nil }
+        input = usage.input
+        output = usage.output
+        total = usage.total
+        cachedInput = usage.cachedInput
+        if !endpoint.changedOrigin(from: AIEndpoint(baseURL: "https://openrouter.ai")), let cost = usage.cost {
             // OpenRouter's usage.cost is the request charge in USD, including its breakdown.
-            usd = cost.doubleValue
+            usd = cost
             return
         }
         guard let input, let output, let cachedInput else { return }
@@ -63,7 +44,7 @@ struct AIResponseUsage {
                 cny = multiplier * fee(cached: 0.15, uncached: 4.5, generated: 13.5)
             default: break
             }
-        } else if !endpoint.changedOrigin(from: official.compatible), reply["service_tier"] as? String == "default" {
+        } else if !endpoint.changedOrigin(from: official.compatible), usage.serviceTier == "default" {
             // Standard text-only list rates on 2026-12-07: https://developers.openai.com/api/docs/pricing
             switch endpoint.model {
             case "gpt-5.2", "gpt-5.2-2025-12-11": usd = fee(cached: 0.175, uncached: 1.75, generated: 14)

@@ -187,7 +187,6 @@ final class GlobeKeyMonitor {
     private var source: CFRunLoopSource?
     private var generation: UInt = 0
     private var tracking = false
-    var isRunning: Bool { port != nil }
     private let receive: (GlobeKeyState.Input?, TimeInterval) -> Void
 
     init(receive: @escaping (GlobeKeyState.Input?, TimeInterval) -> Void) { self.receive = receive }

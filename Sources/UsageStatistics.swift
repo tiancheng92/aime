@@ -2,6 +2,48 @@ import Foundation
 import OSLog
 import SQLite3
 
+/// Token counts shared by text and transcription responses. Only the provider determines the cost currency.
+struct ResponseUsage {
+    let input: Int?
+    let output: Int?
+    let total: Int?
+    let cachedInput: Int?
+    let cost: Double?
+    let serviceTier: String?
+
+    init?(_ data: Data) {
+        guard let reply = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let usage = reply["usage"] as? [String: Any] else { return nil }
+        func tokens(_ value: Any?) -> Int? {
+            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  let count = number as? Int, count >= 0 else { return nil }
+            return count
+        }
+        let details = usage["prompt_tokens_details"] as? [String: Any]
+        let inputDetails = usage["input_token_details"] as? [String: Any]
+        let hit = tokens(usage["prompt_cache_hit_tokens"])
+            ?? tokens(details?["cached_tokens"])
+            ?? tokens(inputDetails?["cached_tokens"])
+        let miss = tokens(usage["prompt_cache_miss_tokens"])
+        if let reported = tokens(usage["prompt_tokens"]) ?? tokens(usage["input_tokens"]) { input = reported }
+        else if let hit, let miss, hit <= Int.max - miss { input = hit + miss }
+        else { input = nil }
+        output = tokens(usage["completion_tokens"]) ?? tokens(usage["output_tokens"])
+        total = tokens(usage["total_tokens"])
+        if let input, let hit, hit <= input, miss == nil || miss == input - hit { cachedInput = hit }
+        else if let input, hit == nil, let miss, miss <= input { cachedInput = input - miss }
+        else { cachedInput = nil }
+
+        serviceTier = reply["service_tier"] as? String
+        if let number = usage["cost"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+           number.doubleValue.isFinite, number.doubleValue >= 0 {
+            cost = number.doubleValue
+        } else {
+            cost = nil
+        }
+    }
+}
+
 struct DailyUsage {
     let day: String
     var characters = 0

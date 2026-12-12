@@ -420,6 +420,16 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
         heroRow.alignment = .top
         heroRow.distribution = .fillEqually
         heroRow.spacing = 8
+        // A second currency adds a line to the amount. Keep all four tiles
+        // as tall as the tallest one, including after a range change.
+        NSLayoutConstraint.activate([
+            kpiReqs.heightAnchor.constraint(equalTo: kpiChars.heightAnchor),
+            kpiTokens.heightAnchor.constraint(equalTo: kpiChars.heightAnchor),
+            kpiCost.heightAnchor.constraint(equalTo: kpiChars.heightAnchor),
+            totalReqValue.heightAnchor.constraint(equalTo: totalCharsValue.heightAnchor),
+            totalTokensValue.heightAnchor.constraint(equalTo: totalCharsValue.heightAnchor),
+            totalCostValue.heightAnchor.constraint(equalTo: totalCharsValue.heightAnchor)
+        ])
 
         let chartTitle = SettingsLayout.caption("近 14 天趋势（点击柱条定位对应日期）")
         chartTitle.font = .systemFont(ofSize: 11, weight: .medium)
@@ -538,26 +548,11 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
     required init?(coder: NSCoder) { nil }
 
     private func makeBadge(symbol: String, tint: NSColor) -> NSView {
-        let holder = NSView()
-        holder.wantsLayer = true
-        holder.layer?.cornerRadius = 5
-        holder.layer?.cornerCurve = .continuous
-        holder.layer?.backgroundColor = tint.withAlphaComponent(0.13).cgColor
-        holder.translatesAutoresizingMaskIntoConstraints = false
-        let icon = SettingsLayout.statusBadge(symbol: symbol, tint: tint)
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        holder.addSubview(icon)
-        NSLayoutConstraint.activate([
-            holder.widthAnchor.constraint(equalToConstant: 20),
-            holder.heightAnchor.constraint(equalToConstant: 20),
-            icon.centerXAnchor.constraint(equalTo: holder.centerXAnchor),
-            icon.centerYAnchor.constraint(equalTo: holder.centerYAnchor)
-        ])
-        return holder
+        SettingsLayout.badge(SettingsLayout.statusBadge(symbol: symbol, tint: tint), tint: tint)
     }
 
     private func makeHeroTile(title: String, symbol: String, tint: NSColor,
-                              value: NSTextField, sub: NSTextField) -> SettingsMetricTile {
+                              value: NSTextField, sub: NSTextField) -> SettingsTintedTile {
         let badge = makeBadge(symbol: symbol, tint: tint)
         let label = SettingsLayout.caption(title)
         label.font = .systemFont(ofSize: 11, weight: .medium)
@@ -571,10 +566,11 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
         value.lineBreakMode = .byTruncatingTail
         value.usesSingleLineMode = false
         value.maximumNumberOfLines = 2
+        value.setContentCompressionResistancePriority(.required, for: .vertical)
         value.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         sub.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
-        sub.textColor = .tertiaryLabelColor
+        sub.textColor = .secondaryLabelColor
         sub.lineBreakMode = .byTruncatingTail
         sub.maximumNumberOfLines = 1
         sub.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -586,7 +582,7 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
         stack.setCustomSpacing(5, after: header)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        let tile = SettingsMetricTile()
+        let tile = SettingsTintedTile(tint: tint)
         tile.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: tile.leadingAnchor, constant: 10),
@@ -599,7 +595,7 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
 
     private func makeDetailTile(title: String, symbol: String, tint: NSColor,
                                 field: NSTextField, bar: UsageProgressBar?, sub: NSTextField,
-                                accentValue: Bool = false) -> SettingsMetricTile {
+                                accentValue: Bool = false) -> SettingsTintedTile {
         let badge = makeBadge(symbol: symbol, tint: tint)
         let label = SettingsLayout.caption(title)
         label.font = .systemFont(ofSize: 11.5, weight: .medium)
@@ -619,7 +615,7 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         sub.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
-        sub.textColor = .tertiaryLabelColor
+        sub.textColor = .secondaryLabelColor
         sub.lineBreakMode = .byTruncatingTail
         sub.maximumNumberOfLines = 1
         sub.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -638,7 +634,7 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
         stack.setCustomSpacing(5, after: header)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        let tile = SettingsMetricTile()
+        let tile = SettingsTintedTile(tint: tint)
         tile.addSubview(stack)
         if let bar {
             bar.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true

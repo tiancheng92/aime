@@ -186,19 +186,7 @@ final class AIActionsPane: NSView, NSTextViewDelegate, NSTextFieldDelegate {
         let shown = text != "—"
         label.textColor = shown ? .systemPink : .tertiaryLabelColor
         label.alignment = .center
-        label.translatesAutoresizingMaskIntoConstraints = false
-        let badge = NSView()
-        badge.wantsLayer = true
-        badge.layer?.cornerRadius = 5
-        badge.layer?.backgroundColor = shown ? NSColor.systemPink.withAlphaComponent(0.14).cgColor : NSColor.clear.cgColor
-        badge.addSubview(label)
-        NSLayoutConstraint.activate([
-            badge.widthAnchor.constraint(equalToConstant: 22),
-            badge.heightAnchor.constraint(equalToConstant: 20),
-            label.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
-            label.centerYAnchor.constraint(equalTo: badge.centerYAnchor)
-        ])
-        return badge
+        return SettingsLayout.badge(label, tint: shown ? .systemPink : .secondaryLabelColor, width: 22)
     }
 
     private func loadEditor() {

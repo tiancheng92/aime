@@ -1,6 +1,5 @@
 import AppKit
 import Carbon
-import InputMethodKit
 import ServiceManagement
 import SQLite3
 import UniformTypeIdentifiers
@@ -10,6 +9,105 @@ import UniformTypeIdentifiers
 enum SettingsWindowCheck {
     static func views(_ root: NSView) -> [NSView] {
         [root] + root.subviews.flatMap(views)
+    }
+
+    // Text changes selection immediately. While the highlight travels, either
+    // the regular or the selected text may be over any part of the gradient.
+    private static func checkSelectionContrast(_ preview: SettingsCandidatePreview, face: CAGradientLayer) {
+        func luminance(_ color: NSColor) -> CGFloat {
+            let rgb = color.usingColorSpace(.sRGB)!
+            func linear(_ c: CGFloat) -> CGFloat {
+                c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(rgb.redComponent) + 0.7152 * linear(rgb.greenComponent) + 0.0722 * linear(rgb.blueComponent)
+        }
+        let original = preview.appearance
+        defer { preview.appearance = original }
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            preview.appearance = NSAppearance(named: name)
+            preview.effectiveAppearance.performAsCurrentDrawingAppearance {
+                for ink in [NSColor.labelColor, CandidateTheme.current.selectionInk] {
+                    let text = luminance(ink)
+                    for stop in face.colors as! [CGColor] {
+                        let fill = luminance(NSColor(cgColor: stop)!)
+                        precondition((max(text, fill) + 0.05) / (min(text, fill) + 0.05) >= 4.5,
+                                     "选中框滑动时，当前词和相邻词都应清晰可读")
+                    }
+                }
+            }
+        }
+    }
+
+    private static func checkCandidateTheme(_ page: [NSView]) {
+        let buttons = page.compactMap { $0 as? ThemeSwatch }
+        precondition(buttons.map(\.title) == ["冰蓝光轨", "琥珀点阵", "极光流纱", "量子电路", "霓虹频谱"])
+        precondition(buttons.allSatisfy { !$0.visibleRect.isEmpty && $0.isEnabled && $0.accessibilityLabel() == $0.title })
+        precondition(buttons.filter { $0.state == .on }.map(\.theme) == [.ice] && CandidateTheme.current == .ice)
+        let preview = page.compactMap { $0 as? SettingsCandidatePreview }.first!
+        let window = preview.window!
+        // performClick bypasses the radio cell's hit testing. Send a press and
+        // release through the window so the picture, label and edges all count.
+        func click(_ button: ThemeSwatch, at point: NSPoint) {
+            func event(_ type: NSEvent.EventType) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: button.convert(point, to: nil), modifierFlags: [],
+                                   timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                   context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+            }
+            let press = event(.leftMouseDown)
+            NSApp.postEvent(event(.leftMouseUp), atStart: true)
+            window.sendEvent(press)
+            if let release = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) {
+                window.sendEvent(release)
+            }
+        }
+        let selection = preview.layer!.sublayers!.first { $0.name == "candidate-selection" }!
+        let face = selection.sublayers!.first { $0.name == "candidate-key-face" }!
+        let rail = selection.sublayers!.first { $0.name == "candidate-light-rail" }!
+        let corners = selection.sublayers!.first { $0.name == "candidate-corner-lights" } as! CAShapeLayer
+        let iceRim = face.frame.minY
+        precondition(iceRim > 0 && iceRim <= 1 && rail.frame.contains(CGPoint(x: selection.bounds.midX, y: 0)))
+        var changes = [CandidateTheme]()
+        let observer = NotificationCenter.default.addObserver(forName: .candidateThemeChanged, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { changes.append(CandidateTheme.current) }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        for expected in [CandidateTheme.amber, .amber, .aurora, .circuit, .spectrum, .ice] {
+            let button = buttons.first { $0.theme == expected }!
+            button.performClick(nil)
+            precondition(CandidateTheme.current == expected)
+            precondition(buttons.filter { $0.state == .on }.map(\.theme) == [expected])
+            precondition(UserDefaults.standard.string(forKey: CandidateTheme.preferenceKey) == expected.rawValue)
+            precondition((selection.mask != nil) == (expected == .circuit), "仅电路主题需要切角")
+            precondition((corners.path != nil) == (expected == .amber || expected == .circuit))
+            switch expected {
+            case .ice, .amber:
+                precondition(rail.mask == nil && rail.name == "candidate-light-rail")
+                precondition(expected == .ice ? face.frame.minY == iceRim : face.frame.minY > iceRim,
+                             "切换主题后，预览应立即更新选中词底边")
+            case .aurora, .circuit, .spectrum:
+                precondition(rail.name == "candidate-" + expected.rawValue && (rail.mask as? CAShapeLayer)?.path != nil,
+                             "每款皮肤应使用对应的选词图案")
+            }
+            checkSelectionContrast(preview, face: face as! CAGradientLayer)
+        }
+        precondition(changes == [.amber, .aurora, .circuit, .spectrum, .ice], "重复选择不应触发刷新")
+        for (x, y) in [(0.5, 0.2), (0.5, 0.75), (0.05, 0.5), (0.95, 0.5)] {
+            for button in buttons.reversed() {
+                click(button, at: NSPoint(x: button.bounds.width * x, y: button.bounds.height * y))
+                precondition(CandidateTheme.current == button.theme && buttons.filter { $0.state == .on } == [button],
+                             "皮肤卡片的图案、名称和两侧都应能切换主题")
+            }
+        }
+        precondition(window.makeFirstResponder(buttons[0]))
+        for (code, value, destination) in [(kVK_LeftArrow, NSLeftArrowFunctionKey, 4), (kVK_RightArrow, NSRightArrowFunctionKey, 0)] {
+            let text = String(UnicodeScalar(value)!)
+            window.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.numericPad, .function],
+                                               timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: text,
+                                               charactersIgnoringModifiers: text, isARepeat: false, keyCode: UInt16(code))!)
+            precondition(window.firstResponder === buttons[destination] && buttons[destination].state == .on &&
+                         CandidateTheme.current == buttons[destination].theme, "左右键应循环选择皮肤并同步移动焦点")
+        }
+        window.makeFirstResponder(nil)
     }
 
     static func checkFontInstallHelp() {
@@ -313,6 +411,7 @@ enum SettingsWindowCheck {
         precondition(rules == [AppInputRule(bundleID: "example.legacy", name: "旧应用", mode: .english)])
         let initial = try store.candidateSettings()
         precondition(!initial.predictionEnabled, "旧配置未保存全局预测偏好时应默认关闭")
+        precondition(initial.followupCorrectionEnabled, "旧配置未保存后文纠错偏好时应默认开启")
         for invalid in [0, 21] {
             do { try store.setPredictionCount(invalid); preconditionFailure("越界预测数量被保存") }
             catch is PinyinDataError {}
@@ -361,9 +460,10 @@ enum SettingsWindowCheck {
         }
         let sentence = menu("整句建议"), count = menu("预测数量")
         let correction = buttons.first { $0.title == "智能纠错" }!
+        let followup = buttons.first { $0.title == "后文纠错" }!
         let prediction = buttons.first { $0.title == "上屏预测" }!
         let continuous = buttons.first { $0.title == "连续预测" }!
-        for control in [sentence, count, correction, prediction, continuous] {
+        for control in [sentence, count, correction, followup, prediction, continuous] {
             let rect = control.convert(control.bounds, to: root)
             precondition(!rect.isEmpty && root.visibleRect.contains(rect))
         }
@@ -378,6 +478,7 @@ enum SettingsWindowCheck {
         let delay = fields.first { $0.accessibilityLabel() == "停顿多久再刷新" }!
         for mode in SentenceMode.allCases {
             choose(sentence, mode.title)
+            precondition(followup.isEnabled && followup.state == .on)
             let saved = try AISettings(databaseURL: AISettings.shared.databaseURL).configuration()
             precondition(saved.sentenceMode == mode && saved.manualEnabled && !saved.automaticEnabled)
             let automaticCloud = mode == .cloudOnly || mode == .cloudFirst
@@ -387,6 +488,12 @@ enum SettingsWindowCheck {
         choose(sentence, SentenceMode.localFirst.title)
         let initial = try store.candidateSettings()
         precondition(initial.offlineCorrectionEnabled && !initial.predictionEnabled && initial.continuousPredictionEnabled)
+        precondition(initial.followupCorrectionEnabled)
+        followup.performClick(nil)
+        var expected = initial
+        expected.followupCorrectionEnabled = false
+        let withoutFollowup = try store.candidateSettings()
+        precondition(withoutFollowup == expected && initial.matchesConversionSettings(withoutFollowup))
         precondition(initial.predictionCount == 3 && count.selectedTag() == 3)
         precondition(PinyinCandidateSettings.predictionCounts == 1...20)
         precondition(count.itemTitles == PinyinCandidateSettings.predictionCounts.map { String($0) })
@@ -414,6 +521,10 @@ enum SettingsWindowCheck {
         correction.performClick(nil)
         let corrected = try store.candidateSettings()
         precondition(!corrected.offlineCorrectionEnabled && corrected.pinyinCorrectionHintEnabled && corrected.neuralRerankEnabled)
+        precondition(!corrected.followupCorrectionEnabled && followup.isEnabled && followup.state == .off)
+        followup.performClick(nil)
+        let withFollowup = try store.candidateSettings()
+        precondition(withFollowup.followupCorrectionEnabled && !withFollowup.offlineCorrectionEnabled && withFollowup.predictionEnabled)
         precondition(!initial.matchesConversionSettings(corrected))
         correction.performClick(nil)
         choose(count, "1")
@@ -484,6 +595,7 @@ enum SettingsWindowCheck {
         precondition(tabs.tabViewItems.map(\.label) == ["通用", "拼音", "词库", "按应用设置", "快捷键", "AI 服务", "AI 功能", "语音输入", "MCP 接入", "使用统计"])
         precondition(window.toolbar == nil && window.contentLayoutRect.width >= 960, "设置窗口应改用侧边栏并放大")
 
+        try checkSettingsNavigation(window, tabs: tabs)
         let oldButtons = ["AI 服务…", "拼音与词库…", "快捷键设置…"]
         let fixedFrame = window.frame
         for item in tabs.tabViewItems {
@@ -507,6 +619,7 @@ enum SettingsWindowCheck {
             precondition(!buttons.contains { oldButtons.contains($0.title) }, "设置页仍有跳转到其他设置窗口的按钮")
             switch item.label {
             case "通用":
+                checkCandidateTheme(page)
                 let realToggle = buttons.first { $0.title == "登录后自动选用 AIME" }!
                 precondition(!realToggle.isEnabled, "测试可执行文件不应提供真实登录项注册")
                 precondition(page.compactMap { $0 as? NSTextField }.contains { $0.stringValue.contains("辅助功能") || $0.stringValue.contains("已授权") || $0.stringValue.contains("未授权") })
@@ -526,6 +639,20 @@ enum SettingsWindowCheck {
                     precondition(size.sendAction(size.action, to: size.target))
                     let saved = try lexicon.candidatePageSize()
                     precondition(saved == count)
+                    window.contentView?.layoutSubtreeIfNeeded()
+                    let preview = page.compactMap { $0 as? SettingsCandidatePreview }.first!
+                    let samples = preview.subviews.compactMap { $0 as? NSButton }.filter { !$0.isHidden }
+                    precondition(samples.count == count && preview.bounds.height == 42)
+                    precondition(samples.allSatisfy { preview.bounds.contains($0.frame) }, "预览中的候选词被截断")
+                    let last = samples.last!
+                    let point = last.convert(NSPoint(x: last.bounds.midX, y: last.bounds.midY), to: nil)
+                    let event = NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [],
+                                                   timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                                   eventNumber: 1, clickCount: 0, pressure: 0)!
+                    preview.mouseMoved(with: event)
+                    precondition(last.isAccessibilitySelected())
+                    preview.mouseExited(with: event)
+                    precondition(samples[0].isAccessibilitySelected())
                 }
             case "拼音":
                 let aiView = tabs.tabViewItems.first { $0.label == "AI 服务" }!.view!
@@ -679,6 +806,17 @@ enum SettingsWindowCheck {
                 let newest = try stats.days()[0]
                 precondition(newest.inputTokens >= 20 && newest.outputTokens >= 4 && newest.totalTokens >= 24)
                 let usage = item.view as! UsageStatisticsPane
+                let overview = page.compactMap { $0 as? NSStackView }.first {
+                    $0.arrangedSubviews.count == 4 && $0.arrangedSubviews.allSatisfy { $0 is SettingsTintedTile }
+                }!
+                func checkOverviewHeight() {
+                    window.contentView?.layoutSubtreeIfNeeded()
+                    let first = overview.arrangedSubviews[0].frame
+                    precondition(first.height > 0 && overview.arrangedSubviews.allSatisfy {
+                        $0.frame.minY == first.minY && $0.frame.maxY == first.maxY
+                    }, "使用概览的四张卡片应上下对齐")
+                }
+                checkOverviewHeight()
                 let cells = table.tableColumns.map { column in
                     (usage.tableView(table, viewFor: column, row: 0) as! NSTextField).stringValue
                 }
@@ -707,6 +845,10 @@ enum SettingsWindowCheck {
                 stats.recordRequest(input: 8, output: 1, total: nil, cachedInput: 8, estimatedUSD: 0.003, at: yesterday)
                 stats.recordRequest(input: 4, output: 1, total: 5, estimatedCNY: 0.002, at: yesterday)
                 refresh.performClick(nil)
+                checkOverviewHeight()
+                let amount = views(overview).compactMap { $0 as? NSTextField }.first { $0.stringValue.hasPrefix("¥") }!
+                precondition(amount.stringValue.contains("\n$") && amount.bounds.height >= amount.intrinsicContentSize.height,
+                             "概览卡片等高时，两种币种的累计费用都应完整显示")
                 let historical = try stats.days()[1]
                 precondition(table.selectedRow == 1 && serverRate.stringValue == historical.serverCacheText &&
                              cost.stringValue == historical.costText && cost.stringValue.contains("$"))
@@ -1026,6 +1168,7 @@ enum SettingsWindowCheck {
         }
         try lexicon.setCandidatePageSize(4)
         try lexicon.setEmojiEnabled(true)
+        try lexicon.setFollowupCorrectionEnabled(false)
         try lexicon.setPredictionEnabled(true)
         try lexicon.setPredictionCount(20)
         window.close()
@@ -1038,6 +1181,7 @@ enum SettingsWindowCheck {
         let typing = tabs.tabViewItems.first { $0.label == "拼音" }!
         let typingButtons = views(typing.view!).compactMap { $0 as? NSButton }
         let predictionCount = typingButtons.compactMap { $0 as? NSPopUpButton }.first { $0.accessibilityLabel() == "预测数量" }
+        precondition(typingButtons.first { $0.title == "后文纠错" }?.state == .off)
         precondition(typingButtons.first { $0.title == "上屏预测" }?.state == .on)
         precondition(typingButtons.first { $0.title == "连续预测" }?.isEnabled == true)
         precondition(predictionCount?.isEnabled == true && predictionCount?.selectedTag() == 20)
@@ -1059,6 +1203,113 @@ enum SettingsWindowCheck {
             precondition(box.state == (domain == disabledDomain ? .off : .on))
         }
         print("统一设置窗口通过：词库、模糊音、候选数、应用规则、双服务认证模型选择与重试、听写识别来源与密钥校验、快捷键录入及关闭重开。")
+    }
+
+    private static func checkSettingsNavigation(_ window: NSWindow, tabs: NSTabView) throws {
+        let root = window.contentView!
+        let controls = views(root)
+        let search = controls.compactMap { $0 as? NSSearchField }.first { $0.accessibilityLabel() == "搜索设置" }!
+        let navigation = controls.compactMap { $0 as? NSButton }.filter { $0.identifier?.rawValue.hasPrefix("sidebar.") == true }
+        let originalAppearance = window.appearance
+        let inactive = navigation.first { $0.accessibilityLabel() == "拼音" }!
+        let icon = inactive.subviews.compactMap { $0 as? NSImageView }.first { !$0.isHidden }!
+        for name in [NSAppearance.Name.darkAqua, .aqua, .darkAqua] {
+            window.appearance = NSAppearance(named: name)
+            root.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            window.effectiveAppearance.performAsCurrentDrawingAppearance {
+                let brightness = icon.contentTintColor!.usingColorSpace(.sRGB)!.brightnessComponent
+                precondition(name == .darkAqua ? brightness > 0.55 : brightness < 0.54,
+                             "已打开的设置窗口切换深浅外观后，侧栏图标仍应清晰")
+            }
+        }
+        window.appearance = originalAppearance
+        func results(_ query: String) -> [String] {
+            search.stringValue = query
+            NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: search)
+            root.layoutSubtreeIfNeeded()
+            let rows = navigation.filter { !$0.isHidden }
+            for row in rows {
+                for x: CGFloat in [16, 49, 125] {
+                    let point = row.convert(NSPoint(x: x, y: row.bounds.midY), to: root)
+                    precondition(root.hitTest(point) === row, "点击侧栏图标、标题或空白处都应切页")
+                }
+            }
+            if let first = rows.first, let last = rows.last {
+                let top = first.convert(first.bounds, to: root).midY
+                let bottom = last.convert(last.bounds, to: root).midY
+                precondition(abs(top - bottom) <= CGFloat(rows.count - 1) * 90, "隐藏的搜索结果不应占位")
+            }
+            return rows.compactMap { $0.accessibilityLabel() }
+        }
+        let find = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+                                    windowNumber: window.windowNumber, context: nil, characters: "f",
+                                    charactersIgnoringModifiers: "f", isARepeat: false, keyCode: UInt16(kVK_ANSI_F))!
+        let up = #selector(NSResponder.moveUp(_:)), down = #selector(NSResponder.moveDown(_:))
+        let accept = #selector(NSResponder.insertNewline(_:)), cancel = #selector(NSResponder.cancelOperation(_:))
+        func command(_ selector: Selector) -> Bool {
+            let editor = search.currentEditor() as! NSTextView
+            return SettingsWindow.shared.control(search, textView: editor, doCommandBy: selector)
+        }
+        precondition(window.performKeyEquivalent(with: find))
+        let editor = search.currentEditor() as! NSTextView
+        precondition(results("   ").count == 10 && !command(up) && !command(down))
+        editor.setMarkedText("ting", selectedRange: NSRange(location: 4, length: 0),
+                             replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+        precondition(editor.hasMarkedText() && [up, down, accept, cancel].allSatisfy { !command($0) },
+                     "搜索框组字期间应让输入法处理方向键、回车和 Esc")
+        editor.unmarkText()
+        precondition(navigation.count == 10 && results("模糊音") == ["拼音"])
+        precondition(results("候选框主题 冰蓝") == ["通用"])
+        for theme in CandidateTheme.allCases { precondition(results("皮肤 " + theme.title) == ["通用"]) }
+        precondition(results("api key") == ["AI 服务"] && results("快捷键 反查") == ["快捷键"])
+        precondition(results("不存在的功能").isEmpty && tabs.selectedTabViewItem?.label == "通用")
+        _ = command(accept)
+        precondition(tabs.selectedTabViewItem?.label == "通用" && search.stringValue == "不存在的功能")
+        precondition(command(cancel))
+        precondition(search.stringValue.isEmpty && navigation.allSatisfy { !$0.isHidden })
+        precondition(window.performKeyEquivalent(with: find))
+        precondition(results("上屏预测") == ["拼音"])
+        precondition(SettingsWindow.shared.control(search, textView: search.currentEditor() as! NSTextView,
+                                                  doCommandBy: #selector(NSResponder.insertNewline(_:))))
+        precondition(tabs.selectedTabViewItem?.label == "拼音" && search.stringValue.isEmpty)
+        precondition(window.performKeyEquivalent(with: find))
+        precondition(Set(results("听写")) == ["快捷键", "语音输入"] && command(down))
+        precondition(tabs.selectedTabViewItem?.label == "拼音" && SettingsWindow.shared.selectedSidebarTitle == "拼音",
+                     "预选搜索结果不能提前切页")
+        precondition(command(cancel) && search.stringValue.isEmpty && tabs.selectedTabViewItem?.label == "拼音")
+        precondition(window.performKeyEquivalent(with: find))
+        precondition(results("听写").count == 2 && command(down) && command(accept))
+        precondition(tabs.selectedTabViewItem?.label == "语音输入" && search.stringValue.isEmpty)
+        precondition(window.performKeyEquivalent(with: find))
+        precondition(results("听写").count == 2 && command(down) && command(down) && command(accept))
+        precondition(tabs.selectedTabViewItem?.label == "快捷键" && search.stringValue.isEmpty, "从最后一项向下应循环到第一项")
+        precondition(window.performKeyEquivalent(with: find))
+        precondition(Set(results("模型")) == ["AI 服务", "语音输入"] && command(up) && command(accept))
+        precondition(tabs.selectedTabViewItem?.label == "语音输入", "从第一项向上应循环到最后一项")
+        precondition(window.performKeyEquivalent(with: find))
+        precondition(results("听写").count == 2 && command(down))
+        precondition(results("模型").count == 2 && command(accept))
+        precondition(tabs.selectedTabViewItem?.label == "AI 服务", "改变搜索词后应重新预选第一项")
+        for destination in ["快捷键", "拼音", "AI 功能", "语音输入"] {
+            tabs.selectTabViewItem(withIdentifier: "通用")
+            root.layoutSubtreeIfNeeded()
+            let link = views(tabs.selectedTabViewItem!.view!).compactMap { $0 as? NSButton }
+                .first { $0.identifier?.rawValue == destination }!
+            precondition(link.accessibilityLabel()?.contains(destination) == true && link.toolTip?.contains(destination) == true,
+                         "快捷入口的辅助功能名称和提示应包含目标页名")
+            precondition(!link.bounds.isEmpty && root.hitTest(link.convert(NSPoint(x: 18, y: 16), to: root)) === link)
+            link.performClick(nil)
+            precondition(tabs.selectedTabViewItem?.label == destination && SettingsWindow.shared.selectedSidebarTitle == destination)
+        }
+        tabs.selectTabViewItem(withIdentifier: "通用")
+        let trial = controls.compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "打开试打窗口" }!
+        trial.performClick(nil)
+        guard let editorWindow = NSApp.windows.first(where: { $0.isVisible && $0.firstResponder is TrialTextView }) else {
+            preconditionFailure("试打按钮应打开现有的本机试打窗口")
+        }
+        editorWindow.close()
+        window.makeKeyAndOrderFront(nil)
     }
 
     private static func checkPersonalLexiconPane(in root: NSView, openButton: NSButton, window: NSWindow, store: PinyinLexicon) throws {

@@ -488,9 +488,9 @@ final class EditorActionMenu {
             symbols = menuEntries.map { entry in
                 switch entry {
                 case .restore: return "arrow.uturn.backward"
-                case .action(.convert): return "arrow.triangle.2.circlepath"
+                case .action(.convert): return "arrow.right.arrow.left"
                 case .action(.polish): return "wand.and.stars"
-                case .action(.explain): return "book.closed"
+                case .action(.explain): return "book"
                 case .action(.translate): return "globe"
                 case .action(.custom): return "sparkles"
                 }
@@ -498,9 +498,10 @@ final class EditorActionMenu {
             style = .actionMenu
             selectedSlot = -1
         case .waiting:
-            buttons = ["关闭"]
+            buttons = ["取消"]
+            labels = ["Esc"]
             symbols = ["xmark"]
-            text = message
+            text = "正在\(pendingActionTitle)…"
             style = .waiting(action: pendingActionTitle)
             selectedSlot = -1
         case .message:
@@ -588,11 +589,22 @@ final class EditorActionMenu {
             case .action(let action): run(action, in: target)
             }
         case .explanation(let text):
-            if slot == 0 {
-                pasteboard.clearContents()
-                pasteboard.setString(text, forType: .string)
+            guard slot == 0 else { close(); return }
+            pasteboard.clearContents()
+            guard pasteboard.setString(text, forType: .string) else {
+                showMessage("复制失败，请重试")
+                return
             }
-            close()
+            // Release the result shortcuts immediately. Opening a new menu or
+            // returning to the editor cancels this dismissal through `work`.
+            display = .closed
+            transientKeys.removeAll()
+            let delay = panel?.showCopyConfirmation() ?? .zero
+            work = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled else { return }
+                self?.close()
+            }
         case .message where canRestore: display = .closed; draw()
         default: close()
         }
@@ -661,7 +673,6 @@ final class EditorActionMenu {
             correction = nil
             pendingActionTitle = title(of: action)
             display = .waiting
-            message = "正在" + title(of: action) + "…　按 Esc 取消"
             panel?.dismiss()
             updateTransientKeys()
             work = Task { @MainActor [weak self] in

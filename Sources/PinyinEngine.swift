@@ -579,6 +579,22 @@ final class PinyinEngine {
         }
     }
 
+    /// Only reconsider an exact reading from the same batch of ordinary candidates. Never
+    /// turn a spelling correction, abbreviation or completion into a second, different guess.
+    func homophones(for input: String, in words: [String]) -> [String] {
+        guard candidateSettings.followupCorrectionEnabled, let first = words.first,
+              (1...8).contains(first.count), first.unicodeScalars.allSatisfy(\.properties.isIdeographic),
+              let reading = readingSyllables(of: first), reading.joined() == lookupCode(for: input) else { return [] }
+        var alternatives = [String]()
+        for word in words.dropFirst() where word.count == first.count && word != first {
+            guard word.unicodeScalars.allSatisfy(\.properties.isIdeographic),
+                  readingSyllables(of: word) == reading else { continue }
+            alternatives.append(word)
+            if alternatives.count == 5 { break }
+        }
+        return alternatives
+    }
+
     private func applyNeuralRerank(input: String, context: String, words: inout [String], annotations: inout [String?]) {
         guard candidateSettings.neuralRerankEnabled, Self.initialized,
               !input.contains(where: \.isUppercase),
@@ -779,15 +795,7 @@ final class PinyinEngine {
                 continue
             case .imported:
                 coveredRaw = input
-            case .segment(let rest):
-                if rest.isEmpty {
-                    coveredRaw = input
-                } else if input.hasSuffix(rest), input.count > rest.count {
-                    coveredRaw = String(input.dropLast(rest.count))
-                } else {
-                    continue
-                }
-            case .rime:
+            case .segment, .rime:
                 guard let rest = remainder(after: index) else { continue }
                 if rest.isEmpty {
                     coveredRaw = input

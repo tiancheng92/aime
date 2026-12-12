@@ -33,7 +33,7 @@ final class BrowserRulesPane: NSView, NSTableViewDataSource, NSTableViewDelegate
 
         let column = SettingsLayout.column(in: self, topInset: 14, bottomInset: 14)
 
-        let heading = SettingsLayout.heading("浏览器规则 · Chrome 和 Safari")
+        let heading = SettingsLayout.heading("浏览器规则")
         let top = NSStackView(views: [button("返回", #selector(closePage), symbol: "chevron.left"), heading])
         top.alignment = .centerY
         top.spacing = 10

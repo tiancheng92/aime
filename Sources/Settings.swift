@@ -2,6 +2,35 @@ import AppKit
 import Carbon
 import SQLite3
 
+extension Notification.Name {
+    static let candidateThemeChanged = Notification.Name("io.github.tiancheng92.inputmethod.aime.candidateThemeChanged")
+}
+
+enum CandidateTheme: String, CaseIterable {
+    case ice, amber, aurora, circuit, spectrum
+
+    var title: String {
+        switch self {
+        case .ice: return "冰蓝光轨"
+        case .amber: return "琥珀点阵"
+        case .aurora: return "极光流纱"
+        case .circuit: return "量子电路"
+        case .spectrum: return "霓虹频谱"
+        }
+    }
+
+    static let preferenceKey = "candidateTheme"
+
+    // Drawing and animation share this value without reading preferences on each frame.
+    @MainActor static var current = CandidateTheme(rawValue: UserDefaults.standard.string(forKey: preferenceKey) ?? "") ?? .ice {
+        didSet {
+            guard current != oldValue else { return }
+            UserDefaults.standard.set(current.rawValue, forKey: preferenceKey)
+            NotificationCenter.default.post(name: .candidateThemeChanged, object: nil)
+        }
+    }
+}
+
 enum InputPhase: Hashable {
     case idle, composing, suggesting, english, recording
 }
@@ -290,8 +319,7 @@ final class ShortcutSettings {
                 var version: Int32 = 0
                 try execute("PRAGMA user_version") { version = sqlite3_column_int($0, 0) }
 
-                bindings = [:]
-                try reloadShortcutBindings(requireAll: false)
+                bindings = try readShortcutBindings()
                 for action in ShortcutAction.all where bindings[action] == nil {
                     let preferred = action.standard
                     let key = conflict(for: preferred, action: action) == nil
@@ -365,16 +393,7 @@ final class ShortcutSettings {
                                                 AND action NOT IN ('suggest','hideSuggestion','confirmPolish','cancelPolish'))
                             """, [globe.chord, globe.label, ShortcutKey.languageKey.chord, globe.chord, globe.chord])
                     }
-                    var existing: [GestureAction: [Int: GestureBinding]] = [:]
-                    try execute("SELECT action, slot, chord, label, gesture FROM gesture_shortcuts") { row in
-                        guard let action = GestureAction(rawValue: String(cString: sqlite3_column_text(row, 0))),
-                              let gesture = ShortcutGesture(rawValue: String(cString: sqlite3_column_text(row, 4))) else { return }
-                        let slot = Int(sqlite3_column_int(row, 1))
-                        guard (0..<GestureAction.slotCount).contains(slot) else { return }
-                        let key = ShortcutKey(chord: String(cString: sqlite3_column_text(row, 2)),
-                                              label: String(cString: sqlite3_column_text(row, 3)))
-                        existing[action, default: [:]][slot] = GestureBinding(key: key, gesture: gesture)
-                    }
+                    let existing = try readGestureBindings()
                     var normalized: [GestureAction: [GestureBinding]] = [:]
                     for action in GestureAction.allCases {
                         var slots = (0..<GestureAction.slotCount).map { slot -> GestureBinding in
@@ -539,7 +558,7 @@ final class ShortcutSettings {
         bindings.first { $0.key != action && $0.value.chord == key.chord && !$0.key.phases.isDisjoint(with: action.phases) }?.key
     }
 
-    private func reloadShortcutBindings(requireAll: Bool) throws {
+    private func readShortcutBindings() throws -> [ShortcutAction: ShortcutKey] {
         var next: [ShortcutAction: ShortcutKey] = [:]
         try execute("SELECT action, chord, label FROM shortcut_bindings") { row in
             let id = String(cString: sqlite3_column_text(row, 0))
@@ -548,20 +567,10 @@ final class ShortcutSettings {
                                            label: String(cString: sqlite3_column_text(row, 2)))
             }
         }
-        guard !requireAll || next.count == ShortcutAction.all.count else { throw ShortcutSettingsError("快捷键记录不完整。") }
-        bindings = next
+        return next
     }
 
-    private func reload(requireAll: Bool = true) throws {
-        var next: [ShortcutAction: ShortcutKey] = [:]
-        try execute("SELECT action, chord, label FROM shortcut_bindings") { row in
-            let id = String(cString: sqlite3_column_text(row, 0))
-            if let action = ShortcutAction.all.first(where: { $0.id == id }) {
-                next[action] = ShortcutKey(chord: String(cString: sqlite3_column_text(row, 1)),
-                                           label: String(cString: sqlite3_column_text(row, 2)))
-            }
-        }
-        guard !requireAll || next.count == ShortcutAction.all.count else { throw ShortcutSettingsError("快捷键记录不完整。") }
+    private func readGestureBindings() throws -> [GestureAction: [Int: GestureBinding]] {
         var loaded: [GestureAction: [Int: GestureBinding]] = [:]
         try execute("SELECT action, slot, chord, label, gesture FROM gesture_shortcuts") { row in
             guard let action = GestureAction(rawValue: String(cString: sqlite3_column_text(row, 0))),
@@ -571,18 +580,21 @@ final class ShortcutSettings {
             let key = ShortcutKey(chord: String(cString: sqlite3_column_text(row, 2)), label: String(cString: sqlite3_column_text(row, 3)))
             loaded[action, default: [:]][slot] = GestureBinding(key: key, gesture: gesture)
         }
+        return loaded
+    }
+
+    private func reload() throws {
+        let next = try readShortcutBindings()
+        guard next.count == ShortcutAction.all.count else { throw ShortcutSettingsError("快捷键记录不完整。") }
+        let loaded = try readGestureBindings()
         var updated: [GestureAction: [GestureBinding]] = [:]
         for action in GestureAction.allCases {
-            var slots: [GestureBinding] = []
-            for slot in 0..<GestureAction.slotCount {
+            updated[action] = try (0..<GestureAction.slotCount).map { slot in
                 guard let binding = loaded[action]?[slot] else {
-                    if requireAll { throw ShortcutSettingsError("快捷手势记录不完整。") }
-                    slots.append(action.standard(slot: slot))
-                    continue
+                    throw ShortcutSettingsError("快捷手势记录不完整。")
                 }
-                slots.append(binding)
+                return binding
             }
-            updated[action] = slots
         }
         let changed = updated != gestureSlots || next != bindings
         gestureSlots = updated

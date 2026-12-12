@@ -40,6 +40,40 @@ actor OfflineInput {
         return result
     }
 
+    /// Rescore the homophones that were actually available at commit time. No spelling remains
+    /// to decode, so give the reranker complete phrases without pinyin slots or a text cache.
+    func followupCorrection(resources: URL, context: String, original: String, alternatives: [String],
+                            following: String) -> String? {
+        guard !Task.isCancelled, !original.isEmpty, !following.isEmpty, !alternatives.isEmpty,
+              let model = NeuralReranker.shared(resources: resources) else { return nil }
+        let words = [original] + alternatives.prefix(NeuralReranker.maxCandidates - 1)
+        let phrases = words.map { $0 + following }
+        // scoreRaw normally truncates long candidates. Here that could drop the evidence from
+        // just one phrase and bias the comparison, so skip the entire group instead.
+        guard !Task.isCancelled,
+              phrases.allSatisfy({ model.tokenizer.encodeCandidate($0).count <= model.tokenizer.maxCandidateTokens }),
+              let scores = model.scoreRaw(context: "", unitSlots: [], candidates: phrases),
+              let best = scores.indices.max(by: { scores[$0] < scores[$1] }), best != 0 else { return nil }
+
+        // Require both a clear winner and a substantial gain over the *same* choice without
+        // the new text. Otherwise a common homophone could keep displacing the user's word.
+        let single = original.count == 1
+        let margin: Float = single ? 2.5 : 1.25
+        guard scores.indices.allSatisfy({ $0 == best || scores[best] - scores[$0] >= margin }),
+              !Task.isCancelled, let prior = model.scoreRaw(context: "", unitSlots: [], candidates: words),
+              (scores[best] - scores[0]) - (prior[best] - prior[0]) >= (single ? 3.5 : 2.5) else { return nil }
+
+        // Let a strong left context veto the local match. Recheck only the proposed change
+        // and the original, since other completions can skew a close contextual comparison.
+        if !context.isEmpty {
+            guard !Task.isCancelled,
+                  let pair = model.scoreRaw(context: String(context.suffix(128)), unitSlots: [],
+                                            candidates: [phrases[0], phrases[best]]),
+                  pair[1] - pair[0] >= (single ? 1 : -1.5) else { return nil }
+        }
+        return Task.isCancelled ? nil : words[best]
+    }
+
     /// Next words after `context`. `habits` are the user's own learned next words, offered first.
     func predictions(resources: URL, context: String, limit: Int, habits: [String] = []) -> [String] {
         guard !Task.isCancelled, limit > 0, let model = ZhiyiDecoder.shared(resources: resources) else { return [] }

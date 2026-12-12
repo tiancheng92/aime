@@ -2,7 +2,9 @@ import AVFoundation
 
 private final class RecordedWAV: DictationAudioRecording {
     let url: URL
+    var power: Float = -160
     init(_ url: URL) { self.url = url }
+    func averagePower() -> Float { power }
     func wav() throws -> Data { try MicrophoneWAV.read(url) }
 }
 
@@ -26,7 +28,45 @@ enum DictationCheck {
     }
 
     @MainActor
+    static func checkLevel() {
+        let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 480)!
+        buffer.frameLength = 480
+        let meter = DictationLevelMeter()
+        func tone(_ amplitude: Float) {
+            let channels = buffer.floatChannelData!
+            for frame in 0..<480 {
+                channels[0][frame] = 0
+                channels[1][frame] = amplitude * sin(2 * Float.pi * Float(frame) / 48)
+            }
+            meter.measure(buffer)
+        }
+        tone(0)
+        precondition(meter.sample() == 0)
+        tone(0.0001)
+        precondition(meter.sample() == 0, "底噪不能使音量条跳动")
+        tone(0.02)
+        let soft = meter.sample()
+        precondition(soft > 0 && soft < 0.5, "应读取非首声道的声音")
+        tone(0.8)
+        let loud = meter.sample()
+        precondition(loud > soft && loud < 1)
+        tone(0)
+        let release = meter.sample()
+        precondition(release > 0 && release < loud, "音量应平滑衰减")
+        for _ in 0..<24 { _ = meter.sample() }
+        precondition(meter.sample() == 0)
+        for dB: Float in [-160, -55, -30, -10, 10, .nan, .infinity] {
+            precondition((0...1).contains(meter.sample(recorderPower: dB)))
+        }
+    }
+
+    @MainActor
     static func checkText() {
+        let english = ModernTranscription.Live.preview(finalized: "我在用 new ", volatile: "build")
+        precondition(english.confirmed == "我在用new" && english.partial == " build")
+        let chinese = ModernTranscription.Live.preview(finalized: "明天 ", volatile: " 开会")
+        precondition(chinese.confirmed == "明天" && chinese.partial == "开会")
         let cases: [(String, String)] = [
             ("我想一下..啊..叫那个小李来修一下 啊 那个 bug", "我想一下，叫那个小李来修一下bug"),
             ("好啊，那我们走吧。", "好啊，那我们走吧。"),
@@ -100,7 +140,7 @@ enum DictationCheck {
         precondition(!DictationSession.recognitionError(NSError(domain: "test", code: 201)).contains("键盘中开启听写"))
 
         var partial = ""
-        precondition(DictationSession.deviceRecognitionEvent(text: "明天开会", isFinal: false, error: nil, stopped: false, lastPartial: &partial) == .partial("明天开会"))
+        precondition(DictationSession.deviceRecognitionEvent(text: "明天开会", isFinal: false, error: nil, stopped: false, lastPartial: &partial) == .transcript(confirmed: "", partial: "明天开会"))
         precondition(partial == "明天开会")
         precondition(DictationSession.deviceRecognitionEvent(text: "", isFinal: true, error: nil, stopped: true, lastPartial: &partial) == .final("明天开会"),
                      "松手后空 final 应回退到最近一次有效 partial")
@@ -147,9 +187,10 @@ enum DictationCheck {
         var localResults: [(Result<String, Error>) -> Void] = []
         var localCancels = 0
         let mock = MockTranscriber()
+        let recording = RecordedWAV(wavURL)
         let online = DictationSession(settings: settings, requestMicrophone: { microphone = $0 },
                                       requestRecognition: { localAuth.append($0) },
-                                      makeRecording: { report in recordingEvents = report; return RecordedWAV(wavURL) },
+                                      makeRecording: { report in recordingEvents = report; return recording },
                                       recognizeFile: { url, reply in
                                           let localBytes = try Data(contentsOf: url)
                                           precondition(url == wavURL && localBytes == bytes, "应在本机识别原录音")
@@ -164,15 +205,30 @@ enum DictationCheck {
         flushCallbacks()
         guard case .failure(let reason)? = events.last, reason.contains("麦克风") else { fatalError("云端听写未报告权限拒绝") }
         func record() {
+            let start = events.count
             online.start(receive)
             microphone?(true)
             flushCallbacks()
-            precondition(events.last == .recording)
+            precondition(events.dropFirst(start).first == .recording)
         }
+        recording.power = -20
+        let before = events.count
+        let started = ProcessInfo.processInfo.systemUptime
         record()
-        online.cancel()
         flushCallbacks()
-        precondition(mock.uploads.isEmpty)
+        guard case .level(let level)? = events.last, level > 0 && level <= 1 else { fatalError("云端录音未传递音量") }
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        precondition(events.count - before - 1 <= Int(elapsed * 30) + 1, "音量回调超过 30 Hz")
+        online.cancel()
+        let cancelledCount = events.count
+        flushCallbacks()
+        precondition(mock.uploads.isEmpty && events.count == cancelledCount, "取消后应立即停止音量回调")
+        recording.power = -160
+        record()
+        recordingEvents?(.recordingEnded)
+        flushCallbacks()
+        precondition(events.last == .recordingEnded && mock.uploads.isEmpty, "录音到时应停止计量并保留松手提交的行为")
+        online.cancel()
         record()
         recordingEvents?(.failure("录音中断"))
         flushCallbacks()
@@ -181,13 +237,16 @@ enum DictationCheck {
 
         record()
         online.stop(); online.stop()
+        let stoppedCount = events.count
         flushCallbacks()
+        precondition(events.count == stoppedCount, "等待转写时不得继续发送音量")
         precondition(mock.uploads == [bytes], "只在松手时提交一次")
         online.cancel()
         record()
+        let restart = events.count
         mock.replies[0].resume(returning: "迟到")
         flushCallbacks()
-        precondition(events.last == .recording, "被取消的旧录音不得发回文字")
+        precondition(events.dropFirst(restart).allSatisfy { $0 == .level(0) }, "被取消的旧录音不得发回文字或音量")
         online.stop()
         flushCallbacks()
         mock.replies[1].resume(returning: "云端听写")
@@ -263,7 +322,8 @@ enum DictationCheck {
         guard case .failure(let changed)? = events.last, changed.contains("设置已更改"), localAuth.count == permissionCount else {
             fatalError("等待回复时更换模型后，不得接受上一请求或发起本机重试")
         }
+        checkLevel()
         checkText()
-        print("听写检查通过：去除多余语气词、本机权限、系统听写关闭提示、三种识别路由、WAV 校验、同段录音本机保底、取消和路由切换。")
+        print("听写检查通过：实时音量、分段预览、去除多余语气词、本机权限、系统听写关闭提示、三种识别路由、WAV 校验、同段录音本机保底、取消和路由切换。")
     }
 }

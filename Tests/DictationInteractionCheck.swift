@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import InputMethodKit
+import QuartzCore
 
 // Keep the mock IMK client independent of the real foreground application's AX field.
 func AXIsProcessTrusted() -> Bool { false }
@@ -10,6 +11,7 @@ private final class DictationMockClient: NSObject, IMKTextInput {
     var selection = NSRange(location: 0, length: 0)
     var marked = NSRange(location: NSNotFound, length: 0)
     var lastReplacementRange: NSRange?
+    var selectionReads = 0
 
     func insertText(_ string: Any!, replacementRange: NSRange) {
         lastReplacementRange = replacementRange
@@ -25,7 +27,7 @@ private final class DictationMockClient: NSObject, IMKTextInput {
     }
 
     func setMarkedText(_ string: Any!, selectionRange: NSRange, replacementRange: NSRange) {}
-    func selectedRange() -> NSRange { selection }
+    func selectedRange() -> NSRange { selectionReads += 1; return selection }
     func markedRange() -> NSRange { marked }
     func attributedSubstring(from range: NSRange) -> NSAttributedString! {
         let ns = text as NSString
@@ -110,15 +112,79 @@ enum DictationInteractionCheck {
         func release() {
             precondition(editor.composition.gestureKey(globe, pressed: false, target: target))
         }
+        @discardableResult
+        func checkPanel(_ text: String, listening: Bool, provisional: String = "") -> [CALayer] {
+            guard let panel = NSApp.windows.first(where: { $0 is CandidateWindow && $0.isVisible }),
+                  let stack = panel.contentView?.subviews.first as? NSStackView,
+                  let glass = panel.contentView?.layer?.sublayers?.first(where: { $0.name == "candidate-glass" }),
+                  let header = stack.arrangedSubviews.first,
+                  let scroll = stack.arrangedSubviews.last as? NSScrollView,
+                  let body = scroll.documentView as? NSTextView else { preconditionFailure("缺少听写面板") }
+            precondition(!glass.isHidden && !panel.isKeyWindow, "听写应显示立体玻璃面板并保留原输入焦点")
+            func labels(_ view: NSView) -> [String] {
+                guard !view.isHidden else { return [] }
+                if let label = view as? NSTextField { return [label.stringValue] }
+                return view.subviews.flatMap { labels($0) }
+            }
+            func levels(_ layer: CALayer) -> [CALayer] {
+                if layer.name == "dictation-level" { return [layer] }
+                return (layer.sublayers ?? []).flatMap { levels($0) }
+            }
+            let titles = labels(header)
+            precondition(titles.contains(listening ? "正在听写" : "语音听写"), "听写状态不应由转写正文决定")
+            precondition(titles.contains("松开上屏") == listening && body.string == text, "松开提示仅在录音时显示在标题栏")
+            header.layoutSubtreeIfNeeded()
+            let bars = levels(header.layer!)
+            precondition(bars.count == 59, "一秒的 30 个采样和中间插值共同构成声波")
+            precondition(bars.last!.position.x - bars.first!.position.x > 140, "声波应展开在标题与松开提示之间")
+            let animate = !listening && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            precondition(bars.allSatisfy { ($0.animation(forKey: "dictation-progress") != nil) == animate },
+                         "仅在整理文字且未开启减少动态效果时循环显示加载动画")
+            precondition(text.hasSuffix(provisional))
+            let start = text.utf16.count - provisional.utf16.count
+            for i in 0..<text.utf16.count {
+                let color = body.textStorage!.attribute(.foregroundColor, at: i, effectiveRange: nil) as! NSColor
+                precondition((color.alphaComponent < 0.8) == (i >= start), "仅临时识别的文字应使用较浅颜色")
+            }
+            return bars
+        }
 
         press(kVK_ANSI_D, "d", .option)
         precondition(mic.starts == 0, "旧 ⌥D 不应启动听写")
         editor.string = "🧪前旧后"
         editor.setSelectedRange(NSRange(location: 3, length: 1))
         hold()
-        mic.send?(.partial("明天"))
+        let bars = checkPanel("请开始说话…", listening: true)
+        func quiet() -> Bool { bars.allSatisfy { $0.bounds.height == $0.bounds.width } }
+        precondition(quiet(), "安静时仅显示圆点")
+        for level: Float in [0.15, 0.45, 1, 0.25, 0.85, 0.66, 0.3] { mic.send?(.level(level)) }
+        for _ in 0..<10 { mic.send?(.level(0)) }
+        let heights = bars.map { $0.bounds.height }
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let peak = heights.firstIndex(of: heights.max()!)!
+            precondition(peak == bars.count - 1 - 2 * 14 && heights[peak] > heights[peak + 2],
+                         "连续音量应从右向左移动，最高采样后已有 14 次更新")
+            precondition(abs(heights[peak + 1] - (heights[peak] + heights[peak + 2]) / 2) < 0.01,
+                         "相邻采样之间应平滑过渡")
+        } else {
+            precondition(quiet(), "减少动态效果时不应播放声波")
+        }
+        mic.send?(.transcript(confirmed: "", partial: "正在整理会议记录"))
+        checkPanel("正在整理会议记录", listening: true, provisional: "正在整理会议记录")
+        precondition(bars.map { $0.bounds.height } == heights, "识别文字更新不应重新启动音量显示")
+        for _ in 0..<30 { mic.send?(.level(0)) }
+        precondition(quiet(), "停止说话应恢复圆点")
+        mic.send?(.transcript(confirmed: "明天 🧪", partial: "开会"))
+        checkPanel("明天🧪开会", listening: true, provisional: "开会")
+        mic.send?(.transcript(confirmed: "明天 🧪开会", partial: ""))
+        checkPanel("明天🧪开会", listening: true)
+        mic.send?(.transcript(confirmed: "", partial: "明天"))
+        mic.send?(.level(1))
         precondition(editor.string == "🧪前旧后")
         release()
+        mic.send?(.level(1))
+        checkPanel("正在整理听写文字…", listening: false)
+        precondition(quiet(), "松手后旧音量事件不应重新打开波形")
         precondition(mic.stops == 1 && editor.string == "🧪前旧后")
         let finish = mic.send
         finish?(.final("明天开会"))
@@ -128,11 +194,19 @@ enum DictationInteractionCheck {
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
         precondition(!NSApp.windows.contains(where: { $0 is CandidateWindow && $0.isVisible }),
                      "未配置 AI 时听写上屏不应弹出润色错误提示")
+        precondition(bars.allSatisfy { $0.animation(forKey: "dictation-progress") == nil },
+                     "面板关闭后应停止所有进度动效")
         let recorded = try UsageStatistics(databaseURL: db).days().reduce(0) { $0 + $1.characters }
         precondition(recorded == 4, "听写只计一次最终上屏的字数")
 
         hold()
+        finish?(.level(1))
+        precondition(quiet(), "上一轮的音量不得进入下一轮")
+        mic.send?(.transcript(confirmed: "", partial: "提前"))
+        mic.send?(.level(1))
         mic.send?(.final("提前"))
+        checkPanel("提前", listening: true)
+        precondition(quiet(), "提前收到最终文字应结束音量显示")
         precondition(editor.string == "🧪前明天开会后", "按住期间的最终结果应等松手")
         release()
         let committed = "🧪前明天开会提前后"
@@ -140,13 +214,18 @@ enum DictationInteractionCheck {
 
         hold()
         let cancelled = mic.send
+        mic.send?(.level(1))
         press(kVK_Escape, "\u{1b}")
+        precondition(quiet(), "取消听写应立即清空音量历史")
         _ = editor.composition.gestureKey(globe, pressed: false, target: target)
         cancelled?(.final("取消"))
         precondition(editor.string == committed && mic.cancels > 0)
         precondition(copied.isEmpty && !DictationHistory.shared.items.contains("取消"), "按 Esc 是明确放弃，不应保留")
 
-        hold(); release()
+        hold()
+        mic.send?(.recordingEnded)
+        checkPanel("录音已结束，松开上屏", listening: false)
+        release()
         editor.setSelectedRange(NSRange(location: 0, length: 0))
         mic.send?(.final("过期"))
         precondition(editor.string == committed, "选区改变后不得上屏")
@@ -166,7 +245,7 @@ enum DictationInteractionCheck {
         precondition(editor.string == committed && copied.last == "已切走", "松手后失去焦点，迟到的结果应复制到剪贴板")
         let stopsBeforeSwitch = mic.stops
         hold()
-        mic.send?(.partial("说到一半 啊"))
+        mic.send?(.transcript(confirmed: "", partial: "说到一半 啊"))
         editor.composition.end(client: target, commit: false)
         precondition(mic.stops == stopsBeforeSwitch + 1, "录音中失去焦点应停止录音而不是丢弃")
         mic.send?(.final("说到一半 啊 已切走"))
@@ -189,7 +268,7 @@ enum DictationInteractionCheck {
         }
         let stops = mic.stops
         holdCustom(in: target)
-        mic.send?(.partial("自定义"))
+        mic.send?(.transcript(confirmed: "", partial: "自定义"))
         releaseCustom(in: target)
         precondition(mic.stops == stops + 1)
         mic.send?(.final("自定义"))
@@ -208,6 +287,9 @@ enum DictationInteractionCheck {
         hostClient.selection = NSRange(location: 1, length: 1)
         let hostTarget = CompositionTarget.system(hostClient)
         holdCustom(in: hostTarget)
+        let reads = hostClient.selectionReads
+        for _ in 0..<30 { mic.send?(.level(0.8)) }
+        precondition(hostClient.selectionReads == reads, "音量刷新不得反复读取宿主选区")
         releaseCustom(in: hostTarget)
         mic.send?(.final("语音上屏"))
         precondition(hostClient.lastReplacementRange == NSRange(location: NSNotFound, length: NSNotFound),

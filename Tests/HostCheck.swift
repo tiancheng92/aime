@@ -295,10 +295,18 @@ private enum HostCheck {
         }
         let shijie = [kVK_ANSI_S, kVK_ANSI_H, kVK_ANSI_I, kVK_ANSI_J, kVK_ANSI_I, kVK_ANSI_E]
         for key in layout + shijie { try send(key, to: second, window: window) }
-        try send(kVK_DownArrow, to: second, window: window)
+        // The rank of 你好 among whole-sentence candidates varies with the dictionary and learning.
+        // Move back two syllables to select only nihao, leaving shijie in the marked range.
+        try send(kVK_LeftArrow, to: second, window: window)
+        try send(kVK_LeftArrow, to: second, window: window)
+        let marked = second.markedRange()
+        guard marked.location != NSNotFound, marked.length == layout.count + shijie.count,
+              second.selectedRange() == NSRange(location: marked.location + layout.count, length: 0) else {
+            throw HostFailure("分段光标未定位到 nihao|shijie。")
+        }
         try send(kVK_Space, to: second, window: window)
         guard second.string.hasSuffix("你好shijie"), second.markedRange().length == 8 else {
-            throw HostFailure("方向键和空格未选中第二个分段候选，实际为 \(second.string)。")
+            throw HostFailure("确认 nihao 后未保留 shijie，实际为 \(second.string)。")
         }
         let composing = second.string
         try send(kVK_Escape, to: second, window: window)
