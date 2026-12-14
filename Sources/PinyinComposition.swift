@@ -6,9 +6,15 @@ import OSLog
 final class PinyinComposition {
     private let contextLog = Logger(subsystem: "io.github.tiancheng92.inputmethod.aime", category: "ai-context")
     private var spelling = ""
-    private var segments: [(text: String, raw: String)] = []
-    private var converted: String { segments.map(\.text).joined() }
-    private var rawInput: String { segments.map(\.raw).joined() + spelling }
+    // The confirmed prefix changes only on segment selection, undo or reset.
+    // Marking, layout and AI context all read it several times per key.
+    private var segments: [(text: String, raw: String)] = [] {
+        didSet { converted = segments.lazy.map(\.text).joined() }
+    }
+    private var converted = ""
+    private var rawInput: String {
+        segments.isEmpty ? spelling : segments.lazy.map(\.raw).joined() + spelling
+    }
     private var caret = 0
     private var selectingPrefix = false
     /// The selected text a reconversion replaced. Cancelling the composition puts it back.
@@ -31,7 +37,10 @@ final class PinyinComposition {
     private var selectedSlot = 0
     private var expanded = false
     /// In shuangpin `v` is an initial (小鹤 zh), so the full-pinyin V calculator mode is off.
-    private var inVMode: Bool { segments.isEmpty && !engine.scheme.isShuangpin && InputExpansions.isVModeInput(spelling) }
+    private var inVMode: Bool {
+        // Reading the live scheme checks the settings database. Only V input needs it here.
+        segments.isEmpty && InputExpansions.isVModeInput(spelling) && !engine.scheme.isShuangpin
+    }
     private var pageWords: ArraySlice<String> {
         expanded ? words[...] : words.dropFirst(page).prefix(engine.candidateSettings.pageSize)
     }
@@ -47,6 +56,9 @@ final class PinyinComposition {
     var inputMode = AppInputMode.chinese
     lazy var trialInputModes = AppInputModeSession(store: engine.lexicon)
     private var english: Bool { inputMode == .english }
+    var allowsTerminalCompletion: Bool {
+        english && spelling.isEmpty && !recording && !predicting && !actionMenu.isVisible && !aiRound
+    }
 
     private var aiRound = false
     private var aiRoundManual = false
@@ -192,11 +204,13 @@ final class PinyinComposition {
     }
 
     func handle(_ event: NSEvent, client target: CompositionTarget) -> Bool {
-        let chord = ShortcutKey.chord(code: Int(event.keyCode), modifiers: event.modifierFlags)
         // Carbon delivers both edges to the system IME, including in Command-consuming editors.
         if case .trial = target {
             if event.type == .keyUp { return gestureRecognizer.releaseKey(code: event.keyCode) }
-            if event.type == .keyDown, !event.isARepeat, gestureKey(chord, pressed: true, target: target) { return true }
+            if event.type == .keyDown, !event.isARepeat {
+                let chord = ShortcutKey.chord(code: Int(event.keyCode), modifiers: event.modifierFlags)
+                if gestureKey(chord, pressed: true, target: target) { return true }
+            }
         }
         guard event.type == .keyDown else { return false }
         if recording, event.keyCode == kVK_Escape {
@@ -214,14 +228,15 @@ final class PinyinComposition {
         clearNavigationMark?()
         flushNavigationMark(in: target)
         let text = event.characters ?? ""
-        let noModifiers = event.modifierFlags.intersection([.control, .command, .option, .shift]).isEmpty
+        let modifiers = event.modifierFlags.intersection([.control, .command, .option, .shift])
+        let noModifiers = modifiers.isEmpty
+        let plainOrShift = noModifiers || modifiers == .shift
         if predicting, handlePrediction(event, plain: noModifiers, in: target) { return true }
-        if spelling.isEmpty, !isLetter(text) || !event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+        if spelling.isEmpty, !isLetter(text) || !plainOrShift {
             recentWords.removeAll()
         }
-        if !english, !recording, !actionMenu.isVisible, segments.isEmpty, caret > 0, !engine.scheme.isShuangpin,
-           event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
-           InputExpansions.acceptsVModeCharacter(text, currentSpelling: spelling) {
+        if !english, !recording, !actionMenu.isVisible, segments.isEmpty, caret > 0, plainOrShift,
+           InputExpansions.acceptsVModeCharacter(text, currentSpelling: spelling), !engine.scheme.isShuangpin {
             spelling.insert(contentsOf: text, at: spelling.index(spelling.startIndex, offsetBy: caret))
             caret += 1
             update(target)
@@ -245,7 +260,6 @@ final class PinyinComposition {
         }
         if !aiRound && detail != nil { detail = nil; show(target) }
         if !spelling.isEmpty {
-            let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
             let key = Int(event.keyCode)
             func moveCaret(left: Bool, byCharacter: Bool) {
                 if left && caret == 0 && undoSegment(target) { return }
@@ -285,7 +299,7 @@ final class PinyinComposition {
                 }
             }
         }
-        guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else {
+        guard plainOrShift else {
             if aiRound { clearAssistance(); show(target) }
             return false
         }
@@ -341,7 +355,8 @@ final class PinyinComposition {
         }
         let matchedSymbol: String? = {
             if text == "\"" || text == "'" {
-                let before = target.anchor(composing: !(converted + spelling).isEmpty, markedText: converted + spelling,
+                let inline = converted + spelling
+                let before = target.anchor(composing: !inline.isEmpty, markedText: inline,
                                            caret: converted.utf16.count + caret)?.before
                 return PinyinEngine.punctuation(for: text, preceding: before)
             }
@@ -382,8 +397,8 @@ final class PinyinComposition {
         let needsAI = (try? aiSettings.configuration()).map {
             $0.sentenceMode.allowsLocal || ($0.sentenceMode.allowsCloud && $0.isConfigured && ($0.manualEnabled || $0.automaticEnabled))
         } ?? false
-        let needsNeural = engine.currentSettings?.neuralRerankEnabled ?? engine.candidateSettings.neuralRerankEnabled
-        if (needsAI || needsNeural), let start = target.anchor() {
+        if needsAI || (engine.currentSettings?.neuralRerankEnabled ?? engine.candidateSettings.neuralRerankEnabled),
+           let start = target.anchor() {
             initialContext = (target, start)
         }
     }
@@ -638,8 +653,8 @@ final class PinyinComposition {
             let all = engine.candidateAnnotations
             guard !all.isEmpty, candidates.startIndex < all.endIndex else { return nil }
             let end = min(candidates.endIndex, all.endIndex)
-            let slice = Array(all[candidates.startIndex..<end])
-            return slice.contains(where: { $0 != nil }) ? slice : nil
+            let slice = all[candidates.startIndex..<end]
+            return slice.contains(where: { $0 != nil }) ? Array(slice) : nil
         }()
         let labels: [String]?
         if predicting { labels = candidates.indices.map { String($0 - candidates.startIndex + 1) } }
@@ -695,7 +710,8 @@ final class PinyinComposition {
             let reconsider = defaultCommit && index == 0 && !expanded && !selectingPrefix && segments.isEmpty
                 && reconverting == nil && learn && target.allowsAssistance
             let alternatives = reconsider ? engine.homophones(for: spelling, in: words) : []
-            finish(converted + value, target, learning: learn ? converted + value : nil, alternatives: alternatives)
+            let confirmed = converted + value
+            finish(confirmed, target, learning: learn ? confirmed : nil, alternatives: alternatives)
         } else {
             guard spelling.hasSuffix(rest), spelling.count > rest.count else { return }
             let consumed = String(spelling.dropLast(rest.count))
@@ -714,7 +730,8 @@ final class PinyinComposition {
         return true
     }
 
-    private func clearAssistance(keepingCandidatesIn target: CompositionTarget? = nil, animateDismissal: Bool = false) {
+    private func clearAssistance(keepingCandidatesIn target: CompositionTarget? = nil,
+                                 alreadyShown: Bool = false, animateDismissal: Bool = false) {
         let sameClient = target.map { activeTarget?.isSameClient(as: $0) == true } ?? false
         let previousAnchor = anchor
         // A debounced cloud round has not read the document yet.
@@ -753,9 +770,9 @@ final class PinyinComposition {
             if (mark.location != NSNotFound && mark.length > 0) || unmarkedHost {
                 let changed = engine.currentSettings.map { $0 != engine.candidateSettings } ?? false
                 if changed { reloadWords() }
-                show(target)
+                if changed || !alreadyShown || panel?.isPresenting != true { show(target) }
                 if changed, pendingRound || previousAnchor.map({ $0 == suggestionAnchor(target) }) == true {
-                    scheduleSuggestion(target, manual: false)
+                    scheduleSuggestion(target, manual: false, alreadyShown: true)
                 }
                 return
             }
@@ -776,7 +793,8 @@ final class PinyinComposition {
         selectingPrefix = false
         expanded = false
         loadedAllCandidates = false
-        spelling = ""; segments.removeAll(); caret = 0; page = 0; words = []
+        if !segments.isEmpty { segments.removeAll() }
+        spelling = ""; caret = 0; page = 0; words = []
         reconverting = nil
     }
 
@@ -837,7 +855,7 @@ final class PinyinComposition {
             target.insert(original)
             return
         }
-        let originalSpelling = rawInput
+        let originalSpelling = word == nil ? "" : rawInput
         let clearingMark = text.isEmpty
         let origin = clearingMark ? NSNotFound : insertionOrigin(in: target)
         let previous = recentWords
@@ -1032,7 +1050,6 @@ private extension PinyinComposition {
     }
 
     func scheduleLocalSentence(_ target: CompositionTarget) {
-        if aiRound { clearAssistance(keepingCandidatesIn: target) }
         guard spelling.utf8.count >= 4 else { return }
         version &+= 1
         let ticket = version
@@ -1326,21 +1343,28 @@ private extension PinyinComposition {
 
 private extension PinyinComposition {
     func scheduleSuggestion(_ target: CompositionTarget, manual: Bool, alreadyShown: Bool = false) {
+        func clearRound() {
+            guard aiRound else { return }
+            // update() already marked and displayed the new candidates without the old
+            // suggestion. Only a pending indicator or a settings change needs another layout.
+            clearAssistance(keepingCandidatesIn: target, alreadyShown: alreadyShown && !requestingSuggestion && detail == nil)
+        }
         guard !spelling.isEmpty, let policy = try? aiSettings.configuration(), target.allowsAssistance else {
-            if aiRound { clearAssistance(keepingCandidatesIn: target) }
+            clearRound()
             return
         }
         if !manual, policy.sentenceMode == .localOnly || policy.sentenceMode == .localFirst {
+            clearRound()
             scheduleLocalSentence(target)
             return
         }
         guard policy.sentenceMode.allowsCloud, !manual || policy.manualEnabled else {
-            if !manual && aiRound { clearAssistance(keepingCandidatesIn: target) }
+            if !manual { clearRound() }
             return
         }
         let autoEligible = policy.automaticEnabled && engine.maxLocalCandidateLength >= policy.minimumLength
         guard manual || aiRoundManual || autoEligible else {
-            if aiRound { clearAssistance(keepingCandidatesIn: target) }
+            clearRound()
             return
         }
         if manual, engine.currentSettings?.matchesConversionSettings(engine.candidateSettings) != true {

@@ -1,0 +1,376 @@
+rg	--ignore-case	忽略大小写
+rg	--smart-case	搜索词全小写时忽略大小写
+rg	--case-sensitive	区分大小写
+rg	--hidden	搜索隐藏文件和目录
+rg	--no-ignore	不应用忽略规则
+rg	--glob	按路径模式包含或排除文件
+rg	--type	只搜索指定文件类型
+rg	--type-not	跳过指定文件类型
+rg	--type-list	列出支持的文件类型
+rg	--files	列出可搜索的文件
+rg	--files-with-matches	只列出有匹配的文件
+rg	--files-without-match	只列出无匹配的文件
+rg	--line-number	显示行号
+rg	--column	显示匹配的起始列
+rg	--context	显示匹配行前后的指定行数
+rg	--before-context	显示匹配行之前的指定行数
+rg	--after-context	显示匹配行之后的指定行数
+rg	--fixed-strings	按字面匹配搜索词
+rg	--word-regexp	匹配完整单词
+rg	--multiline	允许跨行匹配
+rg	--regexp	指定搜索表达式
+rg	--engine	选择正则表达式引擎
+rg	--pcre2	使用 PCRE2 正则引擎
+rg	--only-matching	只输出匹配的部分
+rg	--invert-match	显示不匹配的行
+rg	--count	统计每个文件的匹配行数
+rg	--count-matches	统计每个文件的匹配次数
+rg	--max-count	限制每个文件的匹配行数
+rg	--max-depth	限制搜索目录深度
+rg	--max-filesize	跳过超过指定大小的文件
+rg	--replace	在输出中替换匹配部分
+rg	--follow	跟随符号链接
+rg	--sort	按指定字段升序排列
+rg	--sortr	按指定字段降序排列
+rg	--json	逐行输出 JSON
+rg	--color	设置何时显示颜色
+rg	--stats	显示搜索统计
+rg	--help	查看帮助
+rg	--version	查看版本
+eza	--long	显示文件详细信息
+eza	--all	包含隐藏文件
+eza	--almost-all	显示隐藏文件，省略当前和上级目录
+eza	--tree	按树形结构显示目录
+eza	--level	限制递归深度
+eza	--icons	设置何时显示图标
+eza	--color	设置何时显示颜色
+eza	--color-scale	按字段数值着色
+eza	--color-scale-mode	选择渐变色或固定色
+eza	--sort	按指定字段排序
+eza	--reverse	反转排序结果
+eza	--group-directories-first	优先显示目录
+eza	--only-dirs	只列出目录
+eza	--only-files	只列出文件
+eza	--git	显示文件的 Git 状态
+eza	--git-ignore	跳过 Git 忽略的文件
+eza	--git-repos	显示 Git 仓库状态
+eza	--total-size	统计目录总大小
+eza	--bytes	按字节显示大小
+eza	--time	选择显示的时间字段
+eza	--time-style	设置时间格式
+eza	--ignore-glob	按模式排除文件
+eza	--recurse	递归列出子目录
+eza	--oneline	每行显示一项
+eza	--header	显示列标题
+eza	--hyperlink	为路径添加超链接
+eza	--octal-permissions	用八进制显示权限
+eza	--version	查看版本
+zoxide	query	查找常用目录
+zoxide	add	添加目录或提高其分数
+zoxide	remove	从记录中移除目录
+zoxide	edit	编辑目录记录
+zoxide	init	生成 Shell 配置
+zoxide	import	导入其他工具的目录记录
+zoxide	--help	查看帮助
+zoxide	--version	查看版本
+zoxide query	--interactive	交互选择目录
+zoxide query	--list	列出所有匹配目录
+zoxide query	--score	同时显示分数
+zoxide query	--all	包含已不可用的目录
+zoxide query	--base-dir	限制搜索范围
+zoxide query	--exclude	排除指定目录
+zoxide add	--score	指定增加的分数
+zoxide init	--cmd	指定跳转命令名称
+zoxide init	--hook	指定目录评分更新时机
+zoxide init	--no-cmd	跳过跳转命令定义
+zoxide import	--from	指定来源工具
+zoxide import	--merge	合并到已有记录
+fd	--hidden	包含隐藏文件和目录
+fd	--no-ignore	不应用忽略规则
+fd	--type	按文件类型筛选
+fd	--extension	按扩展名筛选
+fd	--exclude	按路径模式排除文件
+fd	--glob	按通配符模式搜索
+fd	--fixed-strings	按字面匹配搜索词
+fd	--ignore-case	忽略大小写
+fd	--case-sensitive	区分大小写
+fd	--full-path	匹配完整路径
+fd	--absolute-path	显示绝对路径
+fd	--max-depth	限制搜索目录深度
+fd	--min-depth	设置最小搜索深度
+fd	--size	按文件大小筛选
+fd	--changed-within	筛选指定时间后修改的文件
+fd	--changed-before	筛选指定时间前修改的文件
+fd	--follow	跟随符号链接
+fd	--print0	用空字符分隔路径
+fd	--list-details	显示文件详细信息
+fd	--color	设置何时显示颜色
+fd	--help	查看帮助
+bat	--language	指定语法高亮语言
+bat	--list-languages	列出支持的语言
+bat	--theme	设置高亮主题
+bat	--list-themes	列出高亮主题
+bat	--style	选择显示的样式元素
+bat	--color	设置何时显示颜色
+bat	--paging	设置何时分页
+bat	--wrap	设置长行换行方式
+bat	--decorations	设置何时显示边框等装饰
+bat	--plain	以简洁样式显示
+bat	--number	显示行号
+bat	--line-range	只显示指定行范围
+bat	--highlight-line	高亮指定行
+bat	--diff	只显示 Git 变更行
+bat	--diff-context	指定变更行前后的行数
+bat	--show-all	显示不可打印字符
+bat	--tabs	设置制表符宽度
+bat	--help	查看帮助
+fzf	--query	设置初始搜索词
+fzf	--filter	直接输出匹配结果
+fzf	--exact	使用精确匹配
+fzf	--ignore-case	忽略大小写
+fzf	--no-sort	保留原有顺序
+fzf	--select-1	自动选中唯一匹配项
+fzf	--exit-0	无匹配时直接退出
+fzf	--cycle	首尾循环选择
+fzf	--ansi	识别 ANSI 颜色
+fzf	--height	设置选择窗口高度
+fzf	--layout	选择窗口布局
+fzf	--prompt	设置输入提示符
+fzf	--preview	指定预览命令
+fzf	--preview-window	设置预览窗口布局
+fzf	--delimiter	指定字段分隔表达式
+fzf	--nth	限定参与搜索的字段
+fzf	--read0	按空字符分隔输入
+fzf	--print0	用空字符分隔输出
+fzf	--help	查看帮助
+jq	--raw-output	直接输出字符串内容
+jq	--raw-input	每行按原始字符串读入
+jq	--compact-output	每个结果压缩为一行
+jq	--slurp	将全部输入合并成数组
+jq	--null-input	以 null 作为输入
+jq	--sort-keys	按键名排序输出
+jq	--color-output	强制彩色输出
+jq	--monochrome-output	关闭彩色输出
+jq	--join-output	直接输出字符串且不换行
+jq	--ascii-output	转义非 ASCII 字符
+jq	--exit-status	根据结果设置退出状态
+jq	--stream	流式解析输入
+jq	--unbuffered	逐个结果刷新输出
+jq	--tab	用制表符缩进
+jq	--version	查看版本
+sort	-n	按数值排序
+sort	-r	倒序排列
+sort	-u	去掉排序键重复的行
+sort	-k	指定排序字段
+sort	-t	指定字段分隔符
+sort	-h	按带单位的大小排序
+sort	-V	按版本号排序
+sort	-f	忽略大小写
+sort	-b	忽略行首空白
+sort	-s	保持排序键相同的行的顺序
+sort	-m	合并已排序的文件
+sort	-o	指定输出文件
+sort	-c	检查是否已排序
+cut	-d	指定字段分隔符
+cut	-f	选取指定字段
+cut	-c	选取指定字符位置
+cut	-b	选取指定字节位置
+cut	-s	跳过没有分隔符的行
+cut	-w	按空格和制表符分隔
+cut	-n	保留多字节字符的完整性
+uniq	-c	显示每组相邻行的次数
+uniq	-d	每组重复行只显示一次
+uniq	-u	只显示没有相邻重复的行
+uniq	-i	忽略大小写
+uniq	-f	跳过开头的指定字段数
+uniq	-s	跳过开头的指定字符数
+wc	-l	统计行数
+wc	-w	统计单词数
+wc	-c	统计字节数
+wc	-m	统计字符数
+wc	-L	显示最长行的长度
+tr	-d	删除指定字符
+tr	-s	合并连续重复字符
+tr	-C	对指定字符集取补集
+tr	-c	对指定字符值集合取补集
+tr	-u	关闭输出缓冲
+diff	-u	以统一格式显示差异
+diff	-y	并排比较
+diff	-q	只报告文件是否不同
+diff	-i	忽略大小写
+diff	-w	忽略全部空白
+diff	-b	忽略空白数量的变化
+diff	-B	忽略只有空行的变化
+diff	-a	把所有文件视为文本
+diff	-c	显示带上下文的差异
+file	-b	只显示文件类型
+file	-I	显示 MIME 类型和编码
+file	-L	跟随符号链接
+file	-h	不跟随符号链接
+file	-f	从指定文件读取文件名
+file	-k	列出所有匹配类型
+file	-z	检查压缩包内的数据
+du	-h	用易读单位显示大小
+du	-s	只显示各路径的总大小
+du	-d	限制显示的目录深度
+du	-a	同时列出单个文件
+du	-c	显示所有路径的总计
+du	-k	以 KiB 为单位
+du	-m	以 MiB 为单位
+du	-x	只统计当前文件系统
+du	-P	不跟随符号链接
+df	-h	用易读的二进制单位显示容量
+df	-H	用易读的十进制单位显示容量
+df	-i	显示 inode 使用情况
+df	-l	只显示本地文件系统
+df	-a	包含隐藏的挂载点
+df	-k	以 KiB 为单位
+df	-m	以 MiB 为单位
+df	-g	以 GiB 为单位
+find	-E	使用扩展正则表达式
+find	-L	跟随所有符号链接
+find	-H	只跟随命令行指定的符号链接
+find	-P	不跟随符号链接
+find	-d	先访问子项再访问目录
+find	-s	按字典顺序遍历
+find	-x	只搜索当前文件系统
+find	-f	指定起始路径
+tree	-L	限制显示的目录深度
+tree	-d	只列出目录
+tree	-a	包含隐藏文件
+tree	-I	排除匹配模式的文件
+tree	-P	只显示匹配模式的文件
+tree	-f	显示完整路径
+tree	-h	用易读单位显示大小
+tree	-p	显示文件权限
+tree	-J	输出 JSON
+tree	--dirsfirst	优先显示目录
+tree	--gitignore	遵守 Git 忽略规则
+tree	--prune	跳过空目录
+tree	--du	统计各目录的总大小
+tree	--sort	指定排序方式
+tree	--noreport	隐藏末尾的数量统计
+less	-N	显示行号
+less	-S	截断超出屏幕宽度的行
+less	-R	保留 ANSI 颜色
+less	-F	内容不足一屏时直接退出
+less	-I	搜索时忽略大小写
+less	-i	搜索词全小写时忽略大小写
+less	-p	跳到首个匹配位置
+less	-s	合并连续空行
+less	-G	关闭匹配高亮
+less	-M	显示详细提示
+xargs	-0	以空字符分隔输入
+xargs	-I	指定参数占位符
+xargs	-n	限制每次执行的参数个数
+xargs	-P	设置最大并行进程数
+xargs	-L	限制每次读取的行数
+xargs	-t	执行前打印命令
+xargs	-p	每次执行前请求确认
+xargs	-s	限制命令行字节数
+tee	-a	追加到文件末尾
+tee	-i	忽略中断信号
+date	-u	使用 UTC 时间
+date	-j	只转换日期，不修改系统时间
+date	-f	指定输入日期格式
+date	-r	显示时间戳或文件修改时间
+date	-v	调整显示的日期或时间
+date	-R	按 RFC 2822 格式显示
+ln	-s	创建符号链接
+ln	-i	覆盖已有文件前确认
+ln	-n	不跟随指向目录的目标链接
+ln	-v	显示创建的链接
+ln	-L	跟随源符号链接
+ln	-P	为源符号链接本身创建硬链接
+stat	-f	指定输出格式
+stat	-t	指定时间格式
+stat	-L	显示符号链接目标的信息
+stat	-l	以长列表格式显示
+stat	-n	不追加换行符
+stat	-r	显示原始数值
+stat	-x	显示详细文件信息
+gzip	-d	解压文件
+gzip	-k	保留输入文件
+gzip	-c	将结果写入标准输出
+gzip	-l	显示压缩文件信息
+gzip	-t	检查压缩文件完整性
+gzip	-r	递归处理目录
+gzip	-q	减少输出
+gzip	-v	显示处理详情
+gzip	-S	指定压缩文件后缀
+zip	-r	递归打包目录
+zip	-q	减少输出
+zip	-v	显示处理详情
+zip	-e	加密压缩包
+zip	-j	只保存文件名
+zip	-y	保留符号链接
+zip	-T	检查压缩包完整性
+zip	-X	省略额外文件属性
+zip	-0	仅打包，不压缩
+zip	-1	优先压缩速度
+zip	-9	优先压缩率
+unzip	-l	列出压缩包内容
+unzip	-d	指定解压目录
+unzip	-t	检查压缩包完整性
+unzip	-n	不覆盖已有文件
+unzip	-p	将文件内容写入标准输出
+unzip	-j	忽略压缩包中的目录结构
+unzip	-q	减少输出
+unzip	-v	显示详细列表
+unzip	-C	匹配文件名时忽略大小写
+unzip	-x	排除指定文件
+ps	-A	显示所有进程
+ps	-a	包含其他用户的终端进程
+ps	-x	包含没有控制终端的进程
+ps	-p	按进程 ID 筛选
+ps	-o	指定输出列
+ps	-U	按实际用户筛选
+ps	-t	按终端筛选
+ps	-m	按内存使用量排序
+ps	-r	按 CPU 使用率排序
+ps	-l	显示长格式进程信息
+ps	-f	显示完整格式进程信息
+ps	-w	加宽输出
+tmux	list-sessions	列出会话
+tmux	new-session	新建会话
+tmux	attach-session	连接到会话
+tmux	detach-client	断开客户端连接
+tmux	rename-session	重命名会话
+tmux	switch-client	切换客户端的会话
+tmux	list-windows	列出窗口
+tmux	new-window	新建窗口
+tmux	select-window	选中窗口
+tmux	list-panes	列出窗格
+tmux	split-window	拆分窗格
+tmux	capture-pane	获取窗格内容
+tmux	list-keys	列出按键绑定
+tmux	show-options	查看选项
+tmux	source-file	加载配置文件
+tmux	kill-session	关闭指定会话
+tmux	-V	查看版本
+tmux	-f	指定配置文件
+tmux	-L	指定套接字名称
+tmux list-sessions	-F	指定输出格式
+tmux new-session	-s	指定新会话名称
+tmux new-session	-d	在后台创建会话
+tmux new-session	-c	指定起始目录
+tmux new-session	-n	指定初始窗口名称
+tmux new-session	-A	同名会话已存在时直接连接
+tmux attach-session	-t	指定目标会话
+tmux attach-session	-d	断开此会话的其他客户端
+tmux attach-session	-r	以只读模式连接
+tmux new-window	-n	指定新窗口名称
+tmux new-window	-c	指定起始目录
+tmux split-window	-h	左右拆分窗格
+tmux split-window	-v	上下拆分窗格
+tmux split-window	-l	指定新窗格大小
+tmux split-window	-c	指定起始目录
+tmux split-window	-t	指定目标窗格
+tmux kill-session	-t	指定要关闭的会话
+cat	-n	显示全部行号
+cat	-b	只为非空行编号
+cat	-s	合并连续空行
+cat	-e	显示不可打印字符和行尾标记
+cat	-t	显示制表符等不可打印字符
+cat	-u	关闭输出缓冲
+cat	-v	显示不可打印字符

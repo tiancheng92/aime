@@ -62,6 +62,7 @@ final class ShortcutGestureRecognizer {
                 let timer = DispatchWorkItem { [weak self] in
                     guard let self, pending == chord else { return }
                     pending = nil
+                    singleTimer = nil
                     if let single { action?(single, false) }
                 }
                 singleTimer = timer
@@ -71,6 +72,8 @@ final class ShortcutGestureRecognizer {
         trigger = nil
         cancelHeldRecording = nil
         heldActions = [:]
+        holdFired = false
+        second = false
         return true
     }
 
@@ -84,6 +87,7 @@ final class ShortcutGestureRecognizer {
     }
 
     func cancel() {
+        guard held != nil || immediateChord != nil || pending != nil else { return }
         let cancelRecording = held != nil && holdFired && heldActions[.hold] == .dictate ? cancelHeldRecording : nil
         holdTimer?.cancel(); holdTimer = nil
         singleTimer?.cancel(); singleTimer = nil

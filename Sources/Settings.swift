@@ -258,24 +258,32 @@ final class ShortcutSettings {
         let slots = gestures(for: action)
         return slots.indices.contains(slot) ? slots[slot] : action.standard(slot: slot)
     }
-    var allGestureKeys: [ShortcutKey] {
-        gestureSlots.values.flatMap { $0 }.map(\.key).filter { !$0.chord.isEmpty }
-    }
-    var usesLanguageKey: Bool {
-        gestureSlots.values.flatMap { $0 }.contains { $0.key.chord.hasPrefix("\(kVK_F20):") }
-    }
-    var usesGlobeGesture: Bool {
-        gestureSlots.values.flatMap { $0 }.contains { $0.key.chord == ShortcutKey.globeKey.chord }
-    }
-    func gestureActions(for chord: String) -> [ShortcutGesture: GestureAction] {
-        guard !chord.isEmpty else { return [:] }
-        var result: [ShortcutGesture: GestureAction] = [:]
+    // Key events vastly outnumber edits to the bindings. Build the reverse
+    // lookups on reload, before notifying any hot-key or gesture observers.
+    private var actionsByChord = [String: [ShortcutAction]]()
+    private var gesturesByChord = [String: [ShortcutGesture: GestureAction]]()
+    private(set) var allGestureKeys = [ShortcutKey]()
+    private(set) var usesLanguageKey = false
+    private(set) var usesGlobeGesture = false
+
+    private func indexBindings() {
+        actionsByChord.removeAll(keepingCapacity: true)
+        for (action, key) in bindings where !key.chord.isEmpty {
+            actionsByChord[key.chord, default: []].append(action)
+        }
+        allGestureKeys = gestureSlots.values.flatMap { $0 }.map(\.key).filter { !$0.chord.isEmpty }
+        usesLanguageKey = allGestureKeys.contains { $0.chord.hasPrefix("\(kVK_F20):") }
+        usesGlobeGesture = allGestureKeys.contains { $0.chord == ShortcutKey.globeKey.chord }
+        gesturesByChord.removeAll(keepingCapacity: true)
         for action in GestureAction.allCases {
-            for binding in gestures(for: action) where binding.key.chord == chord {
-                result[binding.gesture] = action
+            for binding in gestures(for: action) where !binding.key.chord.isEmpty {
+                gesturesByChord[binding.key.chord, default: [:]][binding.gesture] = action
             }
         }
-        return result
+    }
+
+    func gestureActions(for chord: String) -> [ShortcutGesture: GestureAction] {
+        gesturesByChord[chord] ?? [:]
     }
     var onBindingsChanged: (() -> Void)?
     func key(for action: ShortcutAction) -> ShortcutKey? { bindings[action] }
@@ -431,6 +439,7 @@ final class ShortcutSettings {
             loadError = error.localizedDescription
             gestureSlots = [:]
             bindings = Dictionary(uniqueKeysWithValues: ShortcutAction.all.map { ($0, $0.standard) })
+            indexBindings()
             sqlite3_close(database)
             database = nil
         }
@@ -478,7 +487,7 @@ final class ShortcutSettings {
 
     func action(for event: NSEvent, phase: InputPhase = .composing) -> ShortcutAction? {
         let chord = ShortcutKey.chord(code: Int(event.keyCode), modifiers: event.modifierFlags)
-        return bindings.first { $0.value.chord == chord && $0.key.phases.contains(phase) }?.key
+        return actionsByChord[chord]?.first { $0.phases.contains(phase) }
     }
 
     func label(for action: ShortcutAction) -> String {
@@ -599,6 +608,7 @@ final class ShortcutSettings {
         let changed = updated != gestureSlots || next != bindings
         gestureSlots = updated
         bindings = next
+        if changed || actionsByChord.isEmpty { indexBindings() }
         if changed { onBindingsChanged?() }
     }
 

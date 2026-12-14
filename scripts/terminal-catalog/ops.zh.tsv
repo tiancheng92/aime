@@ -1,0 +1,495 @@
+kubectl	apply	应用资源清单
+kubectl	create	创建资源
+kubectl	diff	比较清单与集群中的资源
+kubectl	edit	在编辑器中修改资源
+kubectl	delete	删除指定资源
+kubectl	run	用指定镜像启动 Pod
+kubectl	patch	局部更新资源
+kubectl	rollout	管理工作负载发布
+kubectl	scale	调整副本数
+kubectl	set	更新资源的指定字段
+kubectl	events	列出集群事件
+kubectl	wait	等待资源满足条件
+kubectl	explain	查看资源字段说明
+kubectl	api-resources	列出可用的 API 资源
+kubectl	api-versions	列出可用的 API 版本
+kubectl	cluster-info	查看集群信息
+kubectl	label	更新资源标签
+kubectl	annotate	更新资源注解
+kubectl	expose	为资源创建服务
+kubectl	cp	在本机和容器之间复制文件
+kubectl	port-forward	将本机端口转发到 Pod
+kubectl	kustomize	生成自定义资源清单
+kubectl	--namespace	指定命名空间
+kubectl	--context	指定集群上下文
+kubectl	--request-timeout	设置单次请求超时
+kubectl apply	--filename	指定清单文件或目录
+kubectl apply	--kustomize	指定 Kustomize 目录
+kubectl apply	--dry-run	指定试运行方式
+kubectl apply	--server-side	由服务端合并配置
+kubectl apply	--recursive	递归读取清单目录
+kubectl apply	--validate	设置字段校验方式
+kubectl apply	--selector	按标签筛选资源
+kubectl apply	--field-manager	指定字段管理器
+kubectl apply	--output	指定输出格式
+kubectl create	deployment	创建部署
+kubectl create	namespace	创建命名空间
+kubectl create	configmap	创建配置映射
+kubectl create	service	创建服务
+kubectl create	job	创建一次性任务
+kubectl create	cronjob	创建定时任务
+kubectl create	ingress	创建路由入口
+kubectl create	serviceaccount	创建服务账号
+kubectl create	--filename	指定清单文件或目录
+kubectl create	--dry-run	指定试运行方式
+kubectl create	--output	指定输出格式
+kubectl create deployment	--image	指定容器镜像
+kubectl create deployment	--replicas	指定副本数
+kubectl create deployment	--port	指定容器端口
+kubectl create deployment	--dry-run	指定试运行方式
+kubectl create deployment	--output	指定输出格式
+kubectl diff	--filename	指定清单文件或目录
+kubectl diff	--kustomize	指定 Kustomize 目录
+kubectl diff	--server-side	由服务端合并配置后比较
+kubectl diff	--recursive	递归读取清单目录
+kubectl edit	--filename	指定清单文件或目录
+kubectl edit	--output	指定编辑格式
+kubectl delete	--filename	按清单指定资源
+kubectl delete	--dry-run	指定试运行方式
+kubectl delete	--interactive	删除前交互确认
+kubectl delete	--ignore-not-found	忽略已不存在的资源
+kubectl delete	--timeout	设置等待超时
+kubectl run	--image	指定容器镜像
+kubectl run	--restart	指定 Pod 重启策略
+kubectl run	--port	指定容器端口
+kubectl run	--labels	设置 Pod 标签
+kubectl run	--image-pull-policy	指定镜像拉取策略
+kubectl run	--dry-run	指定试运行方式
+kubectl run	--output	指定输出格式
+kubectl run	--stdin	保持标准输入打开
+kubectl run	--tty	分配交互终端
+kubectl run	--rm	在附加的进程退出后删除 Pod
+kubectl patch	--type	选择补丁类型
+kubectl patch	--patch-file	指定补丁文件
+kubectl patch	--patch	直接传入补丁内容
+kubectl patch	--dry-run	指定试运行方式
+kubectl patch	--subresource	指定目标子资源
+kubectl patch	--output	指定输出格式
+kubectl rollout	status	跟踪发布状态
+kubectl rollout	history	查看发布历史
+kubectl rollout	restart	滚动重启工作负载
+kubectl rollout	undo	回滚发布
+kubectl rollout	pause	暂停发布
+kubectl rollout	resume	恢复发布
+kubectl rollout status	--revision	跟踪指定修订版本
+kubectl rollout status	--timeout	设置等待超时
+kubectl rollout status	--watch	持续观察发布进度
+kubectl rollout history	--revision	查看指定修订版本
+kubectl rollout restart	--selector	按标签筛选资源
+kubectl scale	--replicas	指定目标副本数
+kubectl scale	--current-replicas	校验当前副本数
+kubectl scale	--dry-run	指定试运行方式
+kubectl scale	--timeout	设置等待超时
+kubectl set	image	更新容器镜像
+kubectl set	resources	调整资源请求和限制
+kubectl set	selector	更新资源选择器
+kubectl set image	--selector	按标签筛选资源
+kubectl set image	--dry-run	指定试运行方式
+kubectl events	--for	指定关联资源
+kubectl events	--types	筛选事件类型
+kubectl events	--all-namespaces	查看全部命名空间
+kubectl events	--watch	持续观察新事件
+kubectl wait	--for	指定等待条件
+kubectl wait	--timeout	设置等待超时
+kubectl wait	--selector	按标签筛选资源
+kubectl explain	--recursive	递归显示所有字段
+kubectl explain	--api-version	指定 API 版本
+kubectl api-resources	--api-group	按 API 组筛选
+kubectl api-resources	--verbs	按支持的操作筛选
+kubectl api-resources	--sort-by	指定排序字段
+kubectl label	--list	列出现有标签
+kubectl label	--selector	按标签筛选资源
+kubectl label	--dry-run	指定试运行方式
+kubectl annotate	--list	列出现有注解
+kubectl annotate	--dry-run	指定试运行方式
+kubectl expose	--type	选择服务类型
+kubectl expose	--port	指定服务端口
+kubectl expose	--target-port	指定目标容器端口
+kubectl expose	--protocol	指定传输协议
+kubectl expose	--name	指定服务名称
+kubectl cp	--container	指定目标容器
+kubectl cp	--retries	设置从容器复制时的重试次数
+kubectl port-forward	--address	指定本机监听地址
+kubectl port-forward	--pod-running-timeout	设置等待 Pod 运行的时限
+kubectl kustomize	--output	指定清单输出位置
+git	clone	克隆仓库
+git	init	初始化仓库
+git	stash	暂存和恢复工作区更改
+git	merge	合并分支
+git	rebase	在新基线上重放提交
+git	cherry-pick	应用指定提交
+git	revert	创建撤销更改的提交
+git	restore	恢复文件
+git	reset	重置当前分支或暂存区
+git	remote	管理远程仓库
+git	tag	管理标签
+git	blame	逐行查看最后修改记录
+git	worktree	管理附加工作树
+git	submodule	管理子模块
+git	reflog	查看引用变更记录
+git	rev-parse	解析版本和仓库路径
+git	ls-files	查看索引和工作区文件
+git	ls-remote	查看远程引用
+git	grep	搜索仓库中的文本
+git	describe	用标签描述提交
+git	archive	将指定版本打包
+git	mv	移动文件或重命名
+git	rm	移除已跟踪文件
+git clone	--branch	指定检出分支
+git clone	--depth	限制克隆历史深度
+git clone	--single-branch	只克隆一个分支
+git clone	--recurse-submodules	同时克隆子模块
+git clone	--filter	设定对象过滤条件
+git clone	--bare	创建裸仓库
+git clone	--no-checkout	克隆后不检出文件
+git clone	--origin	指定远程仓库名称
+git init	--initial-branch	指定初始分支名称
+git init	--bare	创建裸仓库
+git stash	push	保存当前更改
+git stash	list	列出保存的更改
+git stash	show	查看保存的差异
+git stash	pop	恢复更改并移除对应记录
+git stash	apply	恢复更改并保留记录
+git stash	branch	基于保存的更改创建分支
+git stash	drop	移除指定记录
+git stash push	--message	添加说明
+git stash push	--include-untracked	包含未跟踪文件
+git stash push	--keep-index	保留已暂存的更改
+git stash push	--staged	只保存已暂存的更改
+git stash pop	--index	同时恢复暂存状态
+git merge	--ff-only	仅允许快进合并
+git merge	--no-ff	始终创建合并提交
+git merge	--no-commit	合并后暂不提交
+git merge	--squash	将更改合并到暂存区
+git merge	--continue	解决冲突后继续合并
+git merge	--abort	中止当前合并
+git rebase	--interactive	交互式调整提交
+git rebase	--onto	指定新的基线
+git rebase	--continue	解决冲突后继续变基
+git rebase	--abort	中止当前变基
+git rebase	--autostash	自动保存和恢复工作区更改
+git rebase	--autosquash	自动整理修正提交
+git cherry-pick	--no-commit	只应用更改，不创建提交
+git cherry-pick	--continue	解决冲突后继续应用
+git cherry-pick	--abort	中止本次应用
+git revert	--no-commit	只撤销更改，不创建提交
+git revert	--continue	解决冲突后继续撤销
+git revert	--abort	中止本次撤销
+git restore	--staged	恢复暂存区内容
+git restore	--source	指定恢复来源
+git restore	--worktree	恢复工作区内容
+git restore	--patch	按区块选择更改
+git reset	--soft	仅移动分支指针
+git reset	--mixed	重置暂存区并保留工作区
+git reset	--patch	按区块取消暂存
+git remote	--verbose	显示远程仓库地址
+git remote	add	添加远程仓库
+git remote	show	查看远程仓库详情
+git remote	get-url	查看远程地址
+git remote	set-url	设置远程地址
+git remote	rename	重命名远程仓库
+git remote	remove	移除远程仓库配置
+git remote	update	获取远程更新
+git tag	--list	列出标签
+git tag	--annotate	创建附注标签
+git tag	--message	指定标签说明
+git tag	--sort	指定排序字段
+git tag	--contains	列出包含指定提交的标签
+git blame	-L	限定行范围
+git blame	-w	忽略空白变化
+git blame	--show-email	显示作者邮箱
+git worktree	list	列出工作树
+git worktree	add	创建附加工作树
+git worktree	move	移动工作树
+git worktree	remove	移除指定工作树
+git worktree add	-b	新建分支并检出
+git worktree add	--detach	以分离 HEAD 模式检出
+git worktree list	--porcelain	按机器可读格式输出
+git submodule	status	查看子模块状态
+git submodule	add	添加子模块
+git submodule	init	初始化子模块配置
+git submodule	update	更新检出的子模块
+git submodule	sync	同步子模块地址
+git submodule update	--init	初始化尚未注册的子模块
+git submodule update	--recursive	递归更新嵌套子模块
+git submodule update	--remote	根据远程分支更新
+git rev-parse	--show-toplevel	显示工作树根目录
+git rev-parse	--short	缩短对象 ID
+git rev-parse	--abbrev-ref	显示简短引用名称
+git ls-files	--others	列出未跟踪文件
+git ls-files	--modified	列出已修改文件
+git ls-files	--deleted	列出已删除文件
+git ls-files	--exclude-standard	应用标准忽略规则
+git grep	--line-number	显示行号
+git grep	--ignore-case	忽略大小写
+git grep	--fixed-strings	按字面匹配搜索词
+git describe	--tags	同时使用轻量标签
+git describe	--always	找不到标签时显示提交 ID
+git archive	--format	指定归档格式
+git archive	--output	指定输出文件
+git rm	--cached	仅从索引移除文件
+git rm	--dry-run	预览将移除的文件
+docker	run	创建并运行容器
+docker	build	从构建上下文生成镜像
+docker	pull	拉取镜像
+docker	push	推送镜像
+docker	image	管理本地镜像
+docker	network	管理容器网络
+docker	volume	管理数据卷
+docker	context	管理连接上下文
+docker	system	查看系统信息和资源占用
+docker	info	查看 Docker 服务信息
+docker	version	查看客户端和服务端版本
+docker	search	搜索 Docker Hub 中的镜像
+docker	--context	指定连接上下文
+docker	--host	指定服务端地址
+docker	--debug	启用调试输出
+docker run	--name	指定容器名称
+docker run	--rm	退出时自动删除容器
+docker run	--detach	在后台运行
+docker run	--interactive	保持标准输入打开
+docker run	--tty	分配伪终端
+docker run	--publish	映射容器端口
+docker run	--volume	挂载目录或数据卷
+docker run	--mount	指定挂载方式
+docker run	--network	指定容器网络
+docker run	--restart	设置重启策略
+docker run	--platform	指定运行平台
+docker run	--pull	指定镜像拉取策略
+docker run	--workdir	指定容器工作目录
+docker run	--entrypoint	指定容器入口程序
+docker run	--user	指定运行用户
+docker run	--cpus	设置 CPU 配额
+docker run	--memory	限制内存用量
+docker run	--read-only	以只读方式挂载根文件系统
+docker build	--tag	设置镜像名称和标签
+docker build	--file	指定 Dockerfile
+docker build	--progress	设置构建进度显示方式
+docker build	--platform	指定目标平台
+docker build	--target	指定目标构建阶段
+docker build	--build-arg	传入构建参数
+docker build	--no-cache	不使用构建缓存
+docker build	--pull	尝试拉取更新的基础镜像
+docker build	--quiet	仅显示构建结果 ID
+docker pull	--platform	指定镜像平台
+docker pull	--all-tags	拉取所有标签
+docker pull	--quiet	减少输出
+docker push	--all-tags	推送所有标签
+docker image	ls	列出镜像
+docker image	inspect	查看镜像详情
+docker image	history	查看镜像分层历史
+docker image	tag	为镜像添加标签
+docker image	load	从归档加载镜像
+docker image	save	将镜像保存为归档
+docker network	ls	列出网络
+docker network	inspect	查看网络详情
+docker network	create	创建网络
+docker network ls	--filter	按条件筛选网络
+docker network ls	--format	设置输出格式
+docker volume	ls	列出数据卷
+docker volume	inspect	查看数据卷详情
+docker volume	create	创建数据卷
+docker context	ls	列出连接上下文
+docker context	show	显示当前连接上下文
+docker context	use	切换连接上下文
+docker system	df	查看磁盘使用情况
+docker system	info	查看系统信息
+docker system	events	跟踪服务端事件
+docker system df	--verbose	显示详细占用情况
+docker search	--limit	限制返回数量
+docker search	--filter	按条件筛选镜像
+docker-compose	up	创建并启动服务
+docker-compose	down	停止并移除容器和网络
+docker-compose	build	构建服务镜像
+docker-compose	ps	查看容器状态
+docker-compose	logs	查看服务日志
+docker-compose	exec	在运行中的容器执行命令
+docker-compose	run	创建一次性容器执行命令
+docker-compose	start	启动已有容器
+docker-compose	stop	停止服务
+docker-compose	restart	重启服务
+docker-compose	ls	列出 Compose 项目
+docker-compose	config	渲染并检查配置
+docker-compose	pull	拉取服务镜像
+docker-compose	push	推送服务镜像
+docker-compose	images	列出服务使用的镜像
+docker-compose	stats	查看容器资源用量
+docker-compose	version	查看 Compose 版本
+docker-compose	--file	指定 Compose 配置文件
+docker-compose	--project-name	指定项目名称
+docker-compose	--profile	启用指定配置组
+docker-compose	--project-directory	指定项目工作目录
+docker-compose	--progress	设置进度显示方式
+docker-compose	--dry-run	预览将执行的操作
+docker-compose up	--detach	在后台运行
+docker-compose up	--build	启动前构建镜像
+docker-compose up	--no-deps	不启动依赖服务
+docker-compose up	--wait	等待服务运行或通过健康检查
+docker-compose up	--scale	设置服务副本数
+docker-compose up	--pull	设置镜像拉取策略
+docker-compose down	--timeout	指定停止超时秒数
+docker-compose build	--no-cache	不使用构建缓存
+docker-compose build	--pull	尝试拉取更新的基础镜像
+docker-compose logs	--follow	持续跟踪日志
+docker-compose logs	--tail	指定每个容器的末尾行数
+docker-compose logs	--since	指定日志起始时间
+docker-compose logs	--timestamps	显示时间戳
+docker-compose ps	--all	包含已停止的容器
+docker-compose ps	--format	指定输出格式
+docker-compose ps	--services	只显示服务名称
+docker-compose run	--rm	退出时自动删除容器
+docker-compose run	--no-deps	不启动依赖服务
+docker-compose exec	--user	指定执行用户
+docker-compose exec	--workdir	指定容器工作目录
+docker-compose exec	--no-tty	不分配伪终端
+docker-compose config	--services	列出服务名称
+docker-compose config	--quiet	只检查配置是否有效
+helm	list	列出已安装的发行版
+helm	install	安装 Chart
+helm	upgrade	升级发行版
+helm	uninstall	卸载发行版
+helm	template	在本地渲染模板
+helm	show	查看 Chart 内容
+helm	get	获取已安装发行版信息
+helm	status	查看发行版状态
+helm	history	查看发行版历史
+helm	rollback	回滚到指定修订版本
+helm	repo	管理 Chart 仓库
+helm	search	搜索可用的 Chart
+helm	lint	检查 Chart 格式
+helm	dependency	管理 Chart 依赖
+helm	pull	下载 Chart
+helm	package	打包 Chart
+helm	create	创建 Chart 目录
+helm	version	查看 Helm 版本
+helm	--namespace	指定命名空间
+helm	--kube-context	指定集群上下文
+helm	--debug	显示调试信息
+helm list	--all-namespaces	查看所有命名空间
+helm list	--filter	按名称正则筛选
+helm list	--output	指定输出格式
+helm list	--failed	列出失败的发行版
+helm install	--values	指定参数文件
+helm install	--set	覆盖指定参数
+helm install	--version	指定 Chart 版本
+helm install	--create-namespace	自动创建目标命名空间
+helm install	--dry-run	模拟安装
+helm install	--wait	等待资源就绪
+helm install	--timeout	指定等待时限
+helm upgrade	--install	目标不存在时执行安装
+helm upgrade	--values	指定参数文件
+helm upgrade	--set	覆盖指定参数
+helm upgrade	--reuse-values	沿用上次发布的参数
+helm upgrade	--version	指定 Chart 版本
+helm upgrade	--dry-run	模拟升级
+helm upgrade	--wait	等待资源就绪
+helm upgrade	--timeout	指定等待时限
+helm template	--values	指定参数文件
+helm template	--set	覆盖指定参数
+helm template	--show-only	只输出指定模板
+helm template	--output-dir	指定清单输出目录
+helm template	--include-crds	同时输出自定义资源定义
+helm repo	add	添加仓库
+helm repo	list	列出仓库
+helm repo	update	更新仓库索引
+helm repo	remove	移除仓库配置
+helm search	repo	搜索已配置的仓库
+helm search	hub	搜索 Artifact Hub
+helm search repo	--versions	显示所有匹配版本
+helm show	values	查看默认参数
+helm show	chart	查看 Chart 元数据
+helm show	readme	查看使用说明
+helm get	values	查看发行版参数
+helm get	manifest	查看渲染后的资源清单
+helm get	notes	查看发行版说明
+helm dependency	list	列出依赖
+helm dependency	update	根据声明更新依赖
+helm dependency	build	根据锁定文件重建依赖
+helm lint	--strict	将警告视为错误
+helm pull	--untar	下载并解包
+helm pull	--version	指定 Chart 版本
+terraform	init	初始化工作目录
+terraform	plan	预览基础设施变更
+terraform	apply	应用执行计划
+terraform	validate	检查配置有效性
+terraform	fmt	规范化配置格式
+terraform	show	查看状态或已保存的计划
+terraform	output	查看输出值
+terraform	workspace	管理工作区
+terraform	state	管理资源状态
+terraform	providers	检查提供程序依赖
+terraform	graph	生成资源依赖图
+terraform	console	交互计算表达式
+terraform	import	将已有资源纳入状态管理
+terraform	version	查看 Terraform 版本
+terraform	-chdir	指定工作目录
+terraform init	-upgrade	更新模块和提供程序
+terraform init	-reconfigure	重新配置后端
+terraform init	-no-color	关闭彩色输出
+terraform plan	-out	指定执行计划保存路径
+terraform plan	-var-file	加载变量文件
+terraform plan	-target	指定目标资源
+terraform plan	-no-color	关闭彩色输出
+terraform plan	-detailed-exitcode	用退出码区分变更状态
+terraform plan	-refresh-only	仅预览状态刷新
+terraform apply	-parallelism	设置最大并发操作数
+terraform apply	-no-color	关闭彩色输出
+terraform fmt	-check	只检查格式
+terraform fmt	-diff	显示格式差异
+terraform fmt	-recursive	递归处理子目录
+terraform validate	-json	输出 JSON
+terraform output	-json	输出 JSON
+terraform output	-raw	直接输出原始值
+terraform workspace	list	列出工作区
+terraform workspace	show	显示当前工作区
+terraform workspace	new	创建工作区
+terraform workspace	select	切换工作区
+terraform state	list	列出状态中的资源
+terraform state	show	查看指定资源状态
+terraform providers	lock	更新提供程序依赖锁
+terraform providers	schema	查看提供程序结构定义
+minikube	start	启动本地集群
+minikube	stop	停止集群
+minikube	status	查看集群状态
+minikube	dashboard	访问集群仪表盘
+minikube	service	查看服务访问地址
+minikube	addons	管理集群插件
+minikube	logs	查看集群日志
+minikube	ip	显示节点 IP 地址
+minikube	image	管理集群镜像
+minikube	node	管理集群节点
+minikube	profile	选择集群配置
+minikube	version	查看版本
+minikube	--profile	指定集群配置
+minikube start	--driver	指定虚拟机或容器驱动
+minikube start	--cpus	设置 CPU 数量
+minikube start	--memory	设置内存大小
+minikube start	--disk-size	设置磁盘大小
+minikube start	--nodes	指定节点数量
+minikube start	--kubernetes-version	指定 Kubernetes 版本
+minikube start	--container-runtime	指定容器运行时
+minikube start	--addons	指定要启用的插件
+minikube status	--output	指定输出格式
+minikube service	list	列出服务访问地址
+minikube service	--url	只输出访问地址
+minikube service	--namespace	指定服务命名空间
+minikube dashboard	--url	只输出仪表盘地址
+minikube addons	list	列出可用插件
+minikube addons	enable	启用插件
+minikube addons	disable	停用插件
+minikube image	ls	列出可用镜像
+minikube image	load	将镜像载入集群
+minikube node	list	列出集群节点
+minikube profile	list	列出集群配置
+minikube logs	--follow	持续跟踪日志
+minikube logs	--length	指定显示的日志行数

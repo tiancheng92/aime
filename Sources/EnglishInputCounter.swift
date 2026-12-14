@@ -34,10 +34,12 @@ final class EnglishInputCounter {
         let size = text.utf16.count
         guard selected.location >= 0, selected.location < NSNotFound, selected.length >= 0,
               max(selected.length, size) < NSNotFound - selected.location,
-              target.marked.location == NSNotFound || target.marked.length == 0 else { return }
+              !target.hasMarkedText else { return }
         let range = NSRange(location: selected.location, length: size)
-        let oldLength = target.length
         let hadExpectedText = target.containsText(text, in: range)
+        // A different character at this range already proves an edit if it becomes
+        // the typed character. Only ambiguous cases need the client's length.
+        let oldLength = hadExpectedText == false ? nil : target.length
         var endAnchor: (text: String, range: NSRange)?
         let reportedLength = oldLength ?? 0
         if hadExpectedText == nil, selected.length == 0, reportedLength == 0 || reportedLength < selected.location,
@@ -60,6 +62,7 @@ final class EnglishInputCounter {
     }
 
     func finish() {
+        guard pending != nil else { return }
         _ = confirm()
         cancel()
     }
@@ -67,7 +70,7 @@ final class EnglishInputCounter {
     private func confirm() -> Bool {
         guard let edit = pending, edit.target.allowsAssistance,
               edit.target.selection == NSRange(location: NSMaxRange(edit.range), length: 0),
-              edit.target.marked.location == NSNotFound || edit.target.marked.length == 0,
+              !edit.target.hasMarkedText,
               edit.target.containsText(edit.text, in: edit.range) == true else { return false }
         // Moving a Vim caret across an identical letter can reproduce both caret and text.
         // Require a proven change in the document length or in this very range.

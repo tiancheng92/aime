@@ -6,10 +6,11 @@ mkdir -p .build dist
 stage=$(mktemp -d "$PWD/.build/bundle.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 app="$stage/AIME.app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Library/LaunchAgents"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Helpers" "$app/Contents/Library/LaunchAgents"
 cp Resources/Info.plist "$app/Contents/"
 cp Resources/io.github.tiancheng92.inputmethod.aime.select-at-login.plist "$app/Contents/Library/LaunchAgents/"
-cp -R Resources/{en.lproj,zh-Hans.lproj,AIMEInput.tiff,AIME.icns} "$app/Contents/Resources/"
+cp -R Resources/{en.lproj,zh-Hans.lproj,AIMEInput.tiff,AIME.icns,aime-focus.zsh,aime-focus.bash,aime-focus.fish,aime-completion.zsh,aime-terminal.zsh,TerminalCatalog} "$app/Contents/Resources/"
+xcrun clang -Os -target arm64-apple-macos27.0 Sources/aime-focus.c -o "$app/Contents/Helpers/aime-focus"
 scripts/prepare-engine.sh "$app"
 xcrun swiftc -O -swift-version 6 -target arm64-apple-macos27.0 \
     -I Engine/CRime -L "$app/Contents/Frameworks" -lrime -lsqlite3 \

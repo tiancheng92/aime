@@ -58,6 +58,7 @@ final class ThemeSwatch: NSButton {
     private func setHover(_ value: Bool) {
         guard hover != value else { return }
         hover = value
+        guard state != .on else { return }
         needsDisplay = true
         Self.animateChange(on: self)
     }

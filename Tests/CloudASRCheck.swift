@@ -87,6 +87,10 @@ enum CloudASRCheck {
         var wav = wave(rate: rate, frames: samples.count)
         wav.replaceSubrange(44..<wav.count, with: samples.withUnsafeBytes { Data($0) })
         let trimmed = CloudASR.trimSilence(wav)
+        // Data slices can start at nonzero indices. The scanner borrows
+        // the exact WAV span, without reading either surrounding byte.
+        let wrapped = Data([0xff]) + wav + Data([0xff])
+        precondition(CloudASR.trimSilence(wrapped.dropFirst().dropLast()) == trimmed)
         try CloudASR.validateWAV(trimmed)
         let seconds = Double(trimmed.count - 44) / Double(rate * 2)
         precondition(abs(seconds - 1.5) < 0.05, "裁掉首尾静音后应保留语音与前后各 0.5 秒：\(seconds)")

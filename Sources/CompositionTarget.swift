@@ -271,20 +271,20 @@ extension CompositionTarget {
 
     private static func matchingActiveApplication(for bundleID: String?,
                                                   frontmost: NSRunningApplication?,
-                                                  keyFocus: NSRunningApplication?) -> NSRunningApplication? {
-        guard let bundleID, !bundleID.isEmpty else { return keyFocus ?? frontmost }
+                                                  keyFocus: @autoclosure () -> NSRunningApplication?) -> NSRunningApplication? {
+        guard let bundleID, !bundleID.isEmpty else { return keyFocus() ?? frontmost }
         if let frontmost, frontmost.bundleIdentifier == bundleID { return frontmost }
-        if let keyFocus, keyFocus.bundleIdentifier == bundleID { return keyFocus }
+        if let focused = keyFocus(), focused.bundleIdentifier == bundleID { return focused }
         return nil
     }
 
     static func allowsSystemAssistance(hostBundleID: String?,
                                        secureInput: Bool,
                                        frontmostBundleID: String?,
-                                       keyFocusBundleID: String?) -> Bool {
+                                       keyFocusBundleID: @autoclosure () -> String?) -> Bool {
         guard !secureInput else { return false }
         guard let hostBundleID, !hostBundleID.isEmpty else { return true }
-        return frontmostBundleID == hostBundleID || keyFocusBundleID == hostBundleID
+        return frontmostBundleID == hostBundleID || keyFocusBundleID() == hostBundleID
     }
 
     private var activeSystemApplication: NSRunningApplication? {
@@ -318,7 +318,6 @@ extension CompositionTarget {
         case .system(let host):
             let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
             let hostID = host.bundleIdentifier()
-            if let hostID, !hostID.isEmpty, frontmost == hostID { return true }
             return Self.allowsSystemAssistance(
                 hostBundleID: hostID,
                 secureInput: false,
@@ -342,6 +341,12 @@ extension CompositionTarget {
         case .trial(let view): return view.markedRange()
         case .system(let host): return host.markedRange()
         }
+    }
+
+    var hasMarkedText: Bool {
+        // IMK may report either NSNotFound or a zero-length range for no preedit.
+        let range = marked
+        return range.location != NSNotFound && range.length != 0
     }
 
     var length: Int? {

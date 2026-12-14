@@ -300,7 +300,7 @@ final class MCPSettingsPane: NSView {
         let version = MCPServer.bundleVersion()
         do {
             let lexicon = try PinyinLexicon(url: databaseURL, domainDatabaseURL: domainDatabaseURL)
-            let count = try lexicon.personalWords().count
+            let count = try lexicon.personalWordCount()
             statusIcon.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)?
                 .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
             statusIcon.contentTintColor = .systemGreen

@@ -26,11 +26,14 @@ private final class UsageProgressBar: NSView {
 
     func update(ratio: CGFloat?, tint: NSColor) {
         let next = max(0, min(1, ratio ?? 0))
-        self.tint = tint
-        guard next != target else { needsDisplay = true; return }
+        if self.tint != tint {
+            self.tint = tint
+            needsDisplay = true
+        }
+        guard next != target else { return }
         from = self.ratio
         target = next
-        if window?.isVisible == true { animator.run() } else { self.ratio = next; needsDisplay = true }
+        animator.run(on: self)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -79,13 +82,17 @@ private final class UsageTrendChartView: NSView {
     private var selectedDay: String?
     private var metric = Metric.characters
     private var hoveredIndex: Int?
-    private var tracking: NSTrackingArea?
+    private var values = [Double]()
+    private var maxValue = 0.0
+    private var avgValue = 0.0
 
     override var isFlipped: Bool { true }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                       owner: self, userInfo: nil))
     }
 
     required init?(coder: NSCoder) { nil }
@@ -99,12 +106,24 @@ private final class UsageTrendChartView: NSView {
 
     func update(rows: [DailyUsage], selectedDay: String?, metric: Metric) {
         // rows arrive newest-first; show up to 14 most recent days left -> right.
-        let days = Array(rows.prefix(14).reversed())
-        let changed = metric != self.metric || days.map(value(for:)) != self.days.map(value(for:))
-        self.days = days
+        let recent = rows.prefix(14).reversed()
+        let changed = metric != self.metric || !days.elementsEqual(recent)
+        guard changed || selectedDay != self.selectedDay else { return }
         self.selectedDay = selectedDay
-        self.metric = metric
-        if changed && window?.isVisible == true { animator.run() }
+        if changed {
+            let metricChanged = metric != self.metric
+            self.metric = metric
+            days = Array(recent)
+            let next = days.map(value(for:))
+            if metricChanged || values != next {
+                values = next
+                maxValue = values.max() ?? 0
+                let nonZero = values.filter { $0 > 0 }
+                avgValue = nonZero.isEmpty ? 0 : nonZero.reduce(0, +) / Double(nonZero.count)
+                animator.run(on: self)
+                return
+            }
+        }
         needsDisplay = true
     }
 
@@ -113,14 +132,6 @@ private final class UsageTrendChartView: NSView {
         // Bars start one after another, left to right.
         let delay = CGFloat(index) / CGFloat(max(days.count, 1)) * 0.35
         return SettingsEasing.outBack((growth - delay) / (1 - 0.35))
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow], owner: self, userInfo: nil)
-        addTrackingArea(area)
-        tracking = area
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -206,10 +217,6 @@ private final class UsageTrendChartView: NSView {
         }
 
         let plot = plotRect()
-        let values = days.map(value(for:))
-        let maxValue = values.max() ?? 0
-        let nonZero = values.filter { $0 > 0 }
-        let avgValue = nonZero.isEmpty ? 0 : nonZero.reduce(0, +) / Double(nonZero.count)
 
         // Subtle gridlines (top & mid & base)
         let gridColor = dark ? NSColor.white.withAlphaComponent(0.07) : NSColor.black.withAlphaComponent(0.06)
@@ -378,6 +385,7 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
     private let costSub = SettingsLayout.caption("")
 
     private var rows = [DailyUsage]()
+    private var isReloading = false
 
     init(frame: NSRect, databaseURL: URL = PinyinLexicon.settingsURL) {
         self.statistics = UsageStatistics(databaseURL: databaseURL)
@@ -450,7 +458,6 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
             guard let self, let index = self.rows.firstIndex(where: { $0.day == day }) else { return }
             self.table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
             self.table.scrollRowToVisible(index)
-            self.showSelectedDay()
         }
 
         let chartStack = NSStackView(views: [chartHeader, chart])
@@ -650,18 +657,27 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
 
     @objc func reload() {
         let day = rows.indices.contains(table.selectedRow) ? rows[table.selectedRow].day : nil
+        let next: [DailyUsage]
+        let message: String
         do {
-            rows = try statistics.days()
-            status.stringValue = "只统计收到服务端回复的请求。数字前带「≥」表示有回复没报告用量，实际只多不少；双击某一天查看详情。"
+            next = try statistics.days()
+            message = "只统计收到服务端回复的请求。数字前带「≥」表示有回复没报告用量，实际只多不少；双击某一天查看详情。"
         } catch {
-            rows = []
-            status.stringValue = error.localizedDescription
+            next = []
+            message = error.localizedDescription
         }
+        if status.stringValue != message { status.stringValue = message }
+        guard day == nil || next != rows else { return }
+        rows = next
+        // NSTableView can notify twice while replacing its rows and restoring
+        // selection. Only present the final selection, with the new data.
+        isReloading = true
         table.reloadData()
         if !rows.isEmpty {
             let index = rows.firstIndex { $0.day == day } ?? 0
             table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
         }
+        isReloading = false
         updateSummary()
         showSelectedDay()
     }
@@ -718,7 +734,7 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
-        showSelectedDay()
+        if !isReloading { showSelectedDay() }
     }
 
     private func activeRange() -> RangeFilter {
@@ -764,27 +780,26 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
             totalTokensSub.stringValue = "入 0 · 出 0"
             totalCostValue.stringValue = "¥0"
             totalCostSub.stringValue = filter.title
-            updateChart()
             return
         }
 
-        let chars = subset.reduce(0) { $0 + $1.characters }
-        let reqs = subset.reduce(0) { $0 + $1.requests }
-        let localHits = subset.reduce(0) { $0 + $1.localHits }
-        let inTok = subset.reduce(0) { $0 + $1.inputTokens }
-        let outTok = subset.reduce(0) { $0 + $1.outputTokens }
-        let totTok = subset.reduce(0) { $0 + $1.totalTokens }
-
         var aggregate = DailyUsage(day: "")
         for r in subset {
+            aggregate.characters += r.characters
             aggregate.requests += r.requests
+            aggregate.localHits += r.localHits
+            aggregate.inputTokens += r.inputTokens
+            aggregate.outputTokens += r.outputTokens
+            aggregate.totalTokens += r.totalTokens
             aggregate.cnyRequests += r.cnyRequests
             aggregate.usdRequests += r.usdRequests
             aggregate.cnyNanounits += r.cnyNanounits
             aggregate.usdNanounits += r.usdNanounits
         }
 
-        let dayCount = max(1, subset.count)
+        let chars = aggregate.characters, reqs = aggregate.requests, localHits = aggregate.localHits
+        let inTok = aggregate.inputTokens, outTok = aggregate.outputTokens, totTok = aggregate.totalTokens
+        let dayCount = subset.count
         totalCharsValue.stringValue = Self.compactCount(chars)
         totalCharsValue.toolTip = "\(filter.title)共输入 \(chars) 字"
         totalCharsSub.stringValue = dayCount > 1 ? "日均 \(Self.compactCount(chars / dayCount)) 字" : "今日输入"
@@ -801,7 +816,6 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
         totalCostValue.font = .monospacedDigitSystemFont(ofSize: totalCostValue.stringValue.contains("\n") ? 13 : 16, weight: .semibold)
         totalCostValue.toolTip = "\(filter.title)累计估算费用：\(aggregate.costText)"
         totalCostSub.stringValue = "共 \(dayCount) 天活跃"
-        updateChart()
     }
 
     private func updateChart() {
@@ -839,7 +853,7 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
             : "无缓存明细"
 
         cost.stringValue = row.costText
-        cost.font = .monospacedDigitSystemFont(ofSize: row.costText.contains("\n") ? 13.5 : 16.5, weight: .semibold)
+        cost.font = .monospacedDigitSystemFont(ofSize: cost.stringValue.contains("\n") ? 13.5 : 16.5, weight: .semibold)
         cost.toolTip = "优先采用接口返回的实际费用，否则按已知模型官方单价估算（仅统计已完成响应的请求）；人民币与美元分别汇总。"
         costSub.stringValue = row.requests > 0
             ? "\(row.requests) 次响应 · \(Self.compactCount(row.totalTokens)) tok"
@@ -861,7 +875,7 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
         case "total": text = data.tokenText(data.totalTokens, missing: data.missingTotal)
         default: text = data.requests == 0 ? "—" : data.costText
         }
-        let field = NSTextField(labelWithString: text)
+        let field = SettingsLayout.tableLabel(text, in: tableView, column: column)
         if id == "date" {
             field.font = .systemFont(ofSize: 12, weight: row == 0 ? .semibold : .regular)
             field.textColor = row == 0 ? .controlAccentColor : .labelColor
@@ -869,7 +883,13 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
         } else {
             field.font = .monospacedDigitSystemFont(ofSize: 12, weight: id == "total" ? .medium : .regular)
             field.alignment = .right
-            let missing = ["input": data.missingInput, "output": data.missingOutput, "total": data.missingTotal][id ?? ""] ?? 0
+            let missing: Int
+            switch id {
+            case "input": missing = data.missingInput
+            case "output": missing = data.missingOutput
+            case "total": missing = data.missingTotal
+            default: missing = 0
+            }
             if missing > 0 {
                 field.textColor = .systemOrange
                 field.toolTip = missing == data.requests
@@ -881,41 +901,19 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
                 field.toolTip = data.costCoverageIsPartial && data.requests > 0
                     ? "有 \(data.requests - data.cnyRequests - data.usdRequests) 次回复无法计算费用，未计入"
                     : "人民币与美元分别汇总"
-            } else if id == "requests" {
-                field.textColor = data.requests == 0 ? .tertiaryLabelColor : .labelColor
+            } else {
+                field.textColor = id == "requests" && data.requests == 0 ? .tertiaryLabelColor : .labelColor
             }
         }
-        field.lineBreakMode = .byTruncatingTail
-        if field.toolTip == nil { field.toolTip = text }
         return field
     }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        rows[row].costText.contains("\n") && rows[row].requests > 0 ? 38 : 24
+        let data = rows[row]
+        return data.requests > 0 && data.cnyRequests > 0 && data.usdRequests > 0 ? 38 : 24
     }
 
     // MARK: - Popovers
-
-    private func presentPopover(_ content: NSView, relativeTo rect: NSRect, of view: NSView, edge: NSRectEdge) {
-        let controller = NSViewController()
-        content.translatesAutoresizingMaskIntoConstraints = false
-        let container = NSView()
-        container.addSubview(content)
-        NSLayoutConstraint.activate([
-            content.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
-            content.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -16),
-            content.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
-            content.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
-            content.widthAnchor.constraint(equalToConstant: 320)
-        ])
-        controller.view = container
-        let popover = NSPopover()
-        popover.behavior = .transient
-        popover.animates = !SettingsLayout.reduceMotion
-        popover.contentViewController = controller
-        popover.show(relativeTo: rect, of: view, preferredEdge: edge)
-        lastPopover = popover
-    }
 
     /// The most recently shown popover; for checks.
     private(set) var lastPopover: NSPopover?
@@ -949,7 +947,7 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
         stack.alignment = .leading
         stack.spacing = 10
         for view in views.dropFirst() { view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
-        presentPopover(stack, relativeTo: sender.bounds, of: sender, edge: .maxY)
+        lastPopover = SettingsLayout.presentPopover(stack, relativeTo: sender.bounds, of: sender, edge: .maxY)
     }
 
     @objc func showDayDetails() {
@@ -984,6 +982,6 @@ final class UsageStatisticsPane: NSView, NSTableViewDataSource, NSTableViewDeleg
         stack.spacing = 8
         for view in lines { view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
         table.scrollRowToVisible(index)
-        presentPopover(stack, relativeTo: table.rect(ofRow: index), of: table, edge: .maxY)
+        lastPopover = SettingsLayout.presentPopover(stack, relativeTo: table.rect(ofRow: index), of: table, edge: .maxY)
     }
 }

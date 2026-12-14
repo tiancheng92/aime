@@ -24,13 +24,16 @@ enum AppInputHost: Equatable {
 @MainActor
 final class AppInputModeSession {
     static let shared: AppInputModeSession = {
-        let focus = BrowserFocus.shared
-        let session = AppInputModeSession(store: try? PinyinLexicon(url: PinyinLexicon.settingsURL, domainDatabaseURL: nil)) { id, refresh in
-            guard let id else { focus.stop(); return .unknown }
-            return focus.context(for: id, refresh: refresh)
-        }
+        let focus = InputFocus.shared
+        let session = AppInputModeSession(
+            store: try? PinyinLexicon(url: PinyinLexicon.settingsURL, domainDatabaseURL: nil),
+            readFocus: { focus.context(for: $0, request: $1, refresh: $2) }
+        )
         focus.onSupportChanged = { [weak session] id in session?.browserSupportChanged(in: id) }
-        focus.onConfirmedContext = { [weak session] id, context in session?.browserChanged(in: id, to: context) }
+        focus.onConfirmedContext = { [weak session] id, context in session?.focusChanged(in: id, to: context) }
+        focus.onTerminalFocusLost = { [weak session] in
+            if session?.completion.enabled == true { TerminalCompletion.shared.cancel() }
+        }
         guard !CommandLine.arguments.contains("--trial") else { return session }
         session.modeHotKey = ModeSwitchHotKey(onPress: { front in
             guard !IsSecureEventInputEnabled(), AppInputModeSession.isInputSourceSelected() else { return }
@@ -68,23 +71,31 @@ final class AppInputModeSession {
     private var gesturePID: pid_t?
     private var managesGestures = false
     private let supportsBrowser: (String?) -> Bool
-    private let readBrowserContext: ((String?, Bool) -> BrowserInputContext)?
+    typealias FocusReader = (String?, InputFocusRequest, Bool) -> InputFocusSnapshot
+    private let readFocus: FocusReader?
+    private var terminalMode: AppInputMode?
+    private var terminalManual: AppInputMode?
+    private var inTerminal = false
+    private var terminalWindow: TerminalWindow?
+    var hasTerminalRule: Bool { terminalMode != nil }
+    private var completion = PinyinLexicon.TerminalCompletionSettings()
+    var terminalCompletionActive: Bool { completion.enabled && inTerminal }
     private var browserRules = BrowserRules()
     private var browserContext = BrowserInputContext.unknown
     private var browserMode: AppInputMode?
 
-    init(store: PinyinLexicon?, readBrowserContext: ((String?, Bool) -> BrowserInputContext)? = nil,
+    init(store: PinyinLexicon?, readFocus: FocusReader? = nil,
          supportsBrowser: ((String?) -> Bool)? = nil) {
         self.store = store
-        self.supportsBrowser = supportsBrowser ?? { BrowserFocus.supports($0) }
-        self.readBrowserContext = readBrowserContext
+        self.supportsBrowser = supportsBrowser ?? { InputFocus.supportsBrowser($0) }
+        self.readFocus = readFocus
         if let store {
             ruleObserver = DistributedNotificationCenter.default().addObserver(
                 forName: .pinyinAppRulesChanged, object: store.databaseURL.path, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.rulesChanged = true
-                    self?.prepareBrowser(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+                    self?.prepareFocus(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
                 }
             }
         }
@@ -191,7 +202,7 @@ final class AppInputModeSession {
             if !self.sourceSelected, let id = InputSourceSetup.currentSourceID { self.previousSourceID = id }
             let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
             self.updateModeHotKey()
-            self.prepareBrowser(id)
+            self.prepareFocus(id)
         }
         let name = Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String)
         sourceObserver = DistributedNotificationCenter.default().addObserver(forName: name, object: nil, queue: .main) { _ in
@@ -207,34 +218,82 @@ final class AppInputModeSession {
     }
 
     func foregroundChanged(to host: AppInputHost) {
+        if managesGestures && completion.enabled { TerminalCompletion.shared.cancel() }
         // A visit can end even when the user never types in the intervening application.
         if host != activeHost { activeHost = nil }
         updateModeHotKey()
-        prepareBrowser(host.bundleID)
+        prepareFocus(host.bundleID)
     }
 
     private var hasBrowserRules: Bool { browserRules.addressBarMode != nil || !browserRules.sites.isEmpty }
 
     // Browser capabilities can finish loading after the first IMK activation.
     func browserSupportChanged(in bundleID: String) {
-        prepareBrowser(bundleID)
+        prepareFocus(bundleID)
         if activeHost?.bundleID == bundleID, !hasBrowserRules { updateBrowser(.unknown) }
     }
 
-    private func prepareBrowser(_ bundleID: String?) {
-        guard let readBrowserContext else { return }
+    private var focusRequest: InputFocusRequest {
+        InputFocusRequest(browser: hasBrowserRules, terminal: hasTerminalRule || completion.enabled)
+    }
+
+    private func loadFocusRules(_ bundleID: String?) {
         if sourceSelected, supportsBrowser(bundleID), let saved = try? store?.browserRules() {
             browserRules = saved
         } else {
             browserRules = BrowserRules()
         }
-        _ = readBrowserContext(hasBrowserRules ? bundleID : nil, true)
+        let mode = sourceSelected ? try? store?.terminalInputMode() : nil
+        let options = sourceSelected ? (try? store?.terminalCompletionSettings()) ?? .init() : .init()
+        if terminalMode != mode || completion != options {
+            if managesGestures {
+                TerminalShell.shared.setEnabled(mode != nil || options.enabled)
+                TerminalCompletion.shared.configure(options)
+            }
+            completion = options
+            guard terminalMode != mode else { return }
+            terminalMode = mode
+            terminalManual = nil
+            inTerminal = false
+            terminalWindow = nil
+        }
     }
 
-    // Focus can visit the address bar and return without a single key reaching IMK.
-    func browserChanged(in bundleID: String, to context: BrowserInputContext) {
-        guard activeHost?.bundleID == bundleID, context != browserContext, hasBrowserRules else { return }
-        updateBrowser(context)
+    private func prepareFocus(_ bundleID: String?) {
+        guard let readFocus else { return }
+        loadFocusRules(bundleID)
+        _ = readFocus(bundleID, focusRequest, true)
+    }
+
+    // Focus can leave the terminal or visit the address bar without a key reaching IMK.
+    func focusChanged(in bundleID: String, to snapshot: InputFocusSnapshot) {
+        guard activeHost?.bundleID == bundleID else { return }
+        if hasBrowserRules, snapshot.browser != browserContext { updateBrowser(snapshot.browser) }
+        if focusRequest.terminal { updateTerminal(snapshot) }
+    }
+
+    private func updateTerminal(_ snapshot: InputFocusSnapshot, probeGrid: (Set<TerminalCell>) -> Bool? = { _ in nil }) {
+        if terminalWindow != snapshot.terminalWindow {
+            if managesGestures && completion.enabled { TerminalCompletion.shared.cancel() }
+            inTerminal = false
+            terminalManual = nil
+            terminalWindow = snapshot.terminalWindow
+        }
+        switch snapshot.terminal {
+        case .terminal: inTerminal = true
+        case .ordinary: inTerminal = false
+        case .windowOnly(let cells):
+            // A repeated click can hide both the caret and selection without a
+            // focus change. Keep the current mode, including a manual override.
+            guard let matches = snapshot.shellDirection ?? probeGrid(cells) else { return }
+            inTerminal = matches
+        case .unknown:
+            inTerminal = false
+        }
+        if !inTerminal {
+            terminalManual = nil
+            if managesGestures && completion.enabled { TerminalCompletion.shared.cancel() }
+        }
     }
 
     private func updateBrowser(_ context: BrowserInputContext) {
@@ -250,11 +309,14 @@ final class AppInputModeSession {
         browserMode = mode
     }
 
-    func enter(_ host: AppInputHost, refresh: Bool) -> AppInputMode {
+    func enter(_ host: AppInputHost, refresh: Bool, probeGrid: (Set<TerminalCell>) -> Bool? = { _ in nil }) -> AppInputMode {
         if host != activeHost {
             activeHost = host
             rule = nil
             manual = nil
+            terminalManual = nil
+            inTerminal = false
+            terminalWindow = nil
             browserContext = .unknown
             browserMode = nil
             rulesChanged = true
@@ -267,20 +329,25 @@ final class AppInputModeSession {
             defaultMode = updated.defaultMode
             rulesChanged = false
         }
-        if let readBrowserContext, supportsBrowser(host.bundleID) {
-            if sourceSelected, reload, let saved = try? store?.browserRules() { browserRules = saved }
-            let context = hasBrowserRules ? readBrowserContext(host.bundleID, refresh) : .unknown
-            if context == .pending { return rule ?? defaultMode }
+        if let readFocus {
+            if reload { loadFocusRules(host.bundleID) }
+            let snapshot = readFocus(host.bundleID, focusRequest, refresh)
+            if focusRequest.terminal { updateTerminal(snapshot, probeGrid: probeGrid) }
+            let context = hasBrowserRules ? snapshot.browser : .unknown
+            if context == .pending, !(inTerminal && hasTerminalRule) { return rule ?? defaultMode }
             if context != browserContext || reload { updateBrowser(context) }
         }
         if browserMode == nil && (rule != previousRule || (rule == nil && defaultMode != previousDefault)) {
             manual = nil
         }
+        if inTerminal, let terminalMode { return terminalManual ?? terminalMode }
         return manual ?? browserMode ?? rule ?? defaultMode
     }
 
     func toggled(to mode: AppInputMode, in host: AppInputHost) {
-        if host == activeHost { manual = mode }
+        guard host == activeHost else { return }
+        if inTerminal && hasTerminalRule { terminalManual = mode } else { manual = mode }
+        if managesGestures && completion.enabled { TerminalCompletion.shared.cancel() }
     }
 }
 
@@ -305,15 +372,16 @@ private final class InputControllerCore {
 
     static func toggleModeFromHotKey(in host: AppInputHost) {
         let session = AppInputModeSession.shared
-        let mode = session.enter(host, refresh: false)
         if let controller = active, controller.targetHost == host, let target = controller.target,
            case .system(let client) = target, controller.inputHost(client) == host {
+            let mode = session.enter(host, refresh: false) { TerminalFocus.probeGrid(client, cells: $0, allowUnconfirmedPTY: true) }
             controller.composition.applyInputMode(mode, client: target)
             if controller.composition.toggleInputMode(target) {
                 session.toggled(to: controller.composition.inputMode, in: host)
             }
         } else {
             // The shortcut can arrive before the editor's first key opens an IMK client.
+            let mode = session.enter(host, refresh: false)
             session.toggled(to: mode == .english ? .chinese : .english, in: host)
         }
     }
@@ -345,6 +413,7 @@ private final class InputControllerCore {
         guard AppInputModeSession.isInputSourceSelected(), !IsSecureEventInputEnabled(),
               let controller = active, controller.targetHost == host, let target = controller.target,
               case .system(let client) = target, controller.inputHost(client) == host else { return false }
+        if pressed { TerminalCompletion.shared.cancel() }
         let before = controller.composition.inputMode
         let handled = controller.composition.gestureKey(chord, pressed: pressed, target: target)
         // Reconverting a selection composes in Chinese even from English mode.
@@ -370,7 +439,7 @@ private final class InputControllerCore {
                         foregroundPID: front?.processIdentifier, client: client as AnyObject)
     }
 
-    func attach(_ host: IMKTextInput, refresh: Bool) {
+    func attach(_ host: IMKTextInput, refresh: Bool, probeGrid: Bool = true) {
         let client = CompositionTarget.system(host)
         let sameClient = target?.isSameClient(as: client) == true
         let currentHost = inputHost(host)
@@ -386,11 +455,17 @@ private final class InputControllerCore {
             target = client
             targetHost = currentHost
         }
-        let mode = AppInputModeSession.shared.enter(currentHost, refresh: refresh)
-        composition.applyInputMode(mode, client: client, whenIdle: sameClient && BrowserFocus.supports(currentHost.bundleID))
+        let session = AppInputModeSession.shared
+        let mode = session.enter(currentHost, refresh: refresh) { cells in
+            // New terminals can receive a key before the background PTY scan or ZLE is ready.
+            probeGrid ? TerminalFocus.probeGrid(host, cells: cells, allowUnconfirmedPTY: true) : nil
+        }
+        let watchesFocus = session.hasTerminalRule || InputFocus.supportsBrowser(currentHost.bundleID)
+        composition.applyInputMode(mode, client: client, whenIdle: sameClient && watchesFocus)
     }
 
     func detach() {
+        if Self.active === self { TerminalCompletion.shared.cancel() }
         AppInputModeSession.shared.discardPendingGlobeEvents()
         globe = GlobeKeyState()
         composition.cancelGestures()
@@ -403,7 +478,7 @@ private final class InputControllerCore {
 
     func handle(_ event: NSEvent, host: IMKTextInput) -> Bool {
         if event.type == .keyDown { Self.lastInputAt = ProcessInfo.processInfo.systemUptime }
-        attach(host, refresh: false)
+        attach(host, refresh: false, probeGrid: event.type == .keyDown)
         let client = CompositionTarget.system(host)
         if composition.usesGlobeGesture {
             let isKey = event.type == .keyDown || event.type == .keyUp || event.type == .flagsChanged
@@ -429,7 +504,34 @@ private final class InputControllerCore {
         if composition.inputMode != before, let targetHost {
             AppInputModeSession.shared.toggled(to: composition.inputMode, in: targetHost)
         }
+        if event.type == .keyDown, AppInputModeSession.shared.terminalCompletionActive {
+            if !handled, composition.allowsTerminalCompletion, !IsSecureEventInputEnabled(),
+               let front = NSWorkspace.shared.frontmostApplication, front.bundleIdentifier == targetHost?.bundleID {
+                let pid = front.processIdentifier
+                if let placement = Self.terminalPlacement(for: pid) {
+                    TerminalCompletion.shared.observe(event, pid: pid, placement: placement)
+                } else {
+                    TerminalCompletion.shared.cancel()
+                }
+            } else {
+                TerminalCompletion.shared.cancel()
+            }
+        }
         return handled
+    }
+
+    static func terminalPlacement(for pid: pid_t) -> TerminalCompletion.Placement? {
+        guard let controller = active else { return nil }
+        return { [weak controller] in
+            guard let controller, Self.active === controller, let target = controller.target,
+                  case .system(let host) = target, controller.composition.allowsTerminalCompletion,
+                  AppInputModeSession.shared.terminalCompletionActive, AppInputModeSession.isInputSourceSelected(),
+                  AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+                  let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier == pid,
+                  front.bundleIdentifier == controller.targetHost?.bundleID,
+                  controller.inputHost(host) == controller.targetHost, target.allowsAssistance else { return nil }
+            return target.placement(caret: 0)
+        }
     }
 
     func commitComposition(_ host: IMKTextInput) {
@@ -470,6 +572,10 @@ final class InputController: IMKInputController {
     @discardableResult
     @MainActor fileprivate static func sendGesture(_ chord: String, pressed: Bool, from front: NSRunningApplication) -> Bool {
         InputControllerCore.sendGesture(chord, pressed: pressed, from: front)
+    }
+
+    @MainActor static func terminalPlacement(for pid: pid_t) -> TerminalCompletion.Placement? {
+        InputControllerCore.terminalPlacement(for: pid)
     }
 
     override func recognizedEvents(_ sender: Any!) -> Int {

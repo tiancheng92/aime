@@ -212,12 +212,18 @@ final class PersonalLexiconPane: NSView, NSTableViewDataSource, NSTableViewDeleg
     func reload(selectingTerm: String? = nil, code: String? = nil) {
         let query = PinyinLexicon.cleanedTerm(searchField.stringValue)
         do {
-            learningThreshold = try store.learningThreshold()
-            savedEntries = try store.personalWords(matching: query)
-            pendingEntries = try store.pendingWords(matching: query)
-            summaryLabel.stringValue = section == .saved
-                ? "共 \(savedEntries.count) 条已收录个人词条（按使用次数从高到低排序，优先于系统词库显示）。"
-                : "共 \(pendingEntries.count) 条学习中的候选新词（当前自动收词门槛：\(learningThreshold) 次）。"
+            // Switching sections always reloads, so only read and retain the visible list.
+            switch section {
+            case .saved:
+                pendingEntries = []
+                savedEntries = try store.personalWords(matching: query)
+                summaryLabel.stringValue = "共 \(savedEntries.count) 条已收录个人词条（按使用次数从高到低排序，优先于系统词库显示）。"
+            case .pending:
+                savedEntries = []
+                learningThreshold = try store.learningThreshold()
+                pendingEntries = try store.pendingWords(matching: query)
+                summaryLabel.stringValue = "共 \(pendingEntries.count) 条学习中的候选新词（当前自动收词门槛：\(learningThreshold) 次）。"
+            }
         } catch {
             savedEntries = []
             pendingEntries = []
@@ -255,9 +261,7 @@ final class PersonalLexiconPane: NSView, NSTableViewDataSource, NSTableViewDeleg
             default: text = "\(entry.confirmations) / \(learningThreshold)"
             }
         }
-        let field = NSTextField(labelWithString: text)
-        field.lineBreakMode = .byTruncatingTail
-        field.toolTip = text
+        let field = SettingsLayout.tableLabel(text, in: tableView, column: column)
         switch id {
         case "code":
             field.font = .monospacedSystemFont(ofSize: 12, weight: .regular)

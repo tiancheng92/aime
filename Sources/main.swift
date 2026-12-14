@@ -107,7 +107,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if !trialOnly { CapsLockMapping.shared.update(enabled: false) }
+        if !trialOnly {
+            TerminalCompletion.shared.shutdown()
+            TerminalShell.shared.shutdown()
+            CapsLockMapping.shared.update(enabled: false)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

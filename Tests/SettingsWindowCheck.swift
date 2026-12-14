@@ -286,6 +286,143 @@ enum SettingsWindowCheck {
         precondition(page.superview == nil && !entry.isHiddenOrHasHiddenAncestor)
     }
 
+    private static let zshConfiguration = #"source "$HOME/Library/Input Methods/AIME.app/Contents/Resources/aime-terminal.zsh""#
+
+    static func checkTerminalHelp(_ pane: TerminalSettingsPane, button: NSButton) {
+        button.performClick(nil)
+        let popover = pane.terminalHelp!
+        defer { popover.close() }
+        let content = popover.contentViewController!.view
+        let controls = views(content)
+        let help = controls.compactMap { $0 as? TerminalHelpView }.first!
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        help.pasteboard = board
+        let picker = controls.compactMap { $0 as? NSSegmentedControl }.first!
+        let fields = controls.compactMap { $0 as? NSTextField }
+        let command = fields.first { $0.accessibilityLabel() == "终端配置命令" }!
+        let copy = controls.compactMap { $0 as? NSButton }.first { $0.title == "复制 Zsh 配置" }!
+        let shells = ["Zsh", "Bash", "fish"]
+        let files = ["~/.zshrc", "~/.bashrc", "~/.config/fish/config.fish"]
+        precondition(popover.isShown && picker.selectedSegment == 0 && picker.segmentCount == shells.count)
+        precondition(command.isSelectable && !command.isEditable && command.lineBreakMode == .byCharWrapping)
+        for index in [0, 1, 2, 0] {
+            let shell = shells[index]
+            precondition(picker.label(forSegment: index) == shell)
+            picker.selectedSegment = index
+            precondition(picker.sendAction(picker.action, to: picker.target))
+            content.layoutSubtreeIfNeeded()
+            let notes = fields.map(\.stringValue).joined()
+            precondition(notes.contains("手动切换") && notes.contains("可选") && notes.contains("辅助功能"))
+            precondition(notes.contains("本机") && notes.contains("停用"))
+            precondition(notes.contains("不发送命令或输出") == (shell != "Zsh"))
+            precondition(files.filter { notes.contains($0) } == [files[index]])
+            precondition((shell == "fish") == notes.contains("fish 4.0"))
+            precondition((shell == "Bash") == notes.contains("登录 Shell"))
+            precondition((shell == "Bash") == notes.contains("Emacs"))
+            let expected: String
+            if shell == "Zsh" {
+                precondition(notes.contains("补全") && notes.contains("命令"))
+                expected = zshConfiguration
+            } else {
+                let path = "\"$HOME/Library/Input Methods/AIME.app/Contents/Resources/aime-focus.\(shell.lowercased())\""
+                expected = shell == "fish" ? "test -r \(path); and source \(path)" : "[[ -r \(path) ]] && source \(path)"
+            }
+            precondition(command.stringValue == expected && copy.title == "复制 \(shell) 配置")
+            for view in [picker as NSView, copy, command] {
+                precondition(!view.visibleRect.isEmpty && content.bounds.contains(view.convert(view.bounds, to: content)))
+            }
+            let needed = command.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: command.bounds.width, height: 1000))
+            precondition(command.bounds.height >= needed.height, "终端命令没有完整显示")
+            copy.performClick(nil)
+            precondition(board.string(forType: .string) == expected && copy.title == "已复制")
+        }
+    }
+
+    static func checkTerminalCompletion(_ pane: TerminalSettingsPane, mode: NSPopUpButton, store: PinyinLexicon) throws {
+        let controls = views(pane)
+        let toggle = controls.compactMap { $0 as? NSSwitch }.first { $0.accessibilityLabel() == "终端补全" }!
+        let trigger = controls.compactMap { $0 as? NSPopUpButton }.first { $0.accessibilityLabel() == "终端补全触发方式" }!
+        let local = controls.compactMap { $0 as? NSSwitch }.first { $0.accessibilityLabel() == "本地项目候选" }!
+        let copy = controls.compactMap { $0 as? NSButton }.first { $0.title == "复制 Zsh 配置" }!
+        let command = controls.compactMap { $0 as? NSTextField }.first { $0.stringValue == zshConfiguration }!
+        precondition(command.isSelectable && !command.isEditable)
+        precondition(trigger.itemTitles == ["Tab 触发", "自动触发"])
+        func verify(enabled: Bool, local: Bool, trigger: PinyinLexicon.TerminalCompletionTrigger = .tab) throws {
+            let saved = try store.terminalCompletionSettings()
+            let terminalMode = try store.terminalInputMode()
+            precondition(saved.enabled == enabled && saved.localResources == local && saved.trigger == trigger)
+            precondition(toggle.state == (enabled ? .on : .off))
+            precondition(terminalMode == nil && mode.titleOfSelectedItem == "跟随应用")
+        }
+        func set(_ control: NSSwitch, _ state: NSControl.StateValue) {
+            precondition(control.isEnabled && !control.isHiddenOrHasHiddenAncestor)
+            control.state = state
+            precondition(control.sendAction(control.action, to: control.target))
+        }
+        try verify(enabled: false, local: false)
+        set(toggle, .on)
+        try verify(enabled: true, local: false)
+
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        pane.pasteboard = board
+        // Refresh after disabling completion to check that trigger and local permission persist independently.
+        for enabled in [true, false] {
+            pane.layoutSubtreeIfNeeded()
+            for view in [toggle as NSView, local, trigger, copy, command] {
+                precondition(!view.isHiddenOrHasHiddenAncestor && !view.visibleRect.isEmpty &&
+                             pane.visibleRect.contains(view.convert(view.bounds, to: pane)))
+            }
+            precondition(trigger.isEnabled && trigger.titleOfSelectedItem == (enabled ? "Tab 触发" : "自动触发"))
+            trigger.selectItem(at: enabled ? 1 : 0)
+            precondition(trigger.sendAction(trigger.action, to: trigger.target))
+            try verify(enabled: enabled, local: !enabled, trigger: enabled ? .automatic : .tab)
+            precondition(copy.title == "复制 Zsh 配置")
+            copy.performClick(nil)
+            precondition(board.string(forType: .string) == zshConfiguration && copy.title == "已复制")
+            precondition(local.state == (enabled ? .off : .on))
+            set(local, enabled ? .on : .off)
+            try verify(enabled: enabled, local: enabled, trigger: enabled ? .automatic : .tab)
+            if enabled {
+                set(toggle, .off)
+                trigger.select(nil)
+                precondition(trigger.sendAction(trigger.action, to: trigger.target))
+                precondition(trigger.titleOfSelectedItem == "自动触发", "空选择不能覆盖已保存的触发方式")
+                pane.refresh()
+                try verify(enabled: false, local: true, trigger: .automatic)
+            }
+        }
+    }
+
+    static func checkTerminalSettings(_ pane: TerminalSettingsPane, store: PinyinLexicon) throws {
+        let controls = views(pane)
+        let terminal = controls.compactMap { $0 as? NSPopUpButton }.first { $0.accessibilityLabel() == "内置终端输入模式" }!
+        precondition(terminal.itemTitles == ["跟随应用", "中文拼音", "英文直输"] && terminal.titleOfSelectedItem == "跟随应用")
+        let terminalHelp = controls.compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "内置终端使用说明" }!
+        for control in [terminal, terminalHelp] {
+            let rect = control.convert(control.bounds, to: pane)
+            precondition(control.isEnabled && !rect.isEmpty && pane.visibleRect.contains(rect))
+        }
+        let hints = controls.compactMap { $0 as? NSTextField }.filter { !$0.isHiddenOrHasHiddenAncestor }
+        precondition(hints.contains { $0.stringValue.contains("跟随应用") })
+        precondition(hints.contains { $0.stringValue.contains("辅助功能") })
+        checkTerminalHelp(pane, button: terminalHelp)
+        try checkTerminalCompletion(pane, mode: terminal, store: store)
+        for (title, expected) in [("英文直输", AppInputMode.english as AppInputMode?), ("跟随应用", nil), ("中文拼音", .chinese)] {
+            terminal.selectItem(withTitle: title)
+            precondition(terminal.sendAction(terminal.action, to: terminal.target))
+            let saved = try store.terminalInputMode()
+            precondition(saved == expected)
+        }
+        terminal.select(nil)
+        precondition(terminal.sendAction(terminal.action, to: terminal.target))
+        precondition(terminal.titleOfSelectedItem == "中文拼音", "空选择应恢复终端输入模式")
+        pane.refresh()
+        let defaultMode = try store.defaultInputMode()
+        precondition(terminal.titleOfSelectedItem == "中文拼音" && defaultMode == .english)
+    }
+
     static func checkAppRules(_ pane: AppRulesPane, in window: NSWindow, store: PinyinLexicon) throws {
         try checkLoginSelection()
         let fm = FileManager.default
@@ -294,6 +431,9 @@ enum SettingsWindowCheck {
         precondition(initialRules.isEmpty)
         let defaultMode = views(pane).compactMap { $0 as? NSPopUpButton }.first { $0.accessibilityLabel() == "默认输入状态" }!
         precondition(defaultMode.itemTitles == ["中文拼音", "英文直输"] && defaultMode.titleOfSelectedItem == "中文拼音")
+        let terminalLabels = ["内置终端输入模式", "内置终端使用说明", "终端补全", "终端补全触发方式", "本地项目候选"]
+        precondition(!views(pane).contains { terminalLabels.contains($0.accessibilityLabel() ?? "") },
+                     "按应用设置不应重复显示终端控件")
         let add = views(pane).compactMap { $0 as? NSButton }.first { $0.title == "添加应用…" }!
         add.performClick(nil)
         let deadline = Date().addingTimeInterval(3)
@@ -361,6 +501,7 @@ enum SettingsWindowCheck {
         let remaining = try store.appRules()
         precondition(remaining == [AppInputRule(bundleID: firstID, name: "同名应用", mode: .english)] && controls(secondID).isEmpty)
         try checkBrowserRules(pane, store: store)
+        precondition(defaultMode.titleOfSelectedItem == "英文直输")
     }
 
     @MainActor
@@ -592,7 +733,7 @@ enum SettingsWindowCheck {
         SettingsWindow.shared.show()
         checkSingleWindow()
         let tabs = views(window.contentView!).compactMap { $0 as? NSTabView }.first!
-        precondition(tabs.tabViewItems.map(\.label) == ["通用", "拼音", "词库", "按应用设置", "快捷键", "AI 服务", "AI 功能", "语音输入", "MCP 接入", "使用统计"])
+        precondition(tabs.tabViewItems.map(\.label) == ["通用", "拼音", "词库", "按应用设置", "终端", "快捷键", "AI 服务", "AI 功能", "语音输入", "MCP 接入", "使用统计"])
         precondition(window.toolbar == nil && window.contentLayoutRect.width >= 960, "设置窗口应改用侧边栏并放大")
 
         try checkSettingsNavigation(window, tabs: tabs)
@@ -758,6 +899,8 @@ enum SettingsWindowCheck {
                 precondition(page.compactMap { $0 as? NSTextField }.contains { $0.stringValue.contains("按住快捷键") })
             case "按应用设置":
                 try checkAppRules(item.view as! AppRulesPane, in: window, store: lexicon)
+            case "终端":
+                try checkTerminalSettings(item.view as! TerminalSettingsPane, store: lexicon)
             case "MCP 接入":
                 let board = NSPasteboard.withUniqueName()
                 defer { board.releaseGlobally() }
@@ -768,6 +911,10 @@ enum SettingsWindowCheck {
                                               pasteboard: board)
                 fixture.layoutSubtreeIfNeeded()
                 let controls = views(fixture)
+                let wordCount = try lexicon.personalWords().count
+                precondition(controls.compactMap { $0 as? NSTextField }.contains {
+                    $0.stringValue.contains("个人词库 \(wordCount) 条")
+                }, "MCP 状态只应统计已收录的个人词条")
                 let picker = controls.compactMap { $0 as? NSSegmentedControl }.first!
                 precondition(picker.segmentCount == 4 && picker.label(forSegment: 0) == "Claude Code" &&
                              picker.label(forSegment: 1) == "Codex")
@@ -855,6 +1002,10 @@ enum SettingsWindowCheck {
                 // Two currencies on one day are shown on separate lines, in a taller row.
                 precondition(historical.costText.contains("\n") && !historical.costText.contains("+")
                              && usage.tableView(table, heightOfRow: 1) > table.rowHeight, "多币种费用未分行显示")
+                let selectedCell = table.view(atColumn: 0, row: 1, makeIfNecessary: true)!
+                usage.reload()
+                precondition(table.selectedRow == 1 && table.view(atColumn: 0, row: 1, makeIfNecessary: false) === selectedCell,
+                             "没有新增统计时应保留当前日期和已显示的单元格")
                 let dayDetails = buttons.first { $0.accessibilityLabel() == "查看当天使用详情" }!
                 dayDetails.performClick(nil)
                 let detailText = views(usage.lastPopover!.contentViewController!.view).compactMap { ($0 as? NSTextField)?.stringValue }
@@ -959,8 +1110,13 @@ enum SettingsWindowCheck {
                 precondition(!store.load().isEnabled(.polish), "关闭润色应立即保存")
                 (control("edit.custom.1") as! NSButton).performClick(nil)
                 let name = control("customName") as! NSTextField
+                let editButton = control("edit.custom.1") as! NSButton
                 name.stringValue = "总结"
                 NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: name)
+                pane.refresh()
+                precondition(control("edit.custom.1") === editButton && (control("action.custom.1") as! NSButton).title == "总结" &&
+                             (control("customSlot") as! NSPopUpButton).titleOfSelectedItem == "总结",
+                             "修改名称和重复刷新应保留其它控件，即时更新菜单和当前编辑项")
                 let prompt = control("customPrompt") as! NSTextView
                 window.makeFirstResponder(prompt)
                 prompt.insertText("用一句话总结 ", replacementRange: NSRange(location: 0, length: 0))
@@ -1196,13 +1352,16 @@ enum SettingsWindowCheck {
         let mode = appMenus.first { $0.identifier?.rawValue == "local.aime.fixture.one" }
         precondition(mode?.titleOfSelectedItem == "英文")
         precondition(appMenus.first { $0.accessibilityLabel() == "默认输入状态" }?.titleOfSelectedItem == "英文直输")
+        let terminal = tabs.tabViewItems.first { $0.label == "终端" }!
+        let terminalMenus = views(terminal.view!).compactMap { $0 as? NSPopUpButton }
+        precondition(terminalMenus.first { $0.accessibilityLabel() == "内置终端输入模式" }?.titleOfSelectedItem == "中文拼音")
         let restoredButtons = views(pinyin.view!).compactMap { $0 as? NSButton }
         precondition(restoredButtons.first { $0.title == "Emoji 词库" }?.state == .on)
         for domain in domains {
             let box = restoredButtons.first { $0.identifier?.rawValue == "domain." + domain.rawValue }!
             precondition(box.state == (domain == disabledDomain ? .off : .on))
         }
-        print("统一设置窗口通过：词库、模糊音、候选数、应用规则、双服务认证模型选择与重试、听写识别来源与密钥校验、快捷键录入及关闭重开。")
+        print("统一设置窗口已通过词库、模糊音、候选数、应用规则、终端设置、双服务认证模型选择与重试、听写识别来源与密钥校验、快捷键录入及关闭重开测试。")
     }
 
     private static func checkSettingsNavigation(_ window: NSWindow, tabs: NSTabView) throws {
@@ -1253,14 +1412,18 @@ enum SettingsWindowCheck {
         }
         precondition(window.performKeyEquivalent(with: find))
         let editor = search.currentEditor() as! NSTextView
-        precondition(results("   ").count == 10 && !command(up) && !command(down))
+        precondition(Set(results("   ")) == Set(tabs.tabViewItems.map(\.label)) && !command(up) && !command(down))
         editor.setMarkedText("ting", selectedRange: NSRange(location: 4, length: 0),
                              replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
         precondition(editor.hasMarkedText() && [up, down, accept, cancel].allSatisfy { !command($0) },
                      "搜索框组字期间应让输入法处理方向键、回车和 Esc")
         editor.unmarkText()
-        precondition(navigation.count == 10 && results("模糊音") == ["拼音"])
+        precondition(navigation.count == tabs.numberOfTabViewItems && results("模糊音") == ["拼音"])
         precondition(results("候选框主题 冰蓝") == ["通用"])
+        for term in ["终端补全", "本地项目候选", "Shell", "Zsh", "Bash", "fish"] {
+            precondition(results(term) == ["终端"], "「\(term)」应只匹配独立终端页")
+        }
+        precondition(results("浏览器 地址栏") == ["按应用设置"])
         for theme in CandidateTheme.allCases { precondition(results("皮肤 " + theme.title) == ["通用"]) }
         precondition(results("api key") == ["AI 服务"] && results("快捷键 反查") == ["快捷键"])
         precondition(results("不存在的功能").isEmpty && tabs.selectedTabViewItem?.label == "通用")
@@ -1268,6 +1431,9 @@ enum SettingsWindowCheck {
         precondition(tabs.selectedTabViewItem?.label == "通用" && search.stringValue == "不存在的功能")
         precondition(command(cancel))
         precondition(search.stringValue.isEmpty && navigation.allSatisfy { !$0.isHidden })
+        precondition(window.performKeyEquivalent(with: find))
+        precondition(results("终端补全") == ["终端"] && command(accept))
+        precondition(tabs.selectedTabViewItem?.view is TerminalSettingsPane && search.stringValue.isEmpty)
         precondition(window.performKeyEquivalent(with: find))
         precondition(results("上屏预测") == ["拼音"])
         precondition(SettingsWindow.shared.control(search, textView: search.currentEditor() as! NSTextView,
@@ -1393,6 +1559,11 @@ enum SettingsWindowCheck {
         precondition(table.numberOfRows == 0)
         let promoted = try store.personalWords(matching: "暗黑核")
         precondition(promoted.count == 1)
+        switcher.selectedSegment = 0
+        precondition(switcher.sendAction(switcher.action, to: switcher.target))
+        search.stringValue = "暗黑核"
+        pane.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search))
+        precondition(table.numberOfRows == 1, "切回已收录列表后应立即显示刚刚收录的词条")
         try store.deletePersonalWord(code: "anheihe", term: "暗黑核")
 
         // Navigate back to Pinyin tab

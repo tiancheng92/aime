@@ -1,0 +1,348 @@
+open	--stderr	指定应用的错误输出文件
+open	--stdin	指定应用的标准输入文件
+open	--stdout	指定应用的标准输出文件
+open	--fresh	启动时不恢复原有窗口
+open	--reveal	在访达中显示文件
+open	--wait	等待应用退出
+open	--bundle	按应用标识符选择应用
+open	--text	用「文本编辑」打开
+open	--fork	用默认文本编辑器打开标准输入
+open	--hide	在后台打开，不切到前台
+open	--header	搜索并打开头文件
+open	-j	隐藏启动的应用
+open	--new	启动新的应用实例
+open	--sdk	指定搜索头文件的 SDK
+open	--text-editor	用默认文本编辑器打开
+defaults	--currentHost	仅操作当前主机的偏好设置
+defaults	domains	列出偏好设置域
+defaults	read	读取偏好设置
+defaults	read-type	查看指定键的值类型
+defaults write	--array	写入数组
+defaults write	--array-add	在数组末尾追加元素
+defaults write	--bool	写入布尔值
+defaults write	--data	以十六进制写入二进制数据
+defaults write	--date	写入日期
+defaults write	--float	写入浮点数
+defaults write	--int	写入整数
+defaults write	--string	写入字符串
+diskutil	addPartition	添加磁盘分区
+diskutil	apfs	管理 APFS 容器和卷
+diskutil	appleRAID	管理 Apple RAID 阵列
+diskutil	coreStorage	管理 CoreStorage 逻辑卷
+diskutil	disableJournaling	停用 HFS+ 卷日志
+diskutil	disableOwnership	忽略卷上的文件所有权
+diskutil	eject	弹出磁盘
+diskutil	enableJournaling	启用 HFS+ 卷日志
+diskutil	enableOwnership	在卷上启用文件所有权
+diskutil	eraseDisk	抹掉并重新格式化整块磁盘
+diskutil	eraseFreespace	清除卷上的可用空间
+diskutil	imageVolume	创建并挂接磁盘映像
+diskutil	infoFilesystem	查看卷的文件系统信息
+diskutil	mergePartitions	将多个分区合并为一个
+diskutil	mount	挂载卷
+diskutil	partitionDisk	对磁盘重新分区
+diskutil	reformat	重新格式化卷
+diskutil	repairDisk	修复磁盘分区表
+diskutil	repairVolume	修复卷的文件系统
+diskutil	secureErase	安全抹掉磁盘或卷
+diskutil	splitPartition	拆分现有分区
+diskutil	unmount	卸载卷
+diskutil	unmountDisk	卸载磁盘上的所有卷
+diskutil	verifyDisk	检查磁盘分区表
+diskutil	verifyVolume	检查卷的文件系统
+diskutil apfs	addVolume	在容器中添加 APFS 卷
+diskutil apfs	changeVolumeRole	更改 APFS 卷的角色
+diskutil apfs	createContainer	创建空的 APFS 容器
+diskutil apfs	defragment	管理后台碎片整理
+diskutil apfs	deleteContainer	删除容器及其中的所有卷
+diskutil apfs	deleteVolumeGroup	删除卷组中的所有卷
+diskutil apfs	encryptVolume	加密 APFS 卷
+diskutil apfs	eraseVolume	抹掉并重新格式化卷
+diskutil apfs	listCryptoUsers	列出卷的加密用户
+diskutil apfs	listSnapshots	列出卷上的 APFS 快照
+diskutil apfs	lockVolume	卸载并锁定加密卷
+diskutil apfs	resizeContainer	调整 APFS 容器大小
+diskutil apfs	setPassphraseHint	设置或清除密码提示
+diskutil apfs	updatePreboot	更新预启动卷
+diskutil appleRAID	spare	向阵列添加备用磁盘
+diskutil coreStorage	addDisk	向逻辑卷组添加物理磁盘
+diskutil coreStorage	createVolume	创建逻辑卷
+diskutil coreStorage	deleteVolume	删除逻辑卷
+diskutil coreStorage	encryptVolume	加密逻辑卷
+diskutil coreStorage	listLvFamily	列出逻辑卷族
+diskutil coreStorage	removeDisk	从逻辑卷组移除物理磁盘
+diskutil coreStorage	resizeDisk	调整卷组中物理磁盘的大小
+diskutil coreStorage	resizeVolume	调整逻辑卷大小
+diskutil coreStorage	unlockVolume	解锁加密的逻辑卷
+diskutil coreStorage	updateVolume	更新逻辑卷属性
+hdiutil	attach	挂接磁盘映像
+hdiutil attach	--autoopen	在访达中自动打开卷
+hdiutil attach	--autoopenro	自动打开只读卷
+hdiutil attach	--autoopenrw	自动打开可读写卷
+hdiutil attach	--drivekey	指定驱动器键值对
+hdiutil attach	--encryption	指定映像加密方式
+hdiutil attach	--ignorebadchecksums	忽略校验和错误
+hdiutil attach	--insecurehttp	忽略证书主机名不匹配
+hdiutil attach	--kernel	由内核直接挂接映像
+hdiutil attach	--mount	设置是否挂载卷
+hdiutil attach	--mountpoint	指定挂载路径
+hdiutil attach	--noautoopen	不自动打开卷
+hdiutil attach	--nobrowse	在访达中隐藏卷
+hdiutil attach	--nokernel	通过辅助进程挂接映像
+hdiutil attach	--notremovable	将映像标记为不可移除
+hdiutil attach	--noverify	跳过映像校验
+hdiutil attach	--owners	设置文件所有权处理方式
+hdiutil attach	--plist	以属性列表格式输出
+hdiutil attach	--readonly	以只读方式挂接
+hdiutil attach	--readwrite	尝试以读写方式挂接
+hdiutil attach	--shadow	将改动写入独立的影子文件
+hdiutil convert	--plist	以属性列表格式输出
+hdiutil convert	--output	指定转换后的映像路径
+hdiutil create	--encryption	指定映像加密方式
+hdiutil create	--filesystem	指定文件系统类型
+hdiutil create	--plist	以属性列表格式输出
+hdiutil create	--srcfolder	用指定目录的内容创建映像
+hdiutil create	--volname	指定卷名
+plutil	-append	在数组末尾追加值
+plutil	-array	使用空数组
+plutil	-bool	使用布尔值
+plutil	-convert	转换属性列表格式
+plutil	-create	创建空的属性列表
+plutil	-data	使用 Base64 编码的二进制数据
+plutil	-date	使用 XML 属性列表格式的日期
+plutil	-dictionary	使用空字典
+plutil	-e	指定输出文件扩展名
+plutil	-expect	校验键路径对应的值类型
+plutil	-extract	按指定格式提取键路径的值
+plutil	-float	使用浮点数
+plutil	-header	生成 Objective-C 头文件
+plutil	-help	查看命令帮助
+plutil	-insert	在指定键路径插入值
+plutil	-integer	使用整数
+plutil	-json	使用 JSON 片段
+plutil	-lint	检查属性列表语法
+plutil	-n	省略末尾换行符
+plutil	-o	指定输出文件
+plutil	-p	以易读格式打印属性列表
+plutil	-r	格式化 JSON 输出
+plutil	-remove	删除指定键路径的值
+plutil	-replace	替换指定键路径的值
+plutil	-s	成功时不输出信息
+plutil	-string	使用字符串
+plutil	-type	显示指定键路径的值类型
+plutil	-xml	使用 XML 属性列表片段
+say	--audio-device	选择音频输出设备
+say	--input	从指定文件读取朗读文本
+say	--network-send	通过网络发送合成的语音
+say	--output	将语音保存为音频文件
+say	--rate	设置语速（每分钟词数）
+say	--voice	选择朗读声音
+xcodebuild	-usage	查看用法摘要
+xcodebuild	-help	查看完整帮助
+xcodebuild	-verbose	显示详细构建状态
+xcodebuild	-license	查看 Xcode 和 SDK 许可协议
+xcodebuild	-checkFirstLaunchStatus	检查首次启动任务是否完成
+xcodebuild	-runFirstLaunch	安装首次启动组件并接受许可
+xcodebuild	-project	指定 Xcode 项目
+xcodebuild	-target	指定构建目标
+xcodebuild	-alltargets	构建所有目标
+xcodebuild	-workspace	指定工作区
+xcodebuild	-scheme	指定构建方案
+xcodebuild	-configuration	选择构建配置
+xcodebuild	-xcconfig	用指定文件覆盖构建设置
+xcodebuild	-arch	指定目标架构
+xcodebuild	-sdk	指定基础 SDK 名称或路径
+xcodebuild	-toolchain	选择工具链
+xcodebuild	-destination	指定运行设备或模拟器
+xcodebuild	-destination-timeout	设置设备查找超时秒数
+xcodebuild	-parallelizeTargets	并行构建相互独立的目标
+xcodebuild	-jobs	限制并发构建任务数
+xcodebuild	-maximum-concurrent-test-device-destinations	限制并行测试的真机数量
+xcodebuild	-maximum-concurrent-test-simulator-destinations	限制并行测试的模拟器数量
+xcodebuild	-parallel-testing-enabled	指定是否并行测试
+xcodebuild	-parallel-testing-worker-count	指定并行测试进程数
+xcodebuild	-dry-run	预览命令但不执行
+xcodebuild	-quiet	仅显示警告和错误
+xcodebuild	-hideShellScriptEnvironment	在构建日志中隐藏脚本环境变量
+xcodebuild	-showsdks	列出已安装的 SDK
+xcodebuild	-showdestinations	列出可用设备和模拟器
+xcodebuild	-showTestPlans	列出测试计划
+xcodebuild	-showBuildSettings	显示构建设置和值
+xcodebuild	-list	列出项目目标、配置或工作区方案
+xcodebuild	-find-executable	查找可执行文件路径
+xcodebuild	-find-library	查找库文件路径
+xcodebuild	-version	查看 Xcode 或 SDK 版本
+xcodebuild	-enableAddressSanitizer	指定是否检测内存地址错误
+xcodebuild	-enableThreadSanitizer	指定是否检测线程数据竞争
+xcodebuild	-enableUndefinedBehaviorSanitizer	指定是否检测未定义行为
+xcodebuild	-resultBundlePath	指定构建或测试结果包路径
+xcodebuild	-clonedSourcePackagesDirPath	指定远程依赖的克隆目录
+xcodebuild	-derivedDataPath	指定构建产物与派生数据目录
+xcodebuild	-archivePath	指定归档包路径
+xcodebuild	-exportArchive	导出归档产物
+xcodebuild	-exportNotarizedApp	导出经 Apple 公证的应用
+xcodebuild	-exportOptionsPlist	指定归档导出配置文件
+xcodebuild	-enableCodeCoverage	指定是否统计代码覆盖率
+xcodebuild	-exportPath	指定导出目录
+xcodebuild	-exportLocalizations	导出项目本地化内容
+xcodebuild	-importLocalizations	导入项目本地化内容
+xcodebuild	-localizationPath	指定本地化文件路径
+xcodebuild	-exportLanguage	指定要导出的语言
+xcodebuild	-xctestrun	指定测试运行配置文件
+xcodebuild	-testPlan	选择测试计划
+xcodebuild	-only-testing	仅运行指定测试
+xcodebuild	-skip-testing	跳过指定测试
+xcodebuild	-testLanguage	设置测试语言
+xcodebuild	-testRegion	设置测试地区
+xcodebuild	-resolvePackageDependencies	解析项目依赖的 Swift 包
+xcodebuild	-disableAutomaticPackageResolution	禁用自动解析包版本
+xcodebuild	-json	以 JSON 格式输出
+xcodebuild	-allowProvisioningUpdates	允许访问开发者网站更新签名配置
+xcodebuild	-showBuildTimingSummary	显示各项构建命令耗时
+xcodebuild	-create-xcframework	创建 XCFramework
+swift	package	管理 Swift 包
+swift	-color-diagnostics	以彩色显示诊断信息
+swift	-continue-building-after-errors	出错后继续构建
+swift	-diagnostic-style	设置诊断信息格式
+swift	-D	定义条件编译标记
+swift	-enable-library-evolution	启用库演进支持
+swift	-framework	链接指定框架
+swift	-F	添加框架搜索路径
+swift	-g	生成调试信息
+swift	-gnone	不生成调试信息
+swift	-I	添加模块导入搜索路径
+swift	-j	设置并行编译任务数
+swift	-L	添加库搜索路径
+swift	-l	链接指定库
+swift	-module-cache-path	指定模块缓存路径
+swift	-module-name	指定模块名称
+swift	-Onone	关闭编译优化
+swift	-Osize	减小生成程序的体积
+swift	-O	启用编译优化
+swift	-print-target-info	显示目标平台信息
+swift	-sdk	指定 SDK 路径
+swift	-strict-concurrency	设置并发安全检查级别
+swift	-suppress-warnings	不显示警告
+swift	-swift-version	选择 Swift 语言版本
+swift	-target	指定目标平台三元组
+swift	-v	显示详细编译过程
+swift	-warnings-as-errors	将警告视为错误
+swift	-working-directory	指定工作目录
+swift	-Xcc	向 C 编译器传递参数
+swift	-Xlinker	向链接器传递参数
+swift build	--build-tests	同时构建源码和测试目标
+swift build	--show-bin-path	显示可执行文件输出目录
+swift build	--product	构建指定产品
+swift run	--skip-build	直接运行已构建的程序
+swift run	--build-tests	同时构建源码和测试目标
+swift run	--repl	启动当前包的交互式解释器
+swift test	--skip-build	跳过构建，直接运行测试
+swift test	--num-workers	指定并行测试数
+swift test	--list-tests	列出测试方法
+swift test	--show-codecov-path	显示覆盖率报告文件路径
+swift test	--xunit-output	指定 xUnit 测试报告路径
+swift test	--test-product	测试指定产品
+swift package	purge-cache	清空全局仓库缓存
+swift package	describe	查看当前包的详细信息
+swift package	dump-package	以 JSON 格式显示解析后的包清单
+swift package	unedit	结束依赖包的编辑模式
+swift package	resolve	解析依赖版本
+swift package	show-dependencies	显示解析后的依赖关系图
+swift package	tools-version	查看或设置包的工具版本
+swift package	compute-checksum	计算二进制产物的校验和
+swift package	archive-source	打包项目源码
+swift package	--package-path	指定包根目录
+swift package update	-n	预览可更新的依赖
+swift package config	set-mirror	为依赖设置镜像源
+swift package config	unset-mirror	移除依赖镜像源
+swift package config	get-mirror	查看依赖镜像源
+ffmpeg	-i	指定输入文件
+ffmpeg	-h	查看帮助
+ffmpeg	-help	查看帮助
+ffmpeg	-version	查看版本
+ffmpeg	-formats	列出可用封装格式
+ffmpeg	-codecs	列出编解码器
+ffmpeg	-decoders	列出解码器
+ffmpeg	-encoders	列出编码器
+ffmpeg	-filters	列出可用滤镜
+ffmpeg	-pix_fmts	列出像素格式
+ffmpeg	-hwaccels	列出硬件加速方式
+ffmpeg	-loglevel	设置日志级别
+ffmpeg	-v	设置日志级别
+ffmpeg	-y	不询问就覆盖输出文件
+ffmpeg	-n	禁止覆盖已有输出文件
+ffmpeg	-stats	显示编码进度
+ffmpeg	-hide_banner	隐藏启动版本和构建信息
+ffmpeg	-progress	将处理进度写入指定地址
+ffmpeg	-filter_complex	设置复杂滤镜图
+ffmpeg	-f	强制指定封装格式
+ffmpeg	-c	指定编解码器
+ffmpeg	-codec	指定编解码器
+ffmpeg	-t	限制处理时长
+ffmpeg	-to	指定处理结束时间
+ffmpeg	-fs	限制输出文件大小
+ffmpeg	-ss	指定开始时间
+ffmpeg	-sseof	相对文件末尾定位起点
+ffmpeg	-metadata	设置媒体元数据
+ffmpeg	-frames	限制输出帧数
+ffmpeg	-filter	设置滤镜
+ffmpeg	-map	选择并映射输入流
+ffmpeg	-re	按原始播放速度读取输入
+ffmpeg	-shortest	最短的输出流结束时停止
+ffmpeg	-stream_loop	设置输入流循环次数
+ffmpeg	-r	设置视频帧率
+ffmpeg	-s	设置视频画面尺寸
+ffmpeg	-aspect	设置显示宽高比
+ffmpeg	-vn	禁用视频流
+ffmpeg	-vcodec	指定视频编解码器
+ffmpeg	-vf	设置视频滤镜
+ffmpeg	-pix_fmt	指定像素格式
+ffmpeg	-hwaccel	选择硬件加速解码方式
+ffmpeg	-ar	设置音频采样率
+ffmpeg	-ac	设置音频声道数
+ffmpeg	-an	禁用音频流
+ffmpeg	-acodec	指定音频编解码器
+ffmpeg	-af	设置音频滤镜
+ffmpeg	-sn	禁用字幕流
+cmake	-S	指定项目源码根目录
+cmake	-B	指定构建目录
+cmake	-C	预加载缓存初始化脚本
+cmake	-D	创建或更新缓存变量
+cmake	-U	移除匹配的缓存变量
+cmake	-G	选择构建系统生成器
+cmake	-T	指定生成器工具集
+cmake	-A	指定生成器目标平台
+cmake	--install-prefix	指定安装目录前缀
+cmake	-Wno-dev	关闭开发者警告
+cmake	-Wdev	启用开发者警告
+cmake	-L	列出非高级缓存变量
+cmake	-N	仅查看缓存，不配置或生成
+cmake	--graphviz	生成 Graphviz 依赖关系图
+cmake	--system-information	导出系统信息
+cmake	--debug-output	显示调试输出
+cmake	--debug-find	显示查找文件和依赖的过程
+cmake	--trace-expand	展开变量后输出跟踪信息
+cmake	--warn-uninitialized	警告未初始化的值
+cmake	--preset	使用指定的配置预设
+cmake	--list-presets	列出可用预设
+code	--category	按分类筛选已安装扩展
+code	--disable-extension	禁用指定扩展
+code	--disable-extensions	禁用所有已安装扩展
+code	--disable-gpu	禁用 GPU 硬件加速
+code	--enable-proposed-api	为扩展启用试验性接口
+code	--extensions-dir	指定扩展安装目录
+code	--inspect-brk-extensions	暂停扩展宿主并等待调试器
+code	--inspect-extensions	启用扩展宿主调试
+code	--install-extension	安装或更新扩展
+code	--list-extensions	列出已安装的扩展
+code	--locale	指定界面语言和地区
+code	--max-memory	限制单个窗口的内存用量
+code	--prof-startup	启动时采集 CPU 性能数据
+code	--show-versions	列出扩展时显示版本号
+code	--telemetry	显示收集的遥测事件
+code	--uninstall-extension	卸载指定扩展
+code	--user-data-dir	指定用户数据目录
+code	--add	将文件夹加入当前工作区
+code	--goto	打开文件并跳到指定行列
+code	--new-window	在新窗口打开
+code	--reuse-window	在现有窗口打开

@@ -285,35 +285,46 @@ final class PinyinLexicon {
             hasPrefixEntries = anyPrefix
         }
 
+        fileprivate static func lowerBound(_ count: Int, precedes: (Int) -> Bool) -> Int {
+            var low = 0, high = count
+            while low < high {
+                let mid = (low + high) / 2
+                if precedes(mid) { low = mid + 1 } else { high = mid }
+            }
+            return low
+        }
+
         /// Counts one more use of a word and moves it within every list it belongs to. Returns false when the
         /// word is not indexed, so the caller reloads instead.
         func noteUse(of word: PinyinWord) -> Bool {
-            guard let entry = exactByCode[word.code]?.first(where: { $0.word.text == word.text }),
-                  let from = entries.firstIndex(where: { $0 === entry }) else { return false }
+            guard let entry = exactByCode[word.code]?.first(where: { $0.word.text == word.text }) else { return false }
+            let from = Self.lowerBound(entries.count) { entries[$0].precedes(entry) }
+            guard from < entries.count, entries[from] === entry else { return false }
             entry.uses += 1
             // A higher count only ever moves the entry forward.
-            var to = from
-            while to > 0, entry.precedes(entries[to - 1]) { to -= 1 }
-            if to != from { entries.remove(at: from); entries.insert(entry, at: to) }
+            guard from > 0, entry.precedes(entries[from - 1]) else { return true }
+            let to = Self.lowerBound(from) { entries[$0].precedes(entry) }
+            entries.remove(at: from)
+            entries.insert(entry, at: to)
             exactByCode[word.code]?.sort { $0.precedes($1) }
-            if var fuzzy = cachedFuzzy {
-                let key = PinyinLexicon.fuzzyCanonical(word.code, mask: fuzzy.mask)
-                fuzzy.index[key]?.sort { $0.precedes($1) }
-                cachedFuzzy = fuzzy
+            if let mask = cachedFuzzy?.mask {
+                let key = PinyinLexicon.fuzzyCanonical(word.code, mask: mask)
+                cachedFuzzy?.index[key]?.sort { $0.precedes($1) }
             }
-            for (mask, var sorted) in cachedSorted {
+            // Copy only the mask keys. Keeping a copy of the dictionary or its arrays here
+            // would force copy-on-write of every reading when updating a single bucket.
+            for mask in Array(cachedSorted.keys) {
                 let key = mask == 0 ? word.code : PinyinLexicon.fuzzyCanonical(word.code, mask: mask)
-                var low = 0, high = sorted.count
-                while low < high {
-                    let middle = (low + high) / 2
-                    if sorted[middle].code < key { low = middle + 1 } else { high = middle }
-                }
-                var upper = low
-                while upper < sorted.count, sorted[upper].code == key { upper += 1 }
-                sorted[low..<upper].sort { $0.entry.precedes($1.entry) }
-                cachedSorted[mask] = sorted
+                Self.rerank(key, in: &cachedSorted[mask]!)
             }
             return true
+        }
+
+        private static func rerank(_ key: String, in sorted: inout [(code: String, entry: Entry)]) {
+            let low = lowerBound(sorted.count) { sorted[$0].code < key }
+            var upper = low
+            while upper < sorted.count, sorted[upper].code == key { upper += 1 }
+            if upper > low + 1 { sorted[low..<upper].sort { $0.entry.precedes($1.entry) } }
         }
 
         /// Readings in sorted order (canonical under a fuzzy mask), so every reading with a given prefix is one range.
@@ -723,6 +734,62 @@ final class PinyinLexicon {
         notify(.pinyinAppRulesChanged)
     }
 
+    func terminalInputMode() throws -> AppInputMode? {
+        var mode: AppInputMode?
+        try run("SELECT value FROM pinyin_preferences WHERE name='terminal_input_mode'") { row in
+            mode = AppInputMode(rawValue: String(cString: sqlite3_column_text(row, 0)))
+        }
+        return mode
+    }
+
+    func setTerminalInputMode(_ mode: AppInputMode?) throws {
+        if let mode { try setPreference("terminal_input_mode", mode.rawValue) }
+        else { try run("DELETE FROM pinyin_preferences WHERE name='terminal_input_mode'") }
+        notify(.pinyinAppRulesChanged)
+    }
+
+    enum TerminalCompletionTrigger: String, Equatable, Sendable {
+        case tab, automatic
+    }
+
+    struct TerminalCompletionSettings: Equatable, Sendable {
+        var enabled = false
+        var localResources = false
+        var trigger: TerminalCompletionTrigger = .tab
+    }
+
+    func terminalCompletionSettings() throws -> TerminalCompletionSettings {
+        var settings = TerminalCompletionSettings()
+        try run("""
+            SELECT name,value FROM pinyin_preferences
+            WHERE name IN ('terminal_completion','terminal_local_resources','terminal_completion_trigger')
+            """) { row in
+            let value = String(cString: sqlite3_column_text(row, 1))
+            switch String(cString: sqlite3_column_text(row, 0)) {
+            case "terminal_completion": settings.enabled = value == "1"
+            case "terminal_local_resources": settings.localResources = value == "1"
+            case "terminal_completion_trigger": settings.trigger = TerminalCompletionTrigger(rawValue: value) ?? .tab
+            default: break
+            }
+        }
+        return settings
+    }
+
+    func setTerminalCompletion(_ enabled: Bool) throws {
+        try setPreference("terminal_completion", enabled ? "1" : "0")
+        notify(.pinyinAppRulesChanged)
+    }
+
+    func setTerminalCompletionTrigger(_ trigger: TerminalCompletionTrigger) throws {
+        try setPreference("terminal_completion_trigger", trigger.rawValue)
+        notify(.pinyinAppRulesChanged)
+    }
+
+    func setTerminalLocalResources(_ enabled: Bool) throws {
+        try setPreference("terminal_local_resources", enabled ? "1" : "0")
+        notify(.pinyinAppRulesChanged)
+    }
+
     func setAppRule(_ rule: AppInputRule) throws {
         guard !rule.bundleID.isEmpty, !rule.name.isEmpty,
               rule.bundleID.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
@@ -1047,7 +1114,11 @@ final class PinyinLexicon {
     /// Returns exact matches first, then fuzzy matches (when fuzzyMask != 0) from personal lexicon.
     func matchingPersonalWords(for input: String, fuzzyMask: Int, limit: Int) throws -> [PinyinWord] {
         guard limit > 0, !input.isEmpty else { return [] }
-        let index = try personalWordIndex()
+        return try Self.matchingPersonalWords(for: input, fuzzyMask: fuzzyMask, limit: limit, in: personalWordIndex())
+    }
+
+    static func matchingPersonalWords(for input: String, fuzzyMask: Int, limit: Int,
+                                      in index: PersonalWordIndex) -> [PinyinWord] {
         var result = [PinyinWord]()
         var seen = Set<String>()
         if let exact = index.exactByCode[input] {
@@ -1071,19 +1142,15 @@ final class PinyinLexicon {
     /// Personal words (two or more characters) whose reading continues the typed letters, for completion:
     /// `qiaodan` → 乔丹之石 (qiaodanzhishi). The input must cover at least half of the reading so that short
     /// prefixes do not flood ordinary words. Most used first.
-    func personalCompletions(for input: String, fuzzyMask: Int, limit: Int) throws -> [(word: PinyinWord, missing: Int)] {
+    static func personalCompletions(for input: String, fuzzyMask: Int, limit: Int,
+                                    in index: PersonalWordIndex) -> [(word: PinyinWord, missing: Int)] {
         guard limit > 0, input.count >= 4, input.utf8.allSatisfy({ (97...122).contains($0) }) else { return [] }
-        let index = try personalWordIndex()
         var found = [(entry: PersonalWordIndex.Entry, missing: Int)]()
         var seen = Set<String>()
         for mask in fuzzyMask == 0 ? [0] : [0, fuzzyMask] {
             let key = mask == 0 ? input : Self.fuzzyCanonical(input, mask: mask)
             let sorted = index.sortedCodes(fuzzyMask: mask)
-            var low = 0, high = sorted.count
-            while low < high {
-                let middle = (low + high) / 2
-                if sorted[middle].code < key { low = middle + 1 } else { high = middle }
-            }
+            var low = PersonalWordIndex.lowerBound(sorted.count) { sorted[$0].code < key }
             while low < sorted.count, sorted[low].code.hasPrefix(key) {
                 let (code, entry) = sorted[low]
                 low += 1
@@ -1099,7 +1166,11 @@ final class PinyinLexicon {
     /// Matches multi-character personal phrases that cover a prefix of a longer input (e.g. "qiaodanzhishizhenhao").
     func personalPrefixMatches(for input: String, fuzzyMask: Int, limit: Int) throws -> [(word: PinyinWord, rest: String)] {
         guard limit > 0, input.count >= 5 else { return [] }
-        let index = try personalWordIndex()
+        return try Self.personalPrefixMatches(for: input, fuzzyMask: fuzzyMask, limit: limit, in: personalWordIndex())
+    }
+
+    static func personalPrefixMatches(for input: String, fuzzyMask: Int, limit: Int,
+                                      in index: PersonalWordIndex) -> [(word: PinyinWord, rest: String)] {
         guard index.hasPrefixEntries else { return [] }
         var result = [(word: PinyinWord, rest: String)]()
         var seen = Set<String>()
@@ -1150,6 +1221,12 @@ final class PinyinLexicon {
             }
         }
         return result
+    }
+
+    func personalWordCount() throws -> Int {
+        var count = 0
+        try run("SELECT count(*) FROM pinyin_words") { row in count = Int(sqlite3_column_int64(row, 0)) }
+        return count
     }
 
     func personalWords(matching query: String = "") throws -> [PersonalWordEntry] {

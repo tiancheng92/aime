@@ -1,0 +1,546 @@
+brew	install	安装软件包
+brew	search	搜索软件包
+brew	info	查看软件包详情
+brew	list	列出已安装的软件
+brew	update	更新 Homebrew 和软件源
+brew	upgrade	升级已安装的软件
+brew	outdated	列出可升级的软件
+brew	uninstall	卸载软件包
+brew	reinstall	重新安装软件包
+brew	services	管理后台服务
+brew	cleanup	清理旧版本和缓存
+brew	autoremove	移除不再需要的依赖
+brew	deps	查看依赖关系
+brew	doctor	诊断环境问题
+brew	bundle	管理 Brewfile 依赖
+brew	tap	添加或查看软件源
+brew	untap	移除软件源
+brew	pin	锁定软件版本
+brew	unpin	解除版本锁定
+brew	link	链接已安装的文件
+brew	unlink	取消文件链接
+brew	shellenv	输出环境变量设置
+brew	help	查看命令帮助
+brew install	--cask	安装应用程序
+brew install	--formula	安装配方包
+brew install	--HEAD	安装开发分支最新版
+brew install	--build-from-source	从源码构建
+brew install	--only-dependencies	只安装依赖
+brew install	--verbose	显示详细过程
+brew search	--cask	仅搜索应用程序
+brew search	--formula	仅搜索配方包
+brew search	--desc	同时搜索描述
+brew info	--cask	查看应用程序详情
+brew info	--formula	查看配方包详情
+brew info	--installed	查看已安装的软件
+brew list	--cask	仅列出应用程序
+brew list	--formula	仅列出配方包
+brew list	--versions	同时显示版本号
+brew upgrade	--cask	仅升级应用程序
+brew upgrade	--formula	仅升级配方包
+brew upgrade	--greedy	包含可自行更新的应用
+brew uninstall	--cask	卸载应用程序
+brew uninstall	--formula	卸载配方包
+brew services	list	查看服务状态
+brew services	start	启动服务并设为自启
+brew services	stop	停止服务并取消自启
+brew services	restart	重启服务并设为自启
+brew services	run	启动服务但不设自启
+brew services	info	查看服务详情
+brew cleanup	--dry-run	预览将清理的内容
+brew cleanup	--prune	指定缓存保留天数
+brew bundle	install	安装清单中的依赖
+brew bundle	dump	导出当前软件清单
+brew bundle	check	检查依赖是否已安装
+brew bundle	--file	指定软件清单路径
+go	build	编译包及依赖
+go	run	编译并运行程序
+go	test	运行测试
+go	mod	管理模块依赖
+go	get	添加或更新模块依赖
+go	install	编译并安装程序
+go	fmt	格式化源码
+go	env	查看或设置环境变量
+go	list	列出包或模块
+go	vet	检查常见代码错误
+go	work	管理多模块工作区
+go	clean	清理构建产物和缓存
+go	doc	查看包或符号文档
+go	generate	按源码指令生成文件
+go	tool	运行指定工具
+go	version	查看版本
+go	help	查看命令帮助
+go build	-o	指定输出文件或目录
+go build	-v	显示正在编译的包
+go build	-race	启用数据竞争检测
+go build	-tags	指定构建标签
+go build	-ldflags	传递链接器参数
+go build	-gcflags	传递编译器参数
+go build	-trimpath	去除本地路径信息
+go build	-mod	指定模块下载模式
+go build	-buildmode	指定构建模式
+go build	-x	打印执行的命令
+go run	-race	启用数据竞争检测
+go run	-tags	指定构建标签
+go run	-ldflags	传递链接器参数
+go run	-v	显示正在编译的包
+go test	-v	显示各项测试结果
+go test	-run	按正则筛选测试
+go test	-race	启用数据竞争检测
+go test	-count	指定测试次数
+go test	-cover	统计代码覆盖率
+go test	-coverprofile	写入覆盖率文件
+go test	-bench	按正则筛选基准测试
+go test	-benchmem	统计基准测试内存分配
+go test	-timeout	设置超时时间
+go test	-short	启用短测试模式
+go test	-failfast	首次失败后停止新测试
+go test	-json	输出 JSON 测试结果
+go test	-tags	指定构建标签
+go test	-parallel	限制并行测试数
+go mod	tidy	添加缺失并移除多余依赖
+go mod	download	下载模块到缓存
+go mod	init	初始化模块文件
+go mod	vendor	将依赖复制到 vendor 目录
+go mod	graph	显示模块依赖图
+go mod	verify	校验缓存中的依赖
+go mod	why	解释引入依赖的原因
+go mod	edit	编辑模块文件
+go mod tidy	-diff	只显示差异而不写入
+go mod tidy	-v	显示移除的模块
+go list	-m	列出模块
+go list	-json	输出 JSON 信息
+go list	-deps	同时列出依赖包
+go list	-versions	列出可用模块版本
+go env	-json	以 JSON 格式显示
+go env	-changed	只显示已更改的设置
+go work	init	初始化工作区
+go work	use	添加本地模块
+go work	sync	同步各模块依赖版本
+cargo	build	编译项目
+cargo	run	运行程序或示例
+cargo	test	运行测试
+cargo	check	检查代码能否编译
+cargo	add	添加依赖
+cargo	remove	移除依赖
+cargo	new	新建项目
+cargo	init	在现有目录初始化项目
+cargo	update	更新锁文件中的依赖
+cargo	install	安装可执行程序
+cargo	uninstall	卸载可执行程序
+cargo	tree	查看依赖树
+cargo	doc	生成项目文档
+cargo	clean	清理构建产物
+cargo	bench	运行基准测试
+cargo	search	搜索软件包
+cargo	info	查看软件包信息
+cargo	fetch	获取依赖
+cargo	publish	发布软件包
+cargo	--version	查看版本
+cargo	--help	查看命令帮助
+cargo	--color	设置终端配色模式
+cargo	--locked	禁止更改锁文件
+cargo	--offline	离线运行
+cargo	--verbose	显示详细信息
+cargo	--quiet	减少输出
+cargo build	--release	编译发布版本
+cargo build	--package	指定要构建的包
+cargo build	--workspace	构建整个工作区
+cargo build	--all-targets	构建所有目标
+cargo build	--target	指定目标平台
+cargo build	--features	启用指定特性
+cargo build	--all-features	启用全部特性
+cargo build	--no-default-features	禁用默认特性
+cargo build	--bin	指定可执行目标
+cargo build	--lib	仅构建库
+cargo build	--profile	选择构建配置
+cargo build	--jobs	指定并行任务数
+cargo build	--manifest-path	指定项目清单路径
+cargo build	--message-format	设置编译消息格式
+cargo run	--release	运行发布版本
+cargo run	--bin	运行指定可执行目标
+cargo run	--example	运行指定示例
+cargo run	--package	指定要运行的包
+cargo run	--features	启用指定特性
+cargo test	--release	以发布配置运行测试
+cargo test	--package	指定要测试的包
+cargo test	--workspace	测试整个工作区
+cargo test	--all-features	启用全部特性
+cargo test	--test	运行指定集成测试
+cargo test	--lib	仅测试库
+cargo test	--no-run	只编译测试
+cargo test	--no-fail-fast	失败后继续运行其他测试
+cargo add	--dev	添加开发依赖
+cargo add	--build	添加构建依赖
+cargo add	--features	启用指定特性
+cargo add	--optional	设为可选依赖
+cargo add	--path	指定本地依赖路径
+cargo add	--git	从 Git 仓库添加
+cargo new	--lib	创建库项目
+cargo new	--bin	创建可执行项目
+cargo new	--edition	指定 Rust 语言版本
+cargo new	--name	指定包名
+rustup	show	查看当前工具链
+rustup	update	更新工具链和 rustup
+rustup	check	检查可用更新
+rustup	default	设置默认工具链
+rustup	toolchain	管理工具链
+rustup	component	管理工具链组件
+rustup	target	管理编译目标
+rustup	override	为目录指定工具链
+rustup	run	使用指定工具链运行
+rustup	doc	打开本地文档
+rustup	which	查看实际执行文件路径
+rustup	--version	查看版本
+rustup component	add	添加组件
+rustup component	list	列出组件
+rustup component	remove	移除组件
+rustup toolchain	install	安装工具链
+rustup toolchain	list	列出已安装的工具链
+rustup toolchain	uninstall	卸载工具链
+rustup target	add	添加编译目标
+rustup target	list	列出编译目标
+rustup target	remove	移除编译目标
+rustc	--version	查看编译器版本
+rustc	--edition	指定 Rust 语言版本
+rustc	--target	指定目标平台
+rustc	--crate-type	指定产物类型
+rustc	--crate-name	指定包名
+rustc	--out-dir	指定输出目录
+rustc	--emit	选择编译产物
+rustc	--test	构建测试程序
+rustc	--explain	解释错误代码
+rustc	--cfg	设置条件编译参数
+rustc	-o	指定输出文件
+rustc	-O	启用优化
+rustc	-g	生成调试信息
+rustc	--help	查看命令帮助
+python	-m	以脚本方式运行模块
+python	-c	执行给定代码
+python	-i	执行后进入交互模式
+python	-V	查看解释器版本
+python	-u	禁用标准输出和错误缓冲
+python	-B	不写入字节码缓存
+python	-E	忽略 Python 环境变量
+python	-I	使用隔离模式
+python	-O	启用优化
+python	-S	跳过 site 模块初始化
+python	-W	设置警告过滤规则
+python	-X	指定解释器特有选项
+python	-v	显示模块加载过程
+python	-h	查看命令帮助
+python	--help-all	显示全部帮助
+pip	install	安装软件包
+pip	list	列出已安装的包
+pip	show	查看包详情
+pip	freeze	导出已安装的包及版本
+pip	uninstall	卸载软件包
+pip	download	下载软件包
+pip	check	检查依赖兼容性
+pip	cache	管理本地缓存
+pip	wheel	构建 wheel 包
+pip	--version	查看版本
+pip	--no-cache-dir	禁用缓存
+pip	--verbose	显示详细信息
+pip install	--requirement	从依赖清单安装
+pip install	--upgrade	升级已安装的包
+pip install	--editable	以可编辑模式安装
+pip install	--user	安装到用户目录
+pip install	--target	指定安装目录
+pip install	--no-deps	跳过依赖安装
+pip install	--index-url	指定软件包索引
+pip install	--pre	允许预发布版本
+pip list	--outdated	列出可升级的包
+pip list	--format	设置列表格式
+pip list	--local	排除全局安装的包
+uv	run	运行命令或脚本
+uv	sync	同步项目环境
+uv	add	添加项目依赖
+uv	remove	移除项目依赖
+uv	init	初始化项目
+uv	lock	更新项目锁文件
+uv	venv	创建虚拟环境
+uv	python	管理 Python 解释器
+uv	pip	使用兼容 pip 的命令
+uv	tool	安装和运行命令行工具
+uv	tree	查看依赖树
+uv	build	构建发行包
+uv	export	导出依赖清单
+uv	cache	管理缓存
+uv	--offline	离线运行
+uv	--color	设置终端配色模式
+uv	--no-cache	临时禁用持久缓存
+uv	--version	查看版本
+uv run	--with	临时添加运行依赖
+uv run	--python	指定解释器
+uv run	--no-sync	跳过环境同步
+uv run	--isolated	使用独立虚拟环境
+uv run	--module	以模块方式运行
+uv run	--frozen	运行时不更新锁文件
+uv add	--dev	添加开发依赖
+uv add	--group	添加到指定依赖组
+uv add	--editable	以可编辑模式安装
+uv add	--optional	添加到可选依赖组
+uv sync	--frozen	同步时不更新锁文件
+uv sync	--locked	要求锁文件保持最新
+uv sync	--no-dev	排除开发依赖
+uv sync	--all-extras	启用全部可选依赖
+uv sync	--dry-run	预览同步结果
+uv venv	--python	指定解释器
+uv venv	--seed	预装基础打包工具
+uv python	list	列出可用版本
+uv python	install	安装指定版本
+uv python	pin	固定项目使用的版本
+uv python	find	查找解释器
+uv pip	install	安装软件包
+uv pip	list	列出已安装的包
+uv pip	freeze	导出已安装的包及版本
+uv pip	uninstall	卸载软件包
+uv tool	run	运行命令行工具
+uv tool	install	安装命令行工具
+uv tool	list	列出已安装的工具
+uv tool	upgrade	升级工具
+uv tool	uninstall	卸载工具
+node	--version	查看运行时版本
+node	--eval	执行给定代码
+node	--print	计算并打印表达式
+node	--check	只检查语法
+node	--interactive	进入交互模式
+node	--require	预加载模块
+node	--import	预加载 ES 模块
+node	--env-file	从文件加载环境变量
+node	--watch	文件变化时重启
+node	--watch-path	指定监听路径
+node	--test	运行测试
+node	--test-name-pattern	按名称筛选测试
+node	--test-reporter	选择测试报告格式
+node	--enable-source-maps	在调用栈中映射源码位置
+node	--trace-warnings	显示警告调用栈
+node	--max-old-space-size	限制老生代内存大小
+node	--help	查看命令帮助
+npm	install	安装依赖
+npm	run	运行项目脚本
+npm	ci	按锁文件全新安装
+npm	test	运行测试
+npm	start	启动项目
+npm	init	初始化项目
+npm	uninstall	卸载依赖
+npm	update	更新依赖
+npm	ls	查看依赖树
+npm	outdated	检查过期依赖
+npm	view	查看包信息
+npm	search	搜索软件包
+npm	exec	运行包提供的命令
+npm	audit	检查依赖安全性
+npm	pack	生成发布压缩包
+npm	publish	发布软件包
+npm install	--save-dev	保存为开发依赖
+npm install	--global	全局安装
+npm install	--save-exact	保存精确版本
+npm install	--ignore-scripts	跳过安装脚本
+npm install	--dry-run	预览安装过程
+npm run	--workspace	指定工作区
+npm run	--if-present	脚本不存在时跳过
+pnpm	install	安装依赖
+pnpm	add	添加依赖
+pnpm	remove	移除依赖
+pnpm	run	运行项目脚本
+pnpm	update	更新依赖
+pnpm	exec	运行项目中的命令
+pnpm	dlx	临时下载并运行工具
+pnpm	list	列出依赖
+pnpm	why	查看依赖引入来源
+pnpm	outdated	检查过期依赖
+pnpm	test	运行测试
+pnpm	init	初始化项目
+pnpm	--filter	筛选工作区项目
+pnpm	--recursive	递归处理子项目
+pnpm	--version	查看版本
+pnpm add	--save-dev	添加开发依赖
+pnpm add	--workspace	只从工作区添加
+pnpm add	--global	全局安装
+pnpm add	--save-exact	保存精确版本
+pnpm install	--frozen-lockfile	禁止更新锁文件
+pnpm install	--offline	仅使用本地缓存
+pnpm install	--ignore-scripts	跳过安装脚本
+bun	run	运行脚本或程序
+bun	test	运行测试
+bun	install	安装依赖
+bun	add	添加依赖
+bun	remove	移除依赖
+bun	x	临时运行包提供的命令
+bun	init	初始化项目
+bun	create	从模板创建项目
+bun	upgrade	升级 Bun
+bun	--version	查看版本
+bun	--watch	文件变化时重启
+bun	--hot	启用热重载
+bun	--cwd	指定工作目录
+bun	--env-file	从文件加载环境变量
+bun	--help	查看命令帮助
+deno	run	运行脚本
+deno	task	运行配置中的任务
+deno	test	运行测试
+deno	check	检查类型
+deno	fmt	格式化源码
+deno	lint	检查代码规范
+deno	compile	编译为独立程序
+deno	bench	运行基准测试
+deno	doc	显示模块文档
+deno	info	显示模块或缓存信息
+deno	repl	进入交互环境
+deno	--version	查看版本
+deno	--help	查看命令帮助
+deno run	--watch	文件变化时重启
+deno run	--config	指定配置文件
+deno run	--cached-only	仅使用已缓存的依赖
+deno test	--filter	按名称筛选测试
+deno test	--watch	文件变化时重跑
+deno test	--no-run	检查测试但不运行
+deno fmt	--check	只检查格式
+make	--jobs	设置并行任务数
+make	--file	指定构建文件
+make	--directory	切换到指定目录
+make	--dry-run	只打印将执行的命令
+make	--always-make	重新构建全部指定目标
+make	--keep-going	出错后继续构建其他目标
+make	--silent	不回显构建命令
+make	--print-directory	打印工作目录
+make	--warn-undefined-variables	引用未定义变量时警告
+make	--version	查看版本
+make	--help	查看命令帮助
+xcrun	--find	查找工具路径
+xcrun	--show-sdk-path	查看 SDK 路径
+xcrun	--show-sdk-version	查看 SDK 版本
+xcrun	--show-sdk-build-version	查看 SDK 构建版本
+xcrun	--show-sdk-platform-path	查看 SDK 平台路径
+xcrun	--show-sdk-platform-version	查看 SDK 平台版本
+xcrun	--no-cache	不使用缓存
+xcrun	--verbose	显示详细信息
+xcrun	--version	查看版本
+xcrun	--help	查看命令帮助
+gh	pr	管理拉取请求
+gh	issue	管理议题
+gh	repo	管理仓库
+gh	release	管理发行版本
+gh	run	查看工作流运行记录
+gh	workflow	管理工作流
+gh	api	请求 GitHub 接口
+gh	search	搜索 GitHub 内容
+gh	status	汇总与我相关的动态
+gh	browse	在浏览器中打开仓库
+gh	--version	查看版本
+gh	--help	查看命令帮助
+gh pr	list	列出拉取请求
+gh pr	view	查看拉取请求
+gh pr	create	创建拉取请求
+gh pr	checkout	切换到请求分支
+gh pr	diff	查看代码差异
+gh pr	checks	查看检查结果
+gh pr	review	审核拉取请求
+gh pr	status	查看相关请求状态
+gh pr	merge	合并拉取请求
+gh pr	--repo	指定仓库
+gh pr list	--state	按状态筛选
+gh pr list	--author	按作者筛选
+gh pr list	--base	按目标分支筛选
+gh pr list	--head	按来源分支筛选
+gh pr list	--limit	限制返回数量
+gh pr list	--search	指定搜索条件
+gh pr list	--json	选择 JSON 输出字段
+gh pr list	--web	在浏览器中查看
+gh pr view	--comments	同时显示评论
+gh pr view	--web	在浏览器中查看
+gh pr view	--json	选择 JSON 输出字段
+gh pr create	--draft	创建草稿
+gh pr create	--base	指定目标分支
+gh pr create	--head	指定来源分支
+gh pr create	--title	指定标题
+gh pr create	--body	填写说明
+gh pr create	--reviewer	指定审阅人
+gh pr create	--fill	根据提交记录自动填写
+gh issue	list	列出议题
+gh issue	view	查看议题
+gh issue	create	创建议题
+gh issue	status	查看与我相关的议题
+gh issue	--repo	指定仓库
+gh issue list	--state	按状态筛选
+gh issue list	--label	按标签筛选
+gh issue list	--assignee	按负责人筛选
+gh issue list	--limit	限制返回数量
+gh repo	clone	克隆仓库
+gh repo	view	查看仓库
+gh repo	list	列出仓库
+gh repo	create	创建仓库
+gh repo	fork	派生仓库
+gh repo	sync	与上游同步
+gh release	list	列出发行版本
+gh release	view	查看版本详情
+gh release	download	下载发布文件
+gh release	create	创建发行版本
+gh run	list	列出运行记录
+gh run	view	查看运行详情
+gh run	watch	跟踪运行状态
+gh run	download	下载构建产物
+gh workflow	list	列出工作流
+gh workflow	view	查看工作流详情
+gh workflow	run	手动触发工作流
+gh api	--method	指定请求方法
+gh api	--paginate	自动获取全部分页
+gh api	--jq	用 jq 筛选结果
+gh api	--include	显示响应状态和头部
+gradle	--version	查看版本
+gradle	--offline	使用缓存离线构建
+gradle	--parallel	并行构建子项目
+gradle	--max-workers	限制并行工作线程数
+gradle	--no-daemon	本次不复用守护进程
+gradle	--status	查看守护进程状态
+gradle	--refresh-dependencies	刷新依赖缓存
+gradle	--rerun-tasks	强制重新执行任务
+gradle	--exclude-task	排除指定任务
+gradle	--dry-run	预览将执行的任务
+gradle	--stacktrace	显示异常调用栈
+gradle	--info	显示详细日志
+gradle	--console	设置控制台输出格式
+gradle	--build-cache	启用构建缓存
+mvn	--version	查看版本
+mvn	--help	查看命令帮助
+mvn	--file	指定项目文件
+mvn	--settings	指定用户设置文件
+mvn	--activate-profiles	启用指定配置
+mvn	--projects	选择要构建的模块
+mvn	--also-make	同时构建所需依赖模块
+mvn	--threads	指定并行线程数
+mvn	--offline	离线构建
+mvn	--update-snapshots	强制检查快照更新
+mvn	--batch-mode	以非交互模式运行
+mvn	--quiet	只显示错误
+mvn	--debug	显示调试日志
+mvn	--errors	显示详细错误信息
+java	-jar	运行 JAR 文件
+java	-cp	指定类搜索路径
+java	-classpath	指定类搜索路径
+java	-X	显示附加选项
+java	--class-path	指定类搜索路径
+java	--module-path	指定模块搜索路径
+java	--module	运行指定模块
+java	--list-modules	列出可用模块
+java	--add-modules	添加根模块
+java	--enable-preview	启用预览特性
+java	--dry-run	加载主类但不执行
+java	--version	查看版本
+java	--help	查看命令帮助
+javac	-d	指定输出目录
+javac	-cp	指定类搜索路径
+javac	-encoding	指定源文件编码
+javac	-source	指定源码版本
+javac	-target	指定目标字节码版本
+javac	-parameters	保留方法参数名称
+javac	-verbose	显示详细编译过程
+javac	-deprecation	显示弃用警告
+javac	-Werror	将警告视为错误
+javac	--release	指定目标 Java 版本
+javac	--class-path	指定类搜索路径
+javac	--source-path	指定源文件搜索路径
+javac	--module-path	指定模块搜索路径
+javac	--version	查看版本

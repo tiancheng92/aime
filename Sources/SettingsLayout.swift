@@ -297,6 +297,28 @@ enum SettingsLayout {
         return container
     }
 
+    static func presentPopover(_ content: NSView, relativeTo rect: NSRect, of view: NSView, edge: NSRectEdge,
+                               width: CGFloat = 320) -> NSPopover {
+        let controller = NSViewController()
+        content.translatesAutoresizingMaskIntoConstraints = false
+        let container = NSView()
+        container.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
+            content.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -16),
+            content.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
+            content.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
+            content.widthAnchor.constraint(equalToConstant: width)
+        ])
+        controller.view = container
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = !SettingsLayout.reduceMotion
+        popover.contentViewController = controller
+        popover.show(relativeTo: rect, of: view, preferredEdge: edge)
+        return popover
+    }
+
     static func heading(_ title: String) -> NSTextField {
         let label = NSTextField(labelWithString: title)
         label.font = .systemFont(ofSize: 14, weight: .semibold)
@@ -308,6 +330,21 @@ enum SettingsLayout {
         let label = NSTextField(wrappingLabelWithString: text)
         label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         label.textColor = .secondaryLabelColor
+        return label
+    }
+
+    /// Columns have different typography. Only reuse a label from the same column.
+    static func tableLabel(_ text: String, in table: NSTableView, column: NSTableColumn?) -> NSTextField {
+        let label: NSTextField
+        if let id = column?.identifier, let reused = table.makeView(withIdentifier: id, owner: nil) as? NSTextField {
+            label = reused
+            label.stringValue = text
+        } else {
+            label = NSTextField(labelWithString: text)
+            label.identifier = column?.identifier
+            label.lineBreakMode = .byTruncatingTail
+        }
+        label.toolTip = text
         return label
     }
 
@@ -700,23 +737,34 @@ final class SettingsAnimator {
         self.step = step
     }
 
-    func run() {
-        timer?.invalidate()
-        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { step(1); return }
+    func run(on view: NSView) {
+        stop()
+        guard view.window?.isVisible == true, !view.isHiddenOrHasHiddenAncestor,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { step(1); return }
         start = Date()
         step(0)
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tick() }
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self, weak view] timer in
+            guard let self else { timer.invalidate(); return }
+            MainActor.assumeIsolated {
+                // The page can leave the window mid-transition. Finish once so it
+                // already shows its final state when the user returns.
+                guard let view, view.window?.isVisible == true, !view.isHiddenOrHasHiddenAncestor else {
+                    self.stop()
+                    self.step(1)
+                    return
+                }
+                self.tick()
+            }
         }
     }
 
     private func tick() {
         let progress = CGFloat(min(1, Date().timeIntervalSince(start) / duration))
         step(progress)
-        if progress >= 1 { timer?.invalidate(); timer = nil }
+        if progress >= 1 { stop() }
     }
 
-    func stop() { timer?.invalidate(); timer = nil }
+    private func stop() { timer?.invalidate(); timer = nil }
 }
 
 extension SettingsLayout {

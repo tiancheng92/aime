@@ -364,24 +364,27 @@ final class NeuralReranker: @unchecked Sendable {
     private let cacheState = Mutex<CacheState>(CacheState())
     private static let maxCacheEntries = 64
 
-    private static let sharedByPath = Mutex<[String: NeuralReranker]>([:])
-    /// Missing or broken resources are retried at most once a minute instead of on every keystroke.
-    private static let failures = Mutex<[String: TimeInterval]>([:])
+    private struct ResourceCache: Sendable {
+        var models = [String: NeuralReranker]()
+        /// Missing or broken resources are retried at most once a minute.
+        var failures = [String: TimeInterval]()
+    }
+    private static let resourcesCache = Mutex(ResourceCache())
 
     static func shared(resources: URL) -> NeuralReranker? {
         let key = resources.standardizedFileURL.path
-        if let existing = sharedByPath.withLock({ $0[key] }) {
-            return existing
-        }
-        let now = ProcessInfo.processInfo.systemUptime
-        if let failed = failures.withLock({ $0[key] }), now - failed < 60 { return nil }
-        guard let created = NeuralReranker(resources: resources) else {
-            failures.withLock { $0[key] = now }
-            return nil
-        }
-        return sharedByPath.withLock { map in
-            if let existing = map[key] { return existing }
-            map[key] = created
+        // Engine startup and next-word prewarming can request the same encoder concurrently.
+        // Serialize creation too, so only one tokenizer and model are loaded.
+        return resourcesCache.withLock { cache in
+            if let existing = cache.models[key] { return existing }
+            let now = ProcessInfo.processInfo.systemUptime
+            if let failed = cache.failures[key], now - failed < 60 { return nil }
+            guard let created = NeuralReranker(resources: resources) else {
+                cache.failures[key] = now
+                return nil
+            }
+            cache.models[key] = created
+            cache.failures[key] = nil
             return created
         }
     }

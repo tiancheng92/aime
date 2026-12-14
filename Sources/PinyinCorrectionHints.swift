@@ -136,8 +136,8 @@ final class PinyinCorrectionHints {
         func search(_ position: Int, _ index: Int) -> Bool {
             if index == readings.count { return position == input.count }
             for reading in readings[index] {
-                let code = Array(reading.codes[0].utf8)
-                guard position + code.count <= input.count, Array(input[position..<position + code.count]) == code else { continue }
+                let code = reading.codes[0].utf8
+                guard input[position...].starts(with: code) else { continue }
                 chosen.append(reading.codes[0])
                 if search(position + code.count, index + 1) { return true }
                 chosen.removeLast()
@@ -171,6 +171,18 @@ final class PinyinCorrectionHints {
 
         guard openIfNeeded() else { return nil }
 
+        // A single character has exactly one possible split. Compare the
+        // original spelling directly without a byte array or a DFS table.
+        if chars.count == 1 {
+            let readings = charReadings(for: chars[0])
+            guard !readings.isEmpty else { return nil }
+            if coveredInput.utf8.count <= 6, readings.contains(where: {
+                $0.codes.count == 1 && Self.syllableMatches(piece: coveredInput, target: $0.codes[0],
+                                                             char: chars[0], isLast: true, fuzzyMask: fuzzyMask)
+            }) { return nil }
+            return bestReading(from: readings, for: coveredInput, fuzzyMask: fuzzyMask)?.toned
+        }
+
         let inputBytes = Array(coveredInput.utf8)
 
         // 1. Curated mispronunciations (cuoyin) take priority over generic character fallback,
@@ -198,17 +210,7 @@ final class PinyinCorrectionHints {
             }
         }
 
-        // 2. Single-character lookup.
-        if chars.count == 1 {
-            let readings = charReadings(for: chars[0])
-            guard !readings.isEmpty else { return nil }
-            if readings.contains(where: { matches(inputBytes, reading: $0.codes, chars: chars, fuzzyMask: fuzzyMask) }) {
-                return nil
-            }
-            return bestReading(from: readings, for: coveredInput, fuzzyMask: fuzzyMask)?.toned
-        }
-
-        // 3. Exact multi-character dictionary entry (all polyphonic, tone-sandhi, multi-reading,
+        // 2. Exact multi-character dictionary entry (all polyphonic, tone-sandhi, multi-reading,
         // and cuoyin-referenced phrases are stored explicitly in word_readings).
         let directReadings = wordReadings(for: word)
         if !directReadings.isEmpty {
@@ -218,7 +220,7 @@ final class PinyinCorrectionHints {
             return bestReading(from: directReadings, for: coveredInput, fuzzyMask: fuzzyMask)?.toned
         }
 
-        // 4. Phrases omitted by lossless char_top compression or dynamically composed by Rime:
+        // 3. Phrases omitted by lossless char_top compression or dynamically composed by Rime:
         // segment greedily by longest stored phrase, falling back to single-character readings.
         let segments = segmentReadings(for: chars)
         guard !segments.isEmpty else { return nil }
@@ -402,7 +404,7 @@ final class PinyinCorrectionHints {
     /// Checks whether `input` can be partitioned into slices matching every syllable in `reading`.
     private func matches(_ input: [UInt8], reading: [String], chars: [Character], fuzzyMask: Int) -> Bool {
         let k = reading.count
-        guard k == chars.count, input.count >= k else { return false }
+        guard k == chars.count, input.count >= k, input.count <= 6 * k else { return false }
         let n = input.count
         var visited = [Bool](repeating: false, count: (n + 1) * (k + 1))
 
@@ -417,8 +419,10 @@ final class PinyinCorrectionHints {
 
             let target = reading[idx]
             let isLast = idx == k - 1
+            // Each later syllable consumes at most six keys. The last must consume all remaining keys.
+            let minLen = max(1, remainingChars - (remainingSyls - 1) * 6)
             let maxLen = min(6, remainingChars - (remainingSyls - 1))
-            for len in 1...maxLen {
+            for len in minLen...maxLen {
                 let piece = String(decoding: input[pos..<(pos + len)], as: UTF8.self)
                 if Self.syllableMatches(piece: piece, target: target, char: chars[idx], isLast: isLast, fuzzyMask: fuzzyMask) {
                     if dfs(pos + len, idx + 1) { return true }
@@ -434,7 +438,7 @@ final class PinyinCorrectionHints {
     private func matchesSegments(_ input: [UInt8], segments: [Segment], chars: [Character], fuzzyMask: Int) -> Bool {
         let totalChars = chars.count
         let n = input.count
-        guard n >= totalChars else { return false }
+        guard n >= totalChars, n <= 6 * totalChars else { return false }
         let segCount = segments.count
         var visited = [Bool](repeating: false, count: (n + 1) * (segCount + 1))
 
@@ -459,12 +463,13 @@ final class PinyinCorrectionHints {
                     }
                     let leftSyls = reading.codes.count - sylIdx
                     let minNeededAfter = afterChars + (leftSyls - 1)
+                    let minEnd = max(curPos + 1, n - minNeededAfter * 6)
                     let maxEnd = min(n - minNeededAfter, curPos + 6)
-                    guard curPos < maxEnd else { return false }
+                    guard minEnd <= maxEnd else { return false }
                     let target = reading.codes[sylIdx]
                     let isLast = isLastSegment && (sylIdx == reading.codes.count - 1)
                     let ch = chars[seg.charStart + sylIdx]
-                    for end in (curPos + 1)...maxEnd {
+                    for end in minEnd...maxEnd {
                         let piece = String(decoding: input[curPos..<end], as: UTF8.self)
                         if Self.syllableMatches(piece: piece, target: target, char: ch, isLast: isLast, fuzzyMask: fuzzyMask) {
                             if dfsWithin(end, sylIdx + 1) { return true }
@@ -487,7 +492,8 @@ final class PinyinCorrectionHints {
         if piece == target { return true }
 
         // 2. Standard u/v equivalences and common `嗯` -> `en` input.
-        if let alt = standardAlternate(for: target), piece == alt { return true }
+        let alternate = standardAlternate(for: target)
+        if piece == alternate { return true }
         if char == "嗯", target == "eng", piece == "en" { return true }
 
         // 3. Valid 简拼 (1-letter initial or 2-letter zh/ch/sh initial).
@@ -499,7 +505,7 @@ final class PinyinCorrectionHints {
         // 4. Mid-typing trailing prefix on the final syllable only.
         // Do NOT excuse nasal-fuzzy prefixes like `min` for `ming` when `in/ing` fuzzy is active.
         if isLast, piece.count < target.count {
-            let isPrefix = target.hasPrefix(piece) || (standardAlternate(for: target)?.hasPrefix(piece) ?? false)
+            let isPrefix = target.hasPrefix(piece) || (alternate?.hasPrefix(piece) ?? false)
             if isPrefix {
                 if fuzzyMask != 0,
                    PinyinLexicon.fuzzyCanonical(piece, mask: fuzzyMask) == PinyinLexicon.fuzzyCanonical(target, mask: fuzzyMask) {
@@ -514,11 +520,9 @@ final class PinyinCorrectionHints {
     private static func standardAlternate(for target: String) -> String? {
         if target == "nve" { return "nue" }
         if target == "lve" { return "lue" }
-        guard target.count >= 2 else { return nil }
-        let bytes = Array(target.utf8)
-        let first = bytes[0]
-        if (first == 106 || first == 113 || first == 120 || first == 121), bytes[1] == 117 { // j,q,x,y + u
-            var swapped = bytes
+        if let first = target.utf8.first, (first == 106 || first == 113 || first == 120 || first == 121),
+           target.utf8.dropFirst().first == 117 { // j,q,x,y + u
+            var swapped = Array(target.utf8)
             swapped[1] = 118 // v
             return String(decoding: swapped, as: UTF8.self)
         }
@@ -587,20 +591,24 @@ final class PinyinCorrectionHints {
         let n = b.count
         if m == 0 { return n }
         if n == 0 { return m }
-        var d = Array(repeating: Array(repeating: 0, count: n + 1), count: m + 1)
-        for i in 0...m { d[i][0] = i }
-        for j in 0...n { d[0][j] = j }
+        // A transposition looks back two rows. Reuse those rows rather than storing the full matrix.
+        var older = [Int](repeating: 0, count: n + 1)
+        var previous = Array(0...n)
+        var current = [Int](repeating: 0, count: n + 1)
         for i in 1...m {
+            current[0] = i
             for j in 1...n {
                 let cost = a[i - 1] == b[j - 1] ? 0 : 1
-                var best = min(d[i - 1][j] + 1, min(d[i][j - 1] + 1, d[i - 1][j - 1] + cost))
+                var best = min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost)
                 if i > 1, j > 1, a[i - 1] == b[j - 2], a[i - 2] == b[j - 1] {
-                    best = min(best, d[i - 2][j - 2] + 1)
+                    best = min(best, older[j - 2] + 1)
                 }
-                d[i][j] = best
+                current[j] = best
             }
+            swap(&older, &previous)
+            swap(&previous, &current)
         }
-        return d[m][n]
+        return previous[n]
     }
 
     private static func stripTones(_ text: String) -> String {

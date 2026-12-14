@@ -12,7 +12,7 @@ extension SMAppService: LoginSelectionService {}
 
 @MainActor
 final class AppRulesPane: NSView {
-    private static let rulesHint = "切换到任意应用时默认使用的状态；下面单独添加的应用除外。"
+    private static let rulesHint = "没有匹配的规则时，使用这个输入状态。"
     private let status = SettingsLayout.caption("")
     private let defaultMode = NSPopUpButton(frame: .zero, pullsDown: false)
     private let list = NSStackView()
@@ -48,7 +48,8 @@ final class AppRulesPane: NSView {
             subtitle: "在兼容的浏览器中，可为地址栏或指定网站（如 GitHub）设置默认输入模式。",
             control: browserButton
         )
-        SettingsLayout.group("全局与浏览器", symbol: "globe", tint: .systemGreen, in: column, rows: [defaultRow, browserRow])
+        SettingsLayout.group("输入模式", symbol: "globe", tint: .systemGreen, in: column,
+                             rows: [defaultRow, browserRow], rowSpacing: 9)
 
         add.bezelStyle = .rounded
         add.image = NSImage(systemSymbolName: "plus", accessibilityDescription: nil)?

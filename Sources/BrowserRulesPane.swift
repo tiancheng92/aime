@@ -170,9 +170,7 @@ final class BrowserRulesPane: NSView, NSTableViewDataSource, NSTableViewDelegate
         case "mode": value = site.mode == .english ? "英文" : "中文"
         default: value = site.pattern
         }
-        let label = NSTextField(labelWithString: value)
-        label.lineBreakMode = .byTruncatingTail
-        label.toolTip = value
+        let label = SettingsLayout.tableLabel(value, in: tableView, column: column)
         switch column?.identifier.rawValue {
         case "kind":
             label.font = .systemFont(ofSize: 12)

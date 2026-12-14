@@ -11,7 +11,7 @@ enum CloudASR {
         let key: String
         let endpoint: URL
         let provider: String
-        var body = Data()
+        var body = Data(capacity: wav.count + 512)
         switch route {
         case .apple:
             throw CancellationError()
@@ -63,7 +63,12 @@ enum CloudASR {
     /// of silence. Returns the input unchanged when it cannot be parsed, no frame rises above the noise floor,
     /// or neither side has that much silence.
     static func trimSilence(_ wav: Data, margin: Double = 0.5, minimumCut: Double = 0.5) -> Data {
-        let bytes = [UInt8](wav)
+        // The recording can span several MiB. Borrow its storage while scanning
+        // and only allocate a new audio buffer if we actually trim a side.
+        wav.withUnsafeBytes { trimSilence(wav, bytes: $0, margin: margin, minimumCut: minimumCut) }
+    }
+
+    private static func trimSilence(_ wav: Data, bytes: UnsafeRawBufferPointer, margin: Double, minimumCut: Double) -> Data {
         func u16(_ at: Int) -> Int { Int(bytes[at]) | Int(bytes[at + 1]) << 8 }
         func u32(_ at: Int) -> Int { u16(at) | u16(at + 2) << 16 }
         func tag(_ at: Int, _ name: String) -> Bool { bytes[at..<at + 4].elementsEqual(name.utf8) }
@@ -120,7 +125,7 @@ enum CloudASR {
         if frames - endFrame < cut { endFrame = frames }
         guard startFrame > 0 || endFrame < frames else { return wav }
         let body = bytes[(audio.lowerBound + startFrame * frameBytes)..<(audio.lowerBound + endFrame * frameBytes)]
-        var out = Data()
+        var out = Data(capacity: 44 + body.count)
         func put32(_ value: Int) { out.append(contentsOf: (0..<4).map { UInt8((value >> ($0 * 8)) & 0xFF) }) }
         out.append(contentsOf: "RIFF".utf8); put32(36 + body.count); out.append(contentsOf: "WAVE".utf8)
         out.append(contentsOf: "fmt ".utf8); put32(16); out.append(contentsOf: bytes[format.lowerBound..<format.lowerBound + 16])

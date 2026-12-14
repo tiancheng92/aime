@@ -666,9 +666,11 @@ final class PinyinSettingsPane: NSObject {
     }
 
     @objc private func refreshTheme() {
+        let theme = CandidateTheme.current
         for button in themeButtons {
-            let active = button.theme == CandidateTheme.current
-            if active != (button.state == .on) { ThemeSwatch.animateChange(on: button) }
+            let active = button.theme == theme
+            guard active != (button.state == .on) else { continue }
+            ThemeSwatch.animateChange(on: button)
             button.state = active ? .on : .off
         }
     }

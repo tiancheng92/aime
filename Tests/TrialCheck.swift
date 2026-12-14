@@ -495,6 +495,16 @@ enum TrialCheck {
                 panel.contentView?.layoutSubtreeIfNeeded()
             }
             refresh(["中", "种"])
+            // A decoder pass can replace only the actions. Keep the selection
+            // painted, but send a click to the *new* owner of that page.
+            let unchanged = row.arrangedSubviews[0] as! NSButton
+            var currentPick: Int?
+            unchanged.needsDisplay = false
+            panel.show(words: ["中", "种"][...], at: caret, clientLevel: 0, target: .trial(editor),
+                       settings: settings) { currentPick = $0 }
+            precondition(!unchanged.needsDisplay && unchanged.isAccessibilitySelected())
+            _ = unchanged.sendAction(unchanged.action, to: unchanged.target)
+            precondition(currentPick == 0)
             let entrance = root.animation(forKey: "pop-opacity")
             let offset = root.animation(forKey: "strip-offset")
             guard let emblem = panel.contentView?.subviews.compactMap({ $0 as? CandidateEmblem }).first,
@@ -626,7 +636,28 @@ enum TrialCheck {
             gridPage(at: low, expanded: false)
             precondition(panel.frame.maxY <= low.minY, "收起不能让窗口扫过光标")
             panel.dismiss()
+            let transcript = String(repeating: "这是一段较长的听写内容。", count: 80)
+            refresh([], .dictation(hint: "松开上屏"), detail: transcript)
+            guard let speech = stack.arrangedSubviews.last as? NSScrollView,
+                  let body = speech.documentView as? NSTextView else { preconditionFailure("缺少听写正文") }
+            body.scrollRangeToVisible(NSRange(location: 0, length: 0))
+            let top = speech.documentVisibleRect.minY
+            refresh([], .dictation(hint: "松开上屏"), detail: transcript)
+            precondition(speech.documentVisibleRect.minY > top, "重复收到同一段长听写时仍应跟随末尾")
+            panel.dismiss()
             testCaretTracking(panel, at: caret, editor: editor, settings: settings)
+            // Compare the live layout with an independent fitting pass. Exercise
+            // fractional column limits, including a grid after a narrow row.
+            let edge = NSRect(x: visible.maxX - 5, y: visible.midY, width: 1, height: 20)
+            let longWords = Array(repeating: String(repeating: "候选", count: 14), count: 9)
+            for columns: Int? in [nil, 3, nil] {
+                panel.show(words: longWords[...], at: edge, clientLevel: 0, target: .trial(editor),
+                           settings: settings, annotations: ["hòu xuǎn"], expandedColumns: columns,
+                           onToggleGrid: {}) { _ in }
+                let expected = CandidateWindow.frame(for: stack.fittingSize, at: edge, in: visible)
+                precondition(panel.frame == expected, "长候选与网格应按实际内容宽度贴合屏幕边缘")
+                panel.dismiss()
+            }
             refresh(["转换", "润色", "解释", "翻译"], .actionMenu)
             precondition(!glass.isHidden && !panel.isKeyWindow)
             refresh(["取消"], .waiting(action: "解释"), detail: "正在解释…")
@@ -848,6 +879,9 @@ enum TrialCheck {
         panel.contentView?.layoutSubtreeIfNeeded()
         let buttons = gridButtons()
         let cols = panel.columnCount
+        let gridEmblem = panel.contentView!.subviews.compactMap { $0 as? CandidateEmblem }.first!
+        precondition(!gridEmblem.isHidden && gridEmblem.frame.midY == panel.contentView!.bounds.midY,
+                     "展开候选时点阵标志应垂直居中")
         precondition(cols >= 2 && buttons.count > cols + 1 && panel.selectedSlot == 1 &&
                      buttons[1].toolTip == initialWords[1] && buttons[1].isAccessibilitySelected())
         let firstRect = buttons[0].convert(buttons[0].bounds, to: nil)
@@ -1065,6 +1099,13 @@ enum TrialCheck {
         show(32.75)
         show(32.75)
         RunLoop.main.run(until: Date().addingTimeInterval(0.32))
+        // A sleeping display stops sending frames. Drive the same animation
+        // clock once without bypassing the endpoint or the position checks.
+        if let display = panel.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+           CGDisplayIsAsleep(display.uint32Value) != 0, !CandidateMotion.reduceMotion {
+            panel.advanceGeometry(at: CACurrentMediaTime())
+            print("屏幕休眠，已模拟一次候选窗显示刷新。")
+        }
         precondition(panel.frame.minX == start + 33, "候选条收窄后应保持在最新光标位置，实际为 \(panel.frame)，应为 \(start + 33)，可见 \(panel.isVisible)")
         show(32.75)
         precondition(panel.frame.minX == start + 33, "相同的非整数光标位置不应产生抖动")
@@ -1321,20 +1362,22 @@ enum TrialCheck {
             else { return [] }
             return descendants(view).filter { !$0.isHiddenOrHasHiddenAncestor }
         }
-        func waitFor(_ message: String, _ ready: () -> Bool) async throws {
-            let deadline = Date().addingTimeInterval(5)
+        func waitFor(_ message: String, timeout: TimeInterval = 5, _ ready: () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(timeout)
             while !ready() && Date() < deadline { try await Task.sleep(for: .milliseconds(12)) }
             precondition(ready(), message)
         }
-        func showSentence() async throws {
+        func showSentence(coldStart: Bool = false) async throws {
             compose(input)
-            try await waitFor("IMK 未显示本机整句") {
+            // The first key no longer blocks on the shared encoder. Only the
+            // first asynchronous result includes loading the Core ML models.
+            try await waitFor("IMK 未显示本机整句", timeout: coldStart ? 12 : 5) {
                 panelViews().compactMap { $0 as? NSTextView }.contains { $0.string.contains("我们明天见") }
             }
         }
 
         // A second IMK client may have exactly the same preedit, document and caret.
-        try await showSentence()
+        try await showSentence(coldStart: true)
         second.reset(first.text)
         second.marked = first.marked
         precondition(!send(second, kVK_Tab, "\t") && first.insertions == 0 && second.insertions == 0)

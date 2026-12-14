@@ -93,36 +93,39 @@ final class MCPServer {
     func runStdio() -> Int32 {
         let stdin = FileHandle.standardInput
         let stdout = FileHandle.standardOutput
-        var buffer = Data()
+        var partial = Data()
 
-        func emit(_ line: String) {
-            var data = Data(line.utf8)
-            data.append(0x0A)
-            stdout.write(data)
+        // A stdio server has no AppKit run loop to drain temporary Foundation
+        // objects. Release JSON values and response buffers after each line.
+        func process(_ input: Data) {
+            autoreleasepool {
+                guard let raw = String(data: input, encoding: .utf8) else { return }
+                let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !line.isEmpty, let response = handleRequestLine(line) else { return }
+                var data = Data(response.utf8)
+                data.append(0x0A)
+                stdout.write(data)
+            }
         }
 
         while true {
-            let chunk = stdin.availableData
+            let chunk = autoreleasepool { stdin.availableData }
             if chunk.isEmpty { break }
-            buffer.append(chunk)
-            while let newlineIndex = buffer.firstIndex(of: 0x0A) {
-                let lineData = buffer.subdata(in: buffer.startIndex..<newlineIndex)
-                buffer.removeSubrange(buffer.startIndex...newlineIndex)
-                if let rawLine = String(data: lineData, encoding: .utf8) {
-                    let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if trimmed.isEmpty { continue }
-                    if let response = handleRequestLine(trimmed) {
-                        emit(response)
-                    }
+            // Scan each chunk once. Only lines spanning reads need a copy.
+            var start = chunk.startIndex
+            while let end = chunk[start...].firstIndex(of: 0x0A) {
+                if partial.isEmpty {
+                    process(chunk[start..<end])
+                } else {
+                    partial.append(chunk[start..<end])
+                    process(partial)
+                    partial = Data()
                 }
+                start = end + 1
             }
+            if start < chunk.endIndex { partial.append(chunk[start...]) }
         }
-        if !buffer.isEmpty, let rawLine = String(data: buffer, encoding: .utf8) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty, let response = handleRequestLine(trimmed) {
-                emit(response)
-            }
-        }
+        if !partial.isEmpty { process(partial) }
         return 0
     }
 

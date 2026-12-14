@@ -44,7 +44,7 @@ struct ResponseUsage {
     }
 }
 
-struct DailyUsage {
+struct DailyUsage: Equatable {
     let day: String
     var characters = 0
     var inputTokens = 0

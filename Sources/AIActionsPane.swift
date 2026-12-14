@@ -6,6 +6,7 @@ final class AIActionsPane: NSView, NSTextViewDelegate, NSTextFieldDelegate {
     private let store: AIActionStore
     private var settings: AIActionSettings
     private let list = NSStackView()
+    private var customButtons = [Int: NSButton]()
     private let slot = NSPopUpButton()
     private let name = NSTextField()
     private let scope = NSPopUpButton()
@@ -27,7 +28,9 @@ final class AIActionsPane: NSView, NSTextViewDelegate, NSTextFieldDelegate {
 
     /// Reloads from disk; another process may have saved in the meantime.
     func refresh() {
-        settings = store.load()
+        let latest = store.load()
+        guard latest != settings else { return }
+        settings = latest
         reloadList()
         loadEditor()
     }
@@ -137,6 +140,7 @@ final class AIActionsPane: NSView, NSTextViewDelegate, NSTextFieldDelegate {
             let box = NSButton(checkboxWithTitle: settings.title(of: item), target: self, action: #selector(toggle(_:)))
             box.state = entry.enabled ? .on : .off
             box.identifier = NSUserInterfaceItemIdentifier("action." + key)
+            if case .custom(let index) = item { customButtons[index] = box }
             var views: [NSView] = [numberLabel(number), box]
             if case .custom(let index) = item, !settings.custom[index].isReady {
                 let pending = SettingsLayout.caption("待写提示词")
@@ -172,11 +176,14 @@ final class AIActionsPane: NSView, NSTextViewDelegate, NSTextFieldDelegate {
             list.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true
         }
-        let selected = editing
+        reloadSlotTitles()
+    }
+
+    private func reloadSlotTitles() {
         slot.removeAllItems()
         slot.addItems(withTitles: (0..<AIMenuItem.customCount).map { settings.title(of: .custom($0)) })
         // Two unnamed slots never share a title, but keep the selection by index regardless.
-        slot.selectItem(at: selected)
+        slot.selectItem(at: editing)
     }
 
     /// The menu number in a small badge; hidden entries show a dash.
@@ -258,7 +265,11 @@ final class AIActionsPane: NSView, NSTextViewDelegate, NSTextFieldDelegate {
     func controlTextDidChange(_ obj: Notification) {
         guard (obj.object as? NSTextField) === name else { return }
         settings.update(editing) { $0.name = name.stringValue }
-        save()
+        save(reloading: false)
+        let title = settings.title(of: .custom(editing))
+        guard let box = customButtons[editing], box.title != title else { return }
+        box.title = title
+        reloadSlotTitles()
     }
 
     func textDidChange(_ notification: Notification) { promptChanged() }

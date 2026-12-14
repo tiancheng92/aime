@@ -203,8 +203,15 @@ enum MCPCheck {
                 encode(["jsonrpc": "2.0", "method": "notifications/initialized"]),
                 encode(["jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": ["name": "import_words", "arguments": ["words": [["text": "末日使者", "weight": 88]]]]]),
                 encode(["jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": ["name": "get_lexicon_info", "arguments": [:]]])
-            ].joined(separator: "\n") + "\n"
-            inPipe.fileHandleForWriting.write(Data(script.utf8))
+            ].joined(separator: "\r\n \n")
+            // A large notification spans reads. A split multibyte sequence
+            // and a final request without LF must both survive framing.
+            let notification = encode(["jsonrpc": "2.0", "method": "notifications/initialized",
+                                       "params": ["probe": String(repeating: "界", count: 32768)]])
+            let data = Data((notification + "\n" + script).utf8)
+            let split = data.range(of: Data("末".utf8))!.lowerBound + 1
+            inPipe.fileHandleForWriting.write(data[..<split])
+            inPipe.fileHandleForWriting.write(data[split...])
             inPipe.fileHandleForWriting.closeFile()
             let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()

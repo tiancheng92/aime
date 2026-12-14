@@ -382,6 +382,25 @@ struct PinyinEngineCheck {
         let mask = 1 << PinyinLexicon.groups.firstIndex(of: "in/ing")!
         let fuzzy = try store.matchingPersonalWords(for: "xinquexuan", fuzzyMask: mask, limit: 2)
         precondition(fuzzy == [first, second])
+        // Learn with both exact and fuzzy completion tables already in use. A tie must restore rowid order.
+        let index = try store.personalWordIndex()
+        let total = try store.personalWordCount()
+        precondition(total == 2)
+        func checkOrder(_ expected: [PinyinWord]) {
+            precondition(index.entries.map(\.word) == expected)
+            precondition(index.exactByCode[first.code]?.map(\.word) == expected)
+            precondition(index.fuzzyIndex(for: mask)["xinquexuan"]?.map(\.word) == expected)
+            for value in [0, mask] {
+                precondition(index.sortedCodes(fuzzyMask: value).map(\.entry.word) == expected)
+            }
+        }
+        checkOrder([first, second])
+        try store.learn(second)
+        checkOrder([second, first])
+        try store.learn(first)
+        checkOrder([first, second])
+        let updated = try store.personalWordIndex()
+        precondition(index === updated)
         try other.learn(second)
         _ = try store.candidateSettings()
         let ranked = try store.words(for: first.code, limit: 2)
@@ -389,7 +408,8 @@ struct PinyinEngineCheck {
         precondition(ranked == [second.text, first.text] && reranked == [second, first], "其他连接调频后精确或模糊排序未刷新")
         try other.deletePersonalWord(code: second.code, term: second.text)
         let remaining = try store.personalTerms(limit: 2)
-        precondition(remaining == [first.text], "其他连接删除的个人词仍在索引中")
+        let remainingCount = try store.personalWordCount()
+        precondition(remaining == [first.text] && remainingCount == 1, "其他连接删除的个人词仍在索引中")
         print("个人词索引通过：已有词、待收录计数、上屏统计与设置复用索引，收词、跨连接调频与删除即时生效。")
     }
 
@@ -399,7 +419,8 @@ struct PinyinEngineCheck {
         let initialSize = try reader.candidatePageSize()
         let initialRules = try reader.appRules()
         let initialMode = try reader.defaultInputMode()
-        precondition(initialSize == 5 && initialRules.isEmpty && initialMode == .chinese)
+        let initialTerminal = try reader.terminalInputMode()
+        precondition(initialSize == 5 && initialRules.isEmpty && initialMode == .chinese && initialTerminal == nil)
         let defaults = try reader.candidateSettings()
         precondition(!defaults.predictionEnabled && defaults.predictionCount == 3 && defaults.continuousPredictionEnabled)
         try store.setCandidatePageSize(1)
@@ -414,6 +435,7 @@ struct PinyinEngineCheck {
         try store.setAppRule(one)
         try store.setAppRule(two)
         try store.setDefaultInputMode(.english)
+        try store.setTerminalInputMode(.chinese)
         try store.setPredictionEnabled(true)
         // Recreate 0.7.0's optional column in this temporary store. New databases need no such
         // column, and changing a language rule in an upgraded database must leave its old data intact.
@@ -428,6 +450,14 @@ struct PinyinEngineCheck {
         let savedPrediction = try reopened.candidateSettings()
         precondition(savedPrediction.predictionEnabled, "重新打开旧词库时应保留明确开启的上屏预测")
         let storedMode = try reopened.defaultInputMode()
+        let storedTerminal = try reopened.terminalInputMode()
+        precondition(storedTerminal == .chinese)
+        try store.setTerminalInputMode(.english)
+        let updatedTerminal = try reader.terminalInputMode()
+        precondition(updatedTerminal == .english)
+        try reader.setTerminalInputMode(nil)
+        let clearedTerminal = try reopened.terminalInputMode()
+        precondition(clearedTerminal == nil)
         let override = try reader.inputModes(for: "example.EDITOR")
         let unknown = try reader.inputModes(for: "example.browser")
         precondition(storedMode == .english && override.rule == .chinese && override.defaultMode == .english)
@@ -1110,6 +1140,14 @@ struct PinyinEngineCheck {
 
         // Direct unit checks on mid-typing prefix vs fuzzy mismatch.
         let directHints = PinyinCorrectionHints(databaseURL: resources.appendingPathComponent("pinyin-readings.sqlite3"))
+        // A single syllable still accepts initials, alternate spellings and
+        // partial finals. A complete fuzzy final keeps its tone-marked hint.
+        let nasal = 1 << PinyinLexicon.groups.firstIndex(of: "an/ang")!
+        for (word, input) in [("张", "zh"), ("张", "zhan"), ("略", "lue"), ("双", "shuang")] {
+            precondition(directHints.annotation(for: word, coveredInput: input, fuzzyMask: 0) == nil)
+        }
+        precondition(directHints.annotation(for: "张", coveredInput: "zhan", fuzzyMask: nasal) == "zhāng")
+        precondition(directHints.annotation(for: "双", coveredInput: "shuangx", fuzzyMask: 0) == "shuāng")
         let zZhMask = 1 << PinyinLexicon.groups.firstIndex(of: "z/zh")!
         let inIngMask = 1 << PinyinLexicon.groups.firstIndex(of: "in/ing")!
         precondition(directHints.annotation(for: "知道", coveredInput: "zhida", fuzzyMask: zZhMask) == nil,

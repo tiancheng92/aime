@@ -43,5 +43,8 @@ sign() { /usr/bin/codesign --force --sign "$fingerprint" --keychain "$keychain" 
 if [[ -d "$app/Contents/Frameworks" ]]; then
     while IFS= read -r -d '' lib; do sign "$lib"; done < <(find "$app/Contents/Frameworks" -type f -name '*.dylib' -print0)
 fi
+if [[ -f "$app/Contents/Helpers/aime-focus" ]]; then
+    sign "$app/Contents/Helpers/aime-focus"
+fi
 sign "$app"
 /usr/bin/codesign --verify --deep --strict "$app"

@@ -129,9 +129,10 @@ private final class SettingsSelection: NSView {
         }
         let previous = layer?.presentation()?.position.y ?? layer?.position.y
         let slide = animated && !isHidden && !SettingsLayout.reduceMotion
-        frame = row.convert(row.bounds, to: superview)
+        let destination = row.convert(row.bounds, to: superview)
+        if frame.size != destination.size { needsDisplay = true }
+        frame = destination
         isHidden = false
-        needsDisplay = true
         guard let layer else { return }
         layer.removeAnimation(forKey: "sidebar.travel")
         guard slide, let previous, abs(previous - layer.position.y) > 0.5 else { return }
@@ -238,8 +239,8 @@ private final class SettingsSidebarItem: NSButton {
     var isResult = false { didSet { if isResult != oldValue { refresh() } } }
     private var hovering = false {
         didSet {
-            guard hovering != oldValue else { return }
-            if !isCurrent { SettingsLayout.animateTransition(on: self, duration: 0.11) }
+            guard hovering != oldValue, !isCurrent, !isResult else { return }
+            SettingsLayout.animateTransition(on: self, duration: 0.11)
             needsDisplay = true
         }
     }
@@ -288,6 +289,7 @@ private final class SettingsSidebarItem: NSButton {
     override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
     override func mouseEntered(with event: NSEvent) { hovering = true }
     override func mouseExited(with event: NSEvent) { hovering = false }
+    func clearHover() { hovering = false }
 
     func refresh() {
         if window?.isKeyWindow != true || isHidden { hovering = false }
@@ -311,6 +313,7 @@ private final class SettingsSidebarItem: NSButton {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        guard isResult || isHighlighted || (hovering && !isCurrent) else { return }
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 10, yRadius: 10)
         let tint = CandidateTheme.current.accent
         if isResult {
@@ -318,7 +321,7 @@ private final class SettingsSidebarItem: NSButton {
             path.fill()
             tint.withAlphaComponent(0.62).setStroke()
             path.stroke()
-        } else if isHighlighted || (hovering && !isCurrent) {
+        } else {
             tint.withAlphaComponent(isHighlighted ? 0.14 : 0.065).setFill()
             path.fill()
         }
@@ -357,6 +360,7 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSSea
     private let ai = AISettingsPane()
     private let actions = AIActionsPane()
     private let apps = AppRulesPane(frame: .zero)
+    private let terminal = TerminalSettingsPane(frame: .zero)
     private let mcp = MCPSettingsPane(frame: .zero)
     private let usage = UsageStatisticsPane(frame: .zero)
     private let tabs = NSTabView()
@@ -388,8 +392,11 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSSea
                 summary: "选择基础词库，管理个人常用词和专业术语。", group: "输入",
                 keywords: "系统词库 万象 Emoji 表情 个人词库 专业词库 自动收词 新词 管理词库 导入 UTF-8"),
         Section(title: "按应用设置", symbol: "macwindow", color: .systemGreen,
-                summary: "为应用、浏览器地址栏和指定网站设置默认输入模式。", group: "输入",
+                summary: "为应用、浏览器地址栏和网站设置默认输入模式。", group: "输入",
                 keywords: "英文 中文 规则 例外 浏览器 地址栏 网站 域名 正则 Chrome Safari App"),
+        Section(title: "终端", symbol: "terminal", color: .systemTeal,
+                summary: "设置终端输入模式、命令补全和 Shell 集成。", group: "输入",
+                keywords: "内置终端 英文直输 中文拼音 跟随应用 终端补全 补全设置 触发方式 Tab 触发 自动触发 本地项目候选 参数 路径 命令行 terminal Zsh Bash fish Shell 焦点上报 辅助功能"),
         Section(title: "快捷键", symbol: "command", color: .systemIndigo,
                 summary: "设置中英文切换、选词、AI 动作和听写手势。", group: "输入",
                 keywords: "键位 单按 双按 长按 地球键 Fn Caps Lock 按键 反查 重新组字 数字 翻页 直接转换 换词"),
@@ -464,7 +471,7 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSSea
         window.delegate = self
 
         tabs.tabViewType = .noTabsNoBorder
-        let pages: [NSView] = [pinyin.inputView, pinyin.view, pinyin.dictionaryView, apps, makeShortcutPage(),
+        let pages: [NSView] = [pinyin.inputView, pinyin.view, pinyin.dictionaryView, apps, terminal, makeShortcutPage(),
                                ai.view, actions, ai.dictationView, mcp, usage]
         for (section, page) in zip(sections, pages) {
             let item = NSTabViewItem(identifier: section.title)
@@ -485,15 +492,10 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSSea
         if window.isVisible {
             for view in [selection, wash, trial] { SettingsLayout.animateTransition(on: view, duration: 0.22) }
         }
-        updateNavigation()
+        sidebarItems.forEach { $0.refresh() }
         wash.needsDisplay = true
         selection.needsDisplay = true
         trial.needsDisplay = true
-    }
-
-    private func updateNavigation() {
-        if !window.isKeyWindow { trial.setHover(false) }
-        sidebarItems.forEach { $0.refresh() }
     }
 
     private func makeShell() -> NSView {
@@ -904,17 +906,18 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSSea
     }
 
     func show() {
+        let selected = tabs.selectedTabViewItem?.view
         if !window.isVisible && !window.isMiniaturized {
+            settings.refresh()
             pinyin.refresh()
             ai.refresh()
-            ai.setActive(tabs.selectedTabViewItem?.view === ai.view || tabs.selectedTabViewItem?.view === ai.dictationView)
+            ai.setActive(selected === ai.view || selected === ai.dictationView)
             apps.refresh()
-            mcp.refresh()
-            settings.refresh()
             resetRecording()
         }
-        if tabs.selectedTabViewItem?.view === usage { usage.reload() }
-        if tabs.selectedTabViewItem?.view === mcp { mcp.refresh() }
+        if selected === usage { usage.reload() }
+        if selected === terminal { terminal.refresh() }
+        if selected === mcp { mcp.refresh() }
         let opening = !window.isVisible
         if window.isMiniaturized { window.deminiaturize(nil) }
         NSApp.activate(ignoringOtherApps: true)
@@ -936,9 +939,10 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSSea
         }
         if let title = tabViewItem?.identifier as? String { updateHeader(for: title) }
         if tabViewItem?.view === usage { usage.reload() }
+        if tabViewItem?.view === terminal { terminal.refresh() }
         if tabViewItem?.view === mcp { mcp.refresh() }
         if tabViewItem?.view === actions { actions.refresh() }
-        pinyin.refreshShortcutHints()
+        if tabViewItem?.view === pinyin.view { pinyin.refreshShortcutHints() }
         ai.setActive(tabViewItem?.view === ai.view || tabViewItem?.view === ai.dictationView)
         if window.capture != nil { resetRecording() }
     }
@@ -951,11 +955,8 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSSea
 
     func windowDidResignKey(_ notification: Notification) {
         if window.capture != nil { resetRecording() }
-        updateNavigation()
-    }
-
-    func windowDidBecomeKey(_ notification: Notification) {
-        updateNavigation()
+        trial.setHover(false)
+        sidebarItems.forEach { $0.clearHover() }
     }
 
     func windowWillClose(_ notification: Notification) {

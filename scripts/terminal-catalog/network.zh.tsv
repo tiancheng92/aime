@@ -1,0 +1,131 @@
+curl	--request	指定 HTTP 请求方法
+curl	--location	跟随重定向
+curl	--output	将响应保存到指定文件
+curl	--remote-name	用远端文件名保存
+curl	--head	只获取响应头
+curl	--silent	隐藏进度和错误信息
+curl	--show-error	静默模式下仍显示错误
+curl	--verbose	显示连接和传输详情
+curl	--fail	遇到 HTTP 错误时返回失败
+curl	--fail-with-body	HTTP 出错时保留响应正文
+curl	--compressed	请求并解压压缩响应
+curl	--connect-timeout	设置连接超时秒数
+curl	--max-time	限制整个请求的秒数
+curl	--retry	指定瞬时错误重试次数
+curl	--retry-delay	指定重试间隔秒数
+curl	--write-out	设置传输结束时的输出格式
+curl	--http1.1	使用 HTTP 1.1
+curl	--http2	使用 HTTP 2
+curl	--ipv4	仅使用 IPv4
+curl	--ipv6	仅使用 IPv6
+curl	--version	查看版本和可用协议
+ssh	-p	指定远端端口
+ssh	-i	指定身份文件
+ssh	-J	通过跳板机连接
+ssh	-F	指定客户端配置文件
+ssh	-l	指定远端用户名
+ssh	-o	设置连接选项
+ssh	-v	输出调试信息
+ssh	-q	静默模式
+ssh	-C	启用数据压缩
+ssh	-t	强制分配伪终端
+ssh	-T	禁止分配伪终端
+ssh	-N	不运行远端命令
+ssh	-4	仅使用 IPv4
+ssh	-6	仅使用 IPv6
+ssh	-V	显示版本
+scp	-r	递归复制目录
+scp	-P	指定远端端口
+scp	-p	保留修改时间和权限
+scp	-i	指定身份文件
+scp	-C	启用数据压缩
+scp	-J	通过跳板机连接
+scp	-l	限制传输带宽
+scp	-q	关闭进度和警告
+scp	-v	输出调试信息
+rsync	--archive	归档模式并保留常用属性
+rsync	--verbose	显示传输详情
+rsync	--dry-run	只预览变更
+rsync	--recursive	递归同步目录
+rsync	--compress	压缩传输内容
+rsync	--progress	显示传输进度
+rsync	--exclude	排除匹配的文件
+rsync	--include	包含匹配的文件
+rsync	--partial	保留未传完的文件
+rsync	--stats	显示传输统计
+rsync	--itemize-changes	逐项显示文件变更
+rsync	-P	保留部分文件并显示进度
+wget	--output-document	指定文件名
+wget	--directory-prefix	指定保存目录
+wget	--continue	继续未完成的下载
+wget	--quiet	关闭输出
+wget	--timeout	设置超时秒数
+wget	--tries	指定尝试次数
+wget	--limit-rate	限制下载速率
+wget	--no-clobber	跳过已存在的文件
+wget	--spider	仅检查资源是否存在
+wget	--version	显示版本
+http	--json	发送 JSON 数据
+http	--form	发送表单数据
+http	--body	只输出响应正文
+http	--follow	跟随重定向
+http	--stream	流式输出响应
+http	--timeout	设置超时秒数
+http	--offline	仅构造请求
+http	--download	下载响应内容
+http	--output	写入指定文件
+http	--pretty	设置输出样式
+http	--check-status	按 HTTP 状态设置退出码
+ping	-c	指定发包次数
+ping	-i	设置发包间隔秒数
+ping	-n	以数字显示地址
+ping	-q	只显示统计摘要
+ping	-s	指定数据字节数
+ping	-o	收到首次响应后退出
+ping	-W	设置单次等待毫秒数
+ping	-t	设置总超时秒数
+dig	-t	选择 DNS 记录类型
+dig	-x	反向查询地址
+dig	-p	指定 DNS 服务端口
+dig	-q	指定查询域名
+dig	-4	仅使用 IPv4
+dig	-6	仅使用 IPv6
+dig	-v	显示版本
+lsof	-i	按网络地址筛选
+lsof	-p	按进程号筛选
+lsof	-u	按用户筛选
+lsof	-n	不解析主机名
+lsof	-P	以数字显示端口
+lsof	-t	只输出进程号
+lsof	-U	列出 Unix 域套接字
+lsof	-a	要求同时满足筛选条件
+netstat	-a	包含监听中的套接字
+netstat	-n	以数字显示地址和端口
+netstat	-r	显示路由表
+netstat	-i	显示网络接口统计
+netstat	-I	只显示指定接口
+netstat	-p	指定网络协议
+netstat	-s	显示各协议统计
+netstat	-b	统计收发字节数
+htop	--tree	按进程树显示
+htop	--pid	仅显示指定进程
+htop	--delay	设置刷新间隔（十分之一秒）
+htop	--filter	按命令文本筛选
+htop	--readonly	禁用修改系统状态的操作
+htop	--no-color	关闭彩色显示
+htop	--version	显示版本
+openssl	version	显示版本信息
+openssl	x509	查看或转换 X.509 证书
+openssl	dgst	计算文件摘要
+openssl	base64	进行 Base64 编解码
+openssl	verify	验证证书链
+openssl	list	列出可用算法和命令
+openssl x509	-text	显示证书详细内容
+openssl x509	-in	指定输入文件
+openssl x509	-noout	不输出编码后的证书
+openssl x509	-dates	查看有效期
+openssl x509	-issuer	查看签发者
+openssl x509	-subject	查看证书主体
+openssl dgst	-hex	以十六进制输出
+openssl dgst	-binary	以二进制输出
+openssl dgst	-out	指定输出文件

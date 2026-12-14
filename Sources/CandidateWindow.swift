@@ -43,7 +43,7 @@ private enum CandidateButtonStyle: Hashable {
 }
 
 @MainActor
-private enum SuggestionStyle {
+enum SuggestionStyle {
     // Cached attributed strings can outlive the appearance in which they were
     // measured. Apply opacity only when the current appearance resolves the label.
     private static func label(alpha: CGFloat) -> NSColor {
@@ -55,6 +55,7 @@ private enum SuggestionStyle {
     }
 
     static let number = label(alpha: 0.59)
+    static let annotationFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
     static let annotation = label(alpha: 0.58)
     static let selectedAnnotation = label(alpha: 0.87)
     static let provisionalSpeech = label(alpha: 0.69)
@@ -169,6 +170,38 @@ enum CandidateMotion {
         }
     }
 
+    /// Translate the intact strip a couple of points toward its resting place.
+    /// Only the outer layer moves. Text never scales and the hit targets stay put.
+    static func transition(_ layer: CALayer, entering: Bool, caretOffset: CGFloat,
+                           singleGlyph: Bool = false, resume: (() -> Void)? = nil) {
+        let opening = entering && resume == nil
+        let current = layer.presentation()
+        let opacity = opening ? 0 : current?.opacity ?? layer.opacity
+        let offset = opening ? caretOffset : current?.transform.m42 ?? 0
+        let duration: CFTimeInterval = entering ? (singleGlyph ? 0.10 : 0.18 - Double(opacity) * 0.10) : 0.13
+        if entering { resume?() }
+        layer.removeAnimation(forKey: "pop-opacity")
+        layer.removeAnimation(forKey: "grid-arrival")
+        layer.removeAnimation(forKey: "strip-offset")
+        func animate(_ key: String, _ path: String, _ start: CGFloat, _ end: CGFloat) {
+            let motion = CABasicAnimation(keyPath: path)
+            motion.fromValue = start
+            motion.toValue = end
+            motion.duration = duration
+            motion.timingFunction = entering ? CandidateMotion.tracking : CandidateMotion.easeInOutSine
+            motion.preferredFrameRateRange = CandidateMotion.frameRate
+            if !entering {
+                motion.fillMode = .forwards
+                motion.isRemovedOnCompletion = false
+            }
+            layer.add(motion, forKey: key)
+        }
+        animate(entering ? "pop-opacity" : "dismiss-opacity", "opacity", CGFloat(opacity), entering ? 1 : 0)
+        if caretOffset != 0 {
+            animate("strip-offset", "transform.translation.y", offset, entering ? 0 : caretOffset * 0.65)
+        }
+    }
+
     static func selection(keyPath: String, from: Any, to: Any) -> CABasicAnimation {
         Resize(distance: 72, at: 0, speed: nil).animation(keyPath, from: from, to: to)
     }
@@ -189,9 +222,16 @@ enum CandidateMotion {
     }
 }
 
-private final class PopoverVisualEffectView: NSVisualEffectView {
+final class CandidatePopoverView: NSVisualEffectView {
     let depth = CandidateDepth()
+    fileprivate var selectionMotion: CandidateMotion.Selection?
     var holdsCard = false
+
+    // Use the visible panel, independent of the first row, page header or scroll position.
+    var centeredEmblemFrame: NSRect {
+        NSRect(x: 0, y: bounds.midY - CandidateGrid.buttonHeight / 2,
+               width: CandidateEmblem.width, height: CandidateGrid.buttonHeight)
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -226,9 +266,99 @@ private final class PopoverVisualEffectView: NSVisualEffectView {
         layer?.borderColor = (dark ? NSColor.white.withAlphaComponent(0.09) : NSColor.black.withAlphaComponent(0.16)).cgColor
         depth.updateColors(appearance: effectiveAppearance, flipped: isFlipped)
     }
+
+    /// The host supplies a rect in the selection layer's coordinate space.
+    /// Both candidate panels share the same key face and interruptible motion.
+    func updateSelectionPill(at target: CGRect?, expanded: Bool = false, animated: Bool,
+                             reflow: CandidateMotion.Resize? = nil) {
+        let activePill = expanded ? depth.grid : depth.row
+        let inactivePill = expanded ? depth.row : depth.grid
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        inactivePill.removeAllAnimations()
+        inactivePill.isHidden = true
+        inactivePill.opacity = 0
+        CATransaction.commit()
+
+        guard let targetRect = target else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            selectionMotion = nil
+            depth.select(nil)
+            activePill.removeAllAnimations()
+            activePill.isHidden = true
+            activePill.opacity = 0
+            CATransaction.commit()
+            return
+        }
+
+        guard targetRect.width > 1, targetRect.height > 1 else { return }
+        let targetPosition = CGPoint(x: targetRect.midX, y: targetRect.midY)
+        let targetBounds = CGRect(origin: .zero, size: targetRect.size)
+
+        let wasHidden = activePill.isHidden || activePill.opacity < 0.05
+        let changesRow = expanded && abs(activePill.position.y - targetPosition.y) > 0.5
+        // A decoder refresh can arrive between two arrow keys. Don't stop a
+        // selection that is already travelling to exactly this destination.
+        if !wasHidden, !animated, reflow == nil, !CandidateMotion.reduceMotion,
+           activePill.position == targetPosition, activePill.bounds == targetBounds,
+           activePill.animation(forKey: "pill-move") != nil, selectionMotion != nil { return }
+        let presentation = activePill.presentation() ?? activePill
+        let fromPosition = presentation.position
+        let fromBounds = presentation.bounds
+        let moving = !wasHidden && !CandidateMotion.reduceMotion
+        let travel = moving && animated && reflow == nil &&
+            (hypot(fromPosition.x - targetPosition.x, fromPosition.y - targetPosition.y) > 0.5 ||
+             abs(fromBounds.width - targetBounds.width) > 0.5)
+        selectionMotion = travel ? CandidateMotion.Selection(from: fromPosition, to: targetPosition,
+            at: CACurrentMediaTime(), previous: selectionMotion) : nil
+        let curve = moving ? (reflow ?? selectionMotion?.motion) : nil
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        depth.select(activePill)
+        // Keep the hover lift settling when keyboard navigation takes over.
+        for key in activePill.animationKeys() ?? [] where key.hasPrefix("pill-") {
+            activePill.removeAnimation(forKey: key)
+        }
+        activePill.isHidden = false
+        activePill.position = targetPosition
+        activePill.bounds = targetBounds
+        depth.layoutFace(of: activePill, fromWidth: curve == nil ? nil : fromBounds.width, resize: curve)
+        activePill.opacity = 1
+        CATransaction.commit()
+
+        if let curve {
+            activePill.add(curve.animation("position", from: NSValue(point: fromPosition),
+                                           to: NSValue(point: targetPosition)), forKey: "pill-move")
+            activePill.add(curve.animation("bounds", from: NSValue(rect: fromBounds),
+                                           to: NSValue(rect: targetBounds)), forKey: "pill-resize")
+        }
+        guard animated, !CandidateMotion.reduceMotion, depth.enabled else { return }
+        depth.illuminateSelection(towardRight: wasHidden || targetPosition.x >= fromPosition.x)
+        if wasHidden {
+            let pop = CandidateMotion.spring(keyPath: "transform.scale", from: 0.96, to: 1.0,
+                                             stiffness: 610, damping: 40, mass: 0.8)
+            activePill.add(pop, forKey: "pill-pop")
+        } else if changesRow, let curve {
+            // Compress the bevel a touch on a row change. Never lift the
+            // selection off its baseline while travelling along a row.
+            let bounce = CAKeyframeAnimation(keyPath: "transform")
+            bounce.isAdditive = true
+            bounce.values = [CGFloat(1), 0.972, 1.006, 1].map {
+                NSValue(caTransform3D: CATransform3DMakeScale($0, $0, 1))
+            }
+            bounce.keyTimes = [0, 0.27, 0.75, 1]
+            bounce.duration = curve.duration
+            bounce.calculationMode = .cubic
+            bounce.preferredFrameRateRange = CandidateMotion.frameRate
+            activePill.add(bounce, forKey: "pill-bounce")
+        }
+    }
 }
 
-private final class CandidateHairlineView: NSView {
+final class CandidateHairlineView: NSView {
     var horizontalInset: CGFloat = 0 {
         didSet { if oldValue != horizontalInset { needsDisplay = true } }
     }
@@ -732,14 +862,15 @@ private final class CandidateButton: NSButton {
     /// Fonts were replaced; their identities may be reused.
     static func clearStyleCache() { styleCache.removeAll() }
 
-    /// Returns a reused button to a blank state before it shows another candidate.
-    func resetForReuse() {
-        onPointer = nil
-        symbolName = nil
-        annotation = nil
+    /// Hover belongs to the previous pointer event. Selection and the width
+    /// constraint go straight to their new values without a blank intermediate state.
+    func clearHover() {
         if isHovered { isHovered = false; needsDisplay = true }
-        if isCurrent { isCurrent = false }
-        widthLimit.isActive = false
+    }
+
+    func limitWidth(to width: CGFloat?) {
+        if let width, widthLimit.constant != width { widthLimit.constant = width }
+        if widthLimit.isActive != (width != nil) { widthLimit.isActive = width != nil }
     }
 
     func stopReflow() {
@@ -767,15 +898,14 @@ private final class CandidateButton: NSButton {
         }
     }
     private static let shortcutFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-    private static let annotationFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
     private static let actionFont = NSFont.systemFont(ofSize: 13, weight: .medium)
     private static let secondaryFont = NSFont.systemFont(ofSize: 12.5, weight: .regular)
     private static let badgeFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
 
     var isCurrent = false {
         didSet {
-            displayTitle = isCurrent ? selectedTitle : regularTitle
             guard oldValue != isCurrent else { return }
+            displayTitle = isCurrent ? selectedTitle : regularTitle
             setAccessibilitySelected(isCurrent)
             needsDisplay = true
         }
@@ -793,7 +923,7 @@ private final class CandidateButton: NSButton {
         title.append(NSAttributedString(string: word, attributes: [.font: face, .foregroundColor: wordColor]))
         if let annotation, !annotation.isEmpty {
             title.append(NSAttributedString(string: " " + annotation, attributes: [
-                .font: Self.annotationFont,
+                .font: SuggestionStyle.annotationFont,
                 .foregroundColor: annotationColor
             ]))
         }
@@ -805,16 +935,18 @@ private final class CandidateButton: NSButton {
                            symbolName: symbolName, style: buttonStyle, theme: CandidateTheme.current, fonts: ObjectIdentifier(fonts.first))
         if key == styleKey { return }
         styleKey = key
+        let previousSize = cachedIntrinsicSize
         if let styled = Self.styleCache[key] {
             wordText = word
             apply(styled)
-            return
+        } else {
+            measure(word: word, fonts: fonts)
+            if Self.styleCache.count >= 512 { Self.styleCache.removeAll(keepingCapacity: true) }
+            Self.styleCache[key] = Styled(regular: regularTitle, selected: selectedTitle, shortcutInset: shortcutInset,
+                                          size: cachedIntrinsicSize, regularHeight: regularTitleHeight,
+                                          selectedHeight: selectedTitleHeight, symbol: symbolImage)
         }
-        measure(word: word, fonts: fonts)
-        if Self.styleCache.count >= 512 { Self.styleCache.removeAll(keepingCapacity: true) }
-        Self.styleCache[key] = Styled(regular: regularTitle, selected: selectedTitle, shortcutInset: shortcutInset,
-                                      size: cachedIntrinsicSize, regularHeight: regularTitleHeight,
-                                      selectedHeight: selectedTitleHeight, symbol: symbolImage)
+        if previousSize != cachedIntrinsicSize { invalidateIntrinsicContentSize() }
         finishStyle()
     }
 
@@ -831,7 +963,6 @@ private final class CandidateButton: NSButton {
         regularTitleHeight = styled.regularHeight
         selectedTitleHeight = styled.selectedHeight
         symbolImage = styled.symbol
-        finishStyle()
     }
 
     private func finishStyle() {
@@ -841,7 +972,6 @@ private final class CandidateButton: NSButton {
         } else {
             setAccessibilityLabel(showsShortcut && !shortcut.isEmpty ? "\(shortcut) \(wordText)" : wordText)
         }
-        invalidateIntrinsicContentSize()
         needsDisplay = true
     }
 
@@ -1188,7 +1318,7 @@ private final class CandidateButton: NSButton {
     }
 }
 
-private final class CandidateGrid: NSView {
+final class CandidateGrid: NSView {
     static let topInset: CGFloat = 6
     static let bottomInset: CGFloat = 8
     static let horizontalInset: CGFloat = 7
@@ -1236,7 +1366,7 @@ final class CandidateWindow: NSPanel {
     private let correctionRow = NSStackView()
     private lazy var correctionButton = makeCandidateButton()
     private var onCorrection: (() -> Void)?
-    private let background = PopoverVisualEffectView()
+    private let background = CandidatePopoverView()
     private var rowSelectionPill: CAGradientLayer { background.depth.row }
     private let grid = CandidateGrid()
     private var gridSelectionPill: CAGradientLayer { background.depth.grid }
@@ -1249,12 +1379,41 @@ final class CandidateWindow: NSPanel {
     private var gridSize: [NSLayoutConstraint] = []
     private var fullWidthConstraints: [NSLayoutConstraint] = []
     private let stack = NSStackView()
-    private let cardHeader = CandidateCardHeaderView()
+    // Most IMK clients only show plain words. A header owns a waveform,
+    // badges and a spinner, and a text preview owns a complete TextKit stack.
+    private var header: CandidateCardHeaderView?
+    private var cardHeader: CandidateCardHeaderView {
+        if let header { return header }
+        let view = CandidateCardHeaderView()
+        header = view
+        return view
+    }
     private let topDivider = CandidateHairlineView()
     private let detailDivider = CandidateHairlineView()
     private let bottomDivider = CandidateHairlineView()
-    private let preview = NSTextView()
-    private let scroll = NSScrollView()
+    private lazy var preview: NSTextView = {
+        let preview = NSTextView()
+        preview.isEditable = false
+        preview.isSelectable = false
+        preview.drawsBackground = false
+        preview.font = .systemFont(ofSize: 14)
+        preview.textContainerInset = NSSize(width: 8, height: 6)
+        preview.autoresizingMask = [.width]
+        preview.isVerticallyResizable = true
+        preview.textContainer?.widthTracksTextView = true
+        return preview
+    }()
+    private lazy var scroll: NSScrollView = {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.wantsLayer = true
+        scroll.documentView = preview
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        return scroll
+    }()
+    private var previewSize = [NSLayoutConstraint]()
     private var onPick: ((Int) -> Void)?
     private var onHover: ((Int) -> Void)?
     private var pointerAtRefresh: NSPoint?
@@ -1268,13 +1427,27 @@ final class CandidateWindow: NSPanel {
     private var hadDetailLayout = false
     private var lastDetailText: String?
     private var lastDetailStyle: CandidateDetailStyle = .plain
+    // Store only the displayed page, never a slice retaining the decoder's
+    // other candidates. Client identity, selection and callbacks are live.
+    private struct Page: Equatable {
+        let words: [String]
+        let labels: [String]
+        let symbols: [String]?
+        let annotations: [String?]?
+        let columns: Int?
+        let prediction: Bool
+        let toggle: Bool
+        let hover: Bool
+        let visible: NSRect
+        let scroller: NSScroller.Style
+    }
+    private var page: Page?
     private var frameTarget: NSRect?
     private struct Fold {
         let rows: CALayer
         let distance: CGFloat
     }
     private var folding: Fold?
-    private var selectionMotion: CandidateMotion.Selection?
     private var caretOffset: CGFloat = 0
     private var animatingBounds = false
     /// The card is narrower than the window and held at its width by a filled animation.
@@ -1290,7 +1463,7 @@ final class CandidateWindow: NSPanel {
     private var isDismissing = false
     var isPresenting: Bool { isVisible && !isDismissing }
 
-    fileprivate static func makeCandidateFonts() -> (first: NSFont, other: NSFont) {
+    static func makeCandidateFonts() -> (first: NSFont, other: NSFont) {
         let descriptor = CTFontDescriptorCreateWithNameAndSize("BabelStoneHan" as CFString, 15)
         let fallback = CTFontDescriptorCreateMatchingFontDescriptor(descriptor, NSSet(object: kCTFontNameAttribute) as CFSet)
         func font(weight: NSFont.Weight) -> NSFont {
@@ -1348,21 +1521,6 @@ final class CandidateWindow: NSPanel {
 
         detailDivider.horizontalInset = 8
 
-        preview.isEditable = false
-        preview.isSelectable = false
-        preview.drawsBackground = false
-        preview.font = .systemFont(ofSize: 14)
-        preview.textContainerInset = NSSize(width: 8, height: 6)
-        preview.autoresizingMask = [.width]
-        preview.isVerticallyResizable = true
-        preview.textContainer?.widthTracksTextView = true
-
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.drawsBackground = false
-        scroll.wantsLayer = true
-        scroll.documentView = preview
-
         stack.wantsLayer = true
         stack.translatesAutoresizingMaskIntoConstraints = false
         background.addSubview(stack)
@@ -1405,6 +1563,7 @@ final class CandidateWindow: NSPanel {
     }
 
     @objc private func themeChanged() {
+        page = nil
         background.updateColors()
         emblem.refreshColors()
         for button in buttons { button.restyle(fonts: candidateFonts) }
@@ -1420,12 +1579,13 @@ final class CandidateWindow: NSPanel {
     }
 
     @objc private func displayOptionsChanged(_ notification: Notification) {
+        page = nil
         background.updateColors()
         let reduced = CandidateMotion.reduceMotion
         background.depth.motionChanged(reduceMotion: reduced)
         if reduced {
             if isDismissing { dismiss(); return }
-            selectionMotion = nil
+            background.selectionMotion = nil
             for key in ["pop-opacity", "strip-offset", "grid-arrival"] {
                 background.layer?.removeAnimation(forKey: key)
             }
@@ -1436,7 +1596,7 @@ final class CandidateWindow: NSPanel {
             }
             emblem.stopSignal()
         }
-        cardHeader.refreshMotion()
+        header?.refreshMotion()
     }
 
     private func finishGeometry() {
@@ -1456,6 +1616,7 @@ final class CandidateWindow: NSPanel {
     @objc private func fontsChanged(_ notification: Notification) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            page = nil
             candidateFonts = Self.makeCandidateFonts()
             CandidateButton.clearStyleCache()
             for button in buttons {
@@ -1525,7 +1686,10 @@ final class CandidateWindow: NSPanel {
         return cached.visible
     }
 
-    @objc private func screensChanged(_ notification: Notification) { visibleFrames.removeAll() }
+    @objc private func screensChanged(_ notification: Notification) {
+        page = nil
+        visibleFrames.removeAll()
+    }
 
     private func placement(at caret: NSRect, for target: CompositionTarget) -> (NSRect, NSScreen, NSRect?)? {
         let client: AnyObject
@@ -1575,130 +1739,15 @@ final class CandidateWindow: NSPanel {
     }
 
     private func updateSelectionPill(animated: Bool, reflow: CandidateMotion.Resize? = nil) {
-        let activePill = isExpandedLayout ? gridSelectionPill : rowSelectionPill
-        let inactivePill = isExpandedLayout ? rowSelectionPill : gridSelectionPill
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        inactivePill.removeAllAnimations()
-        inactivePill.isHidden = true
-        inactivePill.opacity = 0
-        CATransaction.commit()
-
-        guard buttons.indices.contains(selectedSlot),
-              buttons[selectedSlot].usesSharedSelectionPill else {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            selectionMotion = nil
-            background.depth.select(nil)
-            activePill.removeAllAnimations()
-            activePill.isHidden = true
-            activePill.opacity = 0
-            CATransaction.commit()
-            return
-        }
-
-        let targetButton = buttons[selectedSlot]
-        let targetRect = selectionPillRect(for: targetButton)
-        guard targetRect.width > 1, targetRect.height > 1 else { return }
-        let targetPosition = CGPoint(x: targetRect.midX, y: targetRect.midY)
-        let targetBounds = CGRect(origin: .zero, size: targetRect.size)
-
-        let wasHidden = activePill.isHidden || activePill.opacity < 0.05
-        let changesRow = isExpandedLayout && abs(activePill.position.y - targetPosition.y) > 0.5
-        // A decoder refresh can arrive between two arrow keys. Don't stop a
-        // selection that is already travelling to exactly this destination.
-        if !wasHidden, !animated, reflow == nil, !CandidateMotion.reduceMotion,
-           activePill.position == targetPosition, activePill.bounds == targetBounds,
-           activePill.animation(forKey: "pill-move") != nil, selectionMotion != nil { return }
-        let presentation = activePill.presentation() ?? activePill
-        let fromPosition = presentation.position
-        let fromBounds = presentation.bounds
-        let moving = !wasHidden && !CandidateMotion.reduceMotion
-        let travel = moving && animated && reflow == nil &&
-            (hypot(fromPosition.x - targetPosition.x, fromPosition.y - targetPosition.y) > 0.5 ||
-             abs(fromBounds.width - targetBounds.width) > 0.5)
-        selectionMotion = travel ? CandidateMotion.Selection(from: fromPosition, to: targetPosition,
-            at: CACurrentMediaTime(), previous: selectionMotion) : nil
-        let curve = moving ? (reflow ?? selectionMotion?.motion) : nil
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        background.depth.select(activePill)
-        // Keep the hover lift settling when keyboard navigation takes over.
-        for key in activePill.animationKeys() ?? [] where key.hasPrefix("pill-") {
-            activePill.removeAnimation(forKey: key)
-        }
-        activePill.isHidden = false
-        activePill.position = targetPosition
-        activePill.bounds = targetBounds
-        background.depth.layoutFace(of: activePill, fromWidth: curve == nil ? nil : fromBounds.width, resize: curve)
-        activePill.opacity = 1
-        CATransaction.commit()
-
-        if let curve {
-            activePill.add(curve.animation("position", from: NSValue(point: fromPosition),
-                                           to: NSValue(point: targetPosition)), forKey: "pill-move")
-            activePill.add(curve.animation("bounds", from: NSValue(rect: fromBounds),
-                                           to: NSValue(rect: targetBounds)), forKey: "pill-resize")
-        }
-        guard animated, !CandidateMotion.reduceMotion, background.depth.enabled else { return }
-        background.depth.illuminateSelection(towardRight: wasHidden || targetPosition.x >= fromPosition.x)
-        if wasHidden {
-            let pop = CandidateMotion.spring(keyPath: "transform.scale", from: 0.96, to: 1.0,
-                                             stiffness: 610, damping: 40, mass: 0.8)
-            activePill.add(pop, forKey: "pill-pop")
-        } else if changesRow, let curve {
-            // Compress the bevel a touch on a row change. Never lift the
-            // selection off its baseline while travelling along a row.
-            let bounce = CAKeyframeAnimation(keyPath: "transform")
-            bounce.isAdditive = true
-            bounce.values = [CGFloat(1), 0.972, 1.006, 1].map {
-                NSValue(caTransform3D: CATransform3DMakeScale($0, $0, 1))
-            }
-            bounce.keyTimes = [0, 0.27, 0.75, 1]
-            bounce.duration = curve.duration
-            bounce.calculationMode = .cubic
-            bounce.preferredFrameRateRange = CandidateMotion.frameRate
-            activePill.add(bounce, forKey: "pill-bounce")
-        }
-    }
-
-    /// Translate the intact strip a couple of points toward its resting place.
-    /// Only the outer layer moves. Text never scales and the hit targets stay put.
-    private func transition(_ layer: CALayer, entering: Bool, singleGlyph: Bool = false) {
-        let opening = entering && !isDismissing
-        let current = layer.presentation()
-        let opacity = opening ? 0 : current?.opacity ?? layer.opacity
-        let offset = opening ? caretOffset : current?.transform.m42 ?? 0
-        let duration: CFTimeInterval = entering ? (singleGlyph ? 0.10 : 0.18 - Double(opacity) * 0.10) : 0.13
-        if entering && isDismissing { cancelDismissal() }
-        layer.removeAnimation(forKey: "pop-opacity")
-        layer.removeAnimation(forKey: "grid-arrival")
-        layer.removeAnimation(forKey: "strip-offset")
-        func animate(_ key: String, _ path: String, _ start: CGFloat, _ end: CGFloat) {
-            let motion = CABasicAnimation(keyPath: path)
-            motion.fromValue = start
-            motion.toValue = end
-            motion.duration = duration
-            motion.timingFunction = entering ? CandidateMotion.tracking : CandidateMotion.easeInOutSine
-            motion.preferredFrameRateRange = CandidateMotion.frameRate
-            if !entering {
-                motion.fillMode = .forwards
-                motion.isRemovedOnCompletion = false
-            }
-            layer.add(motion, forKey: key)
-        }
-        animate(entering ? "pop-opacity" : "dismiss-opacity", "opacity", CGFloat(opacity), entering ? 1 : 0)
-        if caretOffset != 0 {
-            animate("strip-offset", "transform.translation.y", offset, entering ? 0 : caretOffset * 0.65)
-        }
+        let target = buttons.indices.contains(selectedSlot) && buttons[selectedSlot].usesSharedSelectionPill
+            ? selectionPillRect(for: buttons[selectedSlot]) : nil
+        background.updateSelectionPill(at: target, expanded: isExpandedLayout, animated: animated, reflow: reflow)
     }
 
     private func reusableButton(at slot: Int) -> CandidateButton {
         if slot < buttonPool.count {
             let button = buttonPool[slot]
-            button.resetForReuse()
+            button.clearHover()
             return button
         }
         let button = makeCandidateButton()
@@ -1748,10 +1797,7 @@ final class CandidateWindow: NSPanel {
                 let width = min(widths[index], floor(remaining / CGFloat(range.count - offset)))
                 remaining -= width
                 let button = buttons[index]
-                if width < button.intrinsicContentSize.width {
-                    button.widthLimit.constant = width
-                    button.widthLimit.isActive = true
-                }
+                button.limitWidth(to: width < button.intrinsicContentSize.width ? width : nil)
             }
         }
         fit(0..<split)
@@ -1885,6 +1931,7 @@ final class CandidateWindow: NSPanel {
         cardHeld = false
         widthMotion = nil
         background.depth.finishReveal()
+        emblem.layer?.removeAnimation(forKey: "expand-emblem")
         // A new keystroke can change the width before the entrance has finished.
         for key in ["expand-bounds", "expand-position", "card-bounds", "card-position"] {
             background.layer?.removeAnimation(forKey: key)
@@ -1892,7 +1939,7 @@ final class CandidateWindow: NSPanel {
     }
 
     private func animateExpand(from previousFrame: NSRect, to targetFrame: NSRect) {
-        guard let background = contentView as? PopoverVisualEffectView,
+        guard let background = contentView as? CandidatePopoverView,
               let layer = background.layer else { return }
         background.layoutSubtreeIfNeeded()
         let endBounds = layer.bounds
@@ -1932,6 +1979,13 @@ final class CandidateWindow: NSPanel {
         }
         layer.add(bounds, forKey: "expand-bounds")
         layer.add(position, forKey: "expand-position")
+        if isExpandedLayout && !emblem.isHidden {
+            // The panel reveals a clipped grid. Follow the center of the visible
+            // portion so the logo stays in view throughout the expansion.
+            let offset = startBounds.midY - endBounds.midY
+            let slide = expansion("transform.translation.y", NSNumber(value: Double(offset)), NSNumber(value: 0))
+            emblem.layer?.add(slide, forKey: "expand-emblem")
+        }
         CATransaction.commit()
         trackGeometry()
     }
@@ -2024,8 +2078,15 @@ final class CandidateWindow: NSPanel {
     }
 
     @objc private func updateGeometry(_ link: CADisplayLink) {
+        guard link === geometryLink else { return }
+        advanceGeometry(at: link.targetTimestamp)
+    }
+
+    func advanceGeometry(at timestamp: CFTimeInterval) {
+        guard let link = geometryLink else { return }
         if let motion = caretMotion {
-            let x = motion.sample(at: link.targetTimestamp).width.rounded()
+            let x = timestamp >= motion.time + motion.duration
+                ? motion.end : motion.sample(at: timestamp).width.rounded()
             if x == motion.end { caretMotion = nil }
             if x != frame.minX { setFrameOrigin(NSPoint(x: x, y: frame.minY)) }
         }
@@ -2129,11 +2190,11 @@ final class CandidateWindow: NSPanel {
 
     func updateDictationLevel(_ level: Float) {
         guard isVisible, lastDetailStyle.isDictation else { return }
-        cardHeader.waveform.push(level)
+        header?.waveform.push(level)
     }
 
     func resetDictationLevel() {
-        cardHeader.waveform.resetLevels(animated: true)
+        header?.waveform.resetLevels(animated: true)
     }
 
     func show(words: ArraySlice<String>, at caret: NSRect, clientLevel: Int, target: CompositionTarget,
@@ -2151,6 +2212,53 @@ final class CandidateWindow: NSPanel {
         let wasExpanded = isExpandedLayout
         let wasDetail = hadDetailLayout
         let previousSlot = self.selectedSlot
+        // A decoder refinement may return the same visible page. Always
+        // renew the callbacks and pointer guard, even if no drawing is needed.
+        self.onPick = onPick
+        self.onHover = onHover
+        onCorrection = correction?.accept
+        self.selectedSlot = words.isEmpty || selectedSlot < 0 ? -1 : min(selectedSlot, words.count - 1)
+        pointerAtRefresh = NSEvent.mouseLocation
+        selectionTime = ProcessInfo.processInfo.systemUptime
+        guard let (anchor, screen, previousCaret) = placement(at: caret, for: target) else { dismiss(); return }
+        let visible = visibleFrame(of: screen)
+        let wantedLevel = NSWindow.Level(rawValue: max(NSWindow.Level.popUpMenu.rawValue, clientLevel + 1))
+        let expanded = expandedColumns != nil && !words.isEmpty && !detailStyle.isCard && detailStyle != .actionMenu
+        let showsEmblem = !words.isEmpty && (detailStyle == .plain || detailStyle == .aiSuggestion)
+        let showToggle = showsEmblem && onToggleGrid != nil && (expanded || detail == nil)
+        self.onToggleGrid = showToggle ? onToggleGrid : nil
+        let emblemWidth: CGFloat = showsEmblem ? (prediction && !expanded ? CandidateEmblem.predictionWidth : CandidateEmblem.width) : 0
+        let leadingInset = CandidateGrid.horizontalInset + emblemWidth
+        let trailingInset = CandidateGrid.horizontalInset + (showToggle ? 21 : 0)
+        let maxColumns = max(1, Int((visible.width - leadingInset - trailingInset - 18) / 54))
+        columnCount = max(1, min(expandedColumns ?? words.count, words.count, maxColumns))
+        let shortcuts = (0..<(expanded ? columnCount : words.count)).map { column in
+            labels.flatMap { $0.indices.contains(column) ? $0[column] : nil } ?? settings.label(for: .candidate(column + 1))
+        }
+        // Action cards may have transient state (e.g. copy confirmation).
+        // Reuse only ordinary candidates, predictions and live transcripts.
+        let next = correction == nil && (showsEmblem || detailStyle.isDictation)
+            ? Page(words: Array(words), labels: shortcuts, symbols: symbols, annotations: annotations,
+                   columns: expanded ? columnCount : nil, prediction: prediction, toggle: showToggle,
+                   hover: onHover != nil, visible: visible, scroller: NSScroller.preferredScrollerStyle)
+            : nil
+        if wasPresenting, let next, previousCaret == anchor, previousSlot == self.selectedSlot,
+           level == wantedLevel, lastDetailStyle == detailStyle, lastDetailText == detail, next == page {
+            for button in buttons where button.isHovered { button.clearHover() }
+            if !detailStyle.isDictation { background.depth.reset(animated: false) }
+            background.depth.setProcessing(detailStyle == .aiSuggestion && suggestionPending,
+                                           fade: detailStyle == .aiSuggestion && !suggestionPending)
+            if expanded { scrollGrid(to: self.selectedSlot) }
+            // A user may have scrolled a long preview between identical updates.
+            // Keep following the transcript, or return to the start of a hint.
+            if detail != nil, preview.bounds.height > scroll.contentView.bounds.height {
+                let location = detailStyle.isDictation ? (preview.textStorage?.length ?? 0) : 0
+                preview.scrollRangeToVisible(NSRange(location: location, length: 0))
+            }
+            return
+        }
+        page = next
+
         let previousMotion = widthMotion?.sample(at: CACurrentMediaTime())
         let previousVisualFrame: NSRect = {
             if animatingBounds || cardHeld, let presentation = contentView?.layer?.presentation() {
@@ -2168,23 +2276,9 @@ final class CandidateWindow: NSPanel {
             return frame
         }()
 
-        self.onPick = onPick
-        self.onHover = onHover
-        onCorrection = correction?.accept
-        if words.isEmpty || selectedSlot < 0 {
-            self.selectedSlot = -1
-        } else {
-            self.selectedSlot = min(selectedSlot, words.count - 1)
-        }
-        pointerAtRefresh = NSEvent.mouseLocation
-        selectionTime = ProcessInfo.processInfo.systemUptime
-        guard let (anchor, screen, previousCaret) = placement(at: caret, for: target) else { dismiss(); return }
-        let visible = visibleFrame(of: screen)
-
         NSLayoutConstraint.deactivate(fullWidthConstraints)
         fullWidthConstraints.removeAll(keepingCapacity: true)
 
-        let expanded = expandedColumns != nil && !words.isEmpty && !detailStyle.isCard && detailStyle != .actionMenu
         let reduceMotion = CandidateMotion.reduceMotion
         let sameWord = buttons.indices.contains(previousSlot) &&
             buttons[previousSlot].toolTip == words.dropFirst(max(0, self.selectedSlot)).first
@@ -2197,14 +2291,8 @@ final class CandidateWindow: NSPanel {
         let updatingDictation = showsDictationHeader && wasPresenting && lastDetailStyle.isDictation
         topDivider.horizontalInset = isCard || showsDictationHeader ? 10 : 0
         bottomDivider.horizontalInset = 10
-        if !isCard && !showsDictationHeader { cardHeader.stopAnimation() }
+        if !isCard && !showsDictationHeader { header?.stopAnimation() }
 
-        let showsEmblem = !words.isEmpty && (detailStyle == .plain || detailStyle == .aiSuggestion)
-        let showToggle = showsEmblem && onToggleGrid != nil && (expanded || detail == nil)
-        self.onToggleGrid = showToggle ? onToggleGrid : nil
-        let emblemWidth: CGFloat = showsEmblem ? (prediction && !expanded ? CandidateEmblem.predictionWidth : CandidateEmblem.width) : 0
-        let leadingInset = CandidateGrid.horizontalInset + emblemWidth
-        let trailingInset = CandidateGrid.horizontalInset + (showToggle ? 21 : 0)
         let hadLogo = !opening && !emblem.isHidden && !emblem.prediction
         emblem.prediction = prediction && !expanded
         if !showsEmblem { emblem.stopSignal() }
@@ -2222,8 +2310,6 @@ final class CandidateWindow: NSPanel {
         }
         gridScroll.isHidden = !expanded
         row.isHidden = expanded || words.isEmpty
-        let maxColumns = max(1, Int((visible.width - leadingInset - trailingInset - 18) / 54))
-        columnCount = max(1, min(expandedColumns ?? words.count, words.count, maxColumns))
         let hasAnnotations = annotations?.contains(where: { $0 != nil }) == true
         let widthCap: CGFloat = hasAnnotations ? 360 : 220
         let available = visible.width - leadingInset - trailingInset - 24
@@ -2252,9 +2338,9 @@ final class CandidateWindow: NSPanel {
         buttons.removeAll(keepingCapacity: true)
         for (slot, word) in words.enumerated() {
             let column = expanded ? slot % columnCount : slot
-            let label = labels.flatMap { $0.indices.contains(column) ? $0[column] : nil } ?? settings.label(for: .candidate(column + 1))
+            let label = shortcuts[column]
             let button = reusableButton(at: slot)
-            button.tag = slot
+            if button.tag != slot { button.tag = slot }
             button.shortcut = label
             button.isGridCell = expanded
             button.symbolName = symbols.flatMap { $0.indices.contains(slot) ? $0[slot] : nil }
@@ -2264,10 +2350,12 @@ final class CandidateWindow: NSPanel {
                 button.buttonStyle = .actionMenu
                 button.usesSharedSelectionPill = true
             } else if isCard {
+                button.limitWidth(to: nil)
                 let isPrimary = slot == 0 && detailStyle == .explanation
                 button.buttonStyle = isPrimary ? .primaryAction : .secondaryAction
                 button.usesSharedSelectionPill = false
             } else {
+                button.limitWidth(to: expanded ? nil : maxWidth)
                 button.buttonStyle = .candidate
                 button.usesSharedSelectionPill = true
             }
@@ -2275,7 +2363,9 @@ final class CandidateWindow: NSPanel {
             button.showsShortcut = !expanded || slot / columnCount == max(0, self.selectedSlot) / columnCount
             button.style(word: word, fonts: candidateFonts)
             button.isCurrent = slot == self.selectedSlot && button.buttonStyle != .primaryAction && button.buttonStyle != .secondaryAction
-            if onHover != nil {
+            if onHover == nil {
+                button.onPointer = nil
+            } else if button.onPointer == nil {
                 button.onPointer = { [weak self] button, event in self?.hover(button, event: event) }
             }
             if button.toolTip != word { button.toolTip = word }
@@ -2290,7 +2380,7 @@ final class CandidateWindow: NSPanel {
         // The correction stays outside the selection and numbered prediction slots.
         if let correction {
             let button = correctionButton
-            button.resetForReuse()
+            button.clearHover()
             button.buttonStyle = .correction
             button.shortcut = correction.shortcut
             button.toolTip = correction.text
@@ -2307,10 +2397,6 @@ final class CandidateWindow: NSPanel {
                 rowViews = actionMenuViews(in: visible)
             } else {
                 rowViews = buttons
-                for button in buttons {
-                    if button.widthLimit.constant != maxWidth { button.widthLimit.constant = maxWidth }
-                    button.widthLimit.isActive = true
-                }
             }
         }
         Self.arrange(rowViews, in: row)
@@ -2420,17 +2506,18 @@ final class CandidateWindow: NSPanel {
             }
 
             scroll.setFrameSize(NSSize(width: width, height: shown))
-            scroll.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.deactivate(scroll.constraints.filter { $0.identifier == "preview-size" })
-            let dimensions = [scroll.widthAnchor.constraint(equalToConstant: width),
-                              scroll.heightAnchor.constraint(equalToConstant: shown)]
-            for constraint in dimensions { constraint.identifier = "preview-size" }
-            NSLayoutConstraint.activate(dimensions)
+            Self.updateSize(of: scroll, width: width, height: shown, constraints: &previewSize)
             preview.scrollRangeToVisible(NSRange(location: showsDictationHeader ? styled.length : 0, length: 0))
             preview.setAccessibilityLabel(detail)
+        } else if lastDetailText != nil {
+            preview.string = ""
+            preview.setAccessibilityLabel(nil)
         }
 
-        for view in [cardHeader, topDivider, detailDivider, bottomDivider] where view.superview === stack {
+        if let header, header.superview === stack {
+            fullWidthConstraints.append(header.widthAnchor.constraint(equalTo: stack.widthAnchor))
+        }
+        for view in [topDivider, detailDivider, bottomDivider] where view.superview === stack {
             fullWidthConstraints.append(view.widthAnchor.constraint(equalTo: stack.widthAnchor))
         }
         if isCard, !row.isHidden, row.superview === stack {
@@ -2438,7 +2525,16 @@ final class CandidateWindow: NSPanel {
         }
         NSLayoutConstraint.activate(fullWidthConstraints)
 
-        let size = stack.fittingSize
+        let size: NSSize
+        if showsEmblem, detail == nil, correction == nil {
+            // Only the top and leading edges are pinned. Let AppKit lay out
+            // the actual cells once, including width caps and pixel rounding.
+            // Asking for fittingSize would solve a second layout on each key.
+            stack.layoutSubtreeIfNeeded()
+            size = stack.frame.size
+        } else {
+            size = stack.fittingSize
+        }
         let targetFrame = Self.frame(for: size, at: anchor, in: visible)
         let hasDetail = (detail != nil && !singleGlyph) || (correction != nil && !words.isEmpty)
         // Incoming partial results frequently share a prefix. Repeated crossfades
@@ -2490,9 +2586,10 @@ final class CandidateWindow: NSPanel {
         caretOffset = !words.isEmpty && !expanded && detailStyle == .plain && !hasDetail
             ? (targetFrame.maxY <= anchor.minY ? 2.5 : -2.5) : 0
         if !wasPresenting {
-            selectionMotion = nil
+            background.selectionMotion = nil
             if !reduceMotion, let layer = background.layer {
-                transition(layer, entering: true, singleGlyph: singleGlyph)
+                CandidateMotion.transition(layer, entering: true, caretOffset: caretOffset,
+                                           singleGlyph: singleGlyph, resume: isDismissing ? { self.cancelDismissal() } : nil)
             } else if isDismissing {
                 cancelDismissal()
             }
@@ -2544,7 +2641,6 @@ final class CandidateWindow: NSPanel {
         background.depth.setProcessing(detailStyle == .aiSuggestion && suggestionPending,
                                        fade: detailStyle == .aiSuggestion && !suggestionPending)
         let previousLevel = level
-        let wantedLevel = NSWindow.Level(rawValue: max(NSWindow.Level.popUpMenu.rawValue, clientLevel + 1))
         // Setting the level is a window-server call even when it does not change.
         if level != wantedLevel { level = wantedLevel }
         if let cardWindow, cardWindow.minX != targetFrame.minX, !shouldAnimateCollapse {
@@ -2614,7 +2710,10 @@ final class CandidateWindow: NSPanel {
         // the grid's scroll position remain independent of them.
         if showsEmblem {
             let y = background.isFlipped ? CandidateGrid.topInset : background.bounds.height - CandidateGrid.topInset - CandidateGrid.buttonHeight
-            let marker = NSRect(x: 0, y: y, width: emblemWidth, height: CandidateGrid.buttonHeight)
+            let centered = expanded || (wasExpanded && shouldAnimateCollapse && !hasDetail && !prediction)
+            emblem.autoresizingMask = centered ? [.minYMargin, .maxYMargin] : [.minYMargin]
+            let marker = centered ? background.centeredEmblemFrame
+                : NSRect(x: 0, y: y, width: emblemWidth, height: CandidateGrid.buttonHeight)
             if emblem.frame != marker { emblem.frame = marker }
             if !hadLogo {
                 emblem.signal(entering: true)
@@ -2634,12 +2733,24 @@ final class CandidateWindow: NSPanel {
                 }
             }
         }
-        if detailChanged && !reduceMotion, let scrollLayer = scroll.layer {
+        if detailChanged && detail != nil && !reduceMotion, let scrollLayer = scroll.layer {
             let transition = CATransition()
             transition.type = .fade
             transition.duration = 0.13
             transition.timingFunction = CandidateMotion.easeOutCubic
             scrollLayer.add(transition, forKey: "detail-fade")
+        }
+    }
+
+    private static func updateSize(of view: NSView, width: CGFloat, height: CGFloat,
+                                   constraints: inout [NSLayoutConstraint]) {
+        if constraints.isEmpty {
+            constraints = [view.widthAnchor.constraint(equalToConstant: width),
+                           view.heightAnchor.constraint(equalToConstant: height)]
+            NSLayoutConstraint.activate(constraints)
+        } else {
+            if constraints[0].constant != width { constraints[0].constant = width }
+            if constraints[1].constant != height { constraints[1].constant = height }
         }
     }
 
@@ -2666,16 +2777,16 @@ final class CandidateWindow: NSPanel {
         for (slot, button) in buttons.enumerated() {
             let column = slot % columnCount
             if column == 0 { left = grid.leadingInset }
-            button.frame = NSRect(x: left, y: topInset + CGFloat(slot / columnCount) * pitch,
-                                  width: widths[column], height: buttonHeight)
+            let rect = NSRect(x: left, y: topInset + CGFloat(slot / columnCount) * pitch,
+                              width: widths[column], height: buttonHeight)
+            if button.frame != rect { button.frame = rect }
             left += widths[column] + spacing
         }
         let width = widths.reduce(padding + totalSpacing, +)
-        grid.setFrameSize(NSSize(width: width, height: CandidateGrid.totalHeight(forRows: rows)))
-        NSLayoutConstraint.deactivate(gridSize)
-        gridSize = [gridScroll.widthAnchor.constraint(equalToConstant: width + scroller),
-                    gridScroll.heightAnchor.constraint(equalToConstant: CandidateGrid.totalHeight(forRows: visibleRowCount))]
-        NSLayoutConstraint.activate(gridSize)
+        let size = NSSize(width: width, height: CandidateGrid.totalHeight(forRows: rows))
+        if grid.frame.size != size { grid.setFrameSize(size) }
+        Self.updateSize(of: gridScroll, width: width + scroller,
+                        height: CandidateGrid.totalHeight(forRows: visibleRowCount), constraints: &gridSize)
     }
 
     /// The caller owns dismissal so that starting another action can cancel it.
@@ -2702,6 +2813,7 @@ final class CandidateWindow: NSPanel {
     }
 
     func dismiss(animated: Bool = false) {
+        guard isVisible || isDismissing || lastClient != nil || onPick != nil || geometryLink != nil else { return }
         // Drop the actions immediately, while the existing selection, text and
         // clipped width can finish fading together without a final layout jump.
         caretMotion = nil
@@ -2720,7 +2832,7 @@ final class CandidateWindow: NSPanel {
                 guard let self, self.isDismissing, self.animationToken == token else { return }
                 self.dismiss()
             }
-            transition(layer, entering: false)
+            CandidateMotion.transition(layer, entering: false, caretOffset: caretOffset)
             CATransaction.commit()
             return
         }
@@ -2737,10 +2849,15 @@ final class CandidateWindow: NSPanel {
         geometryLink?.invalidate()
         geometryLink = nil
         isExpandedLayout = false
+        page = nil
         hadDetailLayout = false
+        if lastDetailText != nil {
+            preview.string = ""
+            preview.setAccessibilityLabel(nil)
+        }
         lastDetailText = nil
         lastDetailStyle = .plain
-        cardHeader.stopAnimation()
+        header?.stopAnimation()
         rowSelectionPill.removeAllAnimations()
         rowSelectionPill.isHidden = true
         rowSelectionPill.opacity = 0
@@ -2750,7 +2867,6 @@ final class CandidateWindow: NSPanel {
         selectedSlot = -1
         lastClient = nil
         lastCaret = nil
-        preview.string = ""
         if frameTarget != nil { settleFrame(frame) }
     }
 

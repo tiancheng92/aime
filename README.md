@@ -573,7 +573,126 @@ AIME 在同一个 macOS 输入源里提供「中文拼音」和「英文直输�
 
 1. 在「设置 → 按应用设置」中选择全局默认模式，点「添加应用…」设置例外。AIME 按应用的 Bundle ID 匹配规则。
 2. 点「浏览器规则…」，授权辅助功能后，地址栏可选跟随应用、中文拼音或英文直输。网站规则支持精确域名（如 `github.com`）和域名正则（如 `^(.+\.)?zhihu\.com$`），从上到下采用第一条匹配项。
-3. 临时手动切换优先于浏览器规则，其次是应用例外，最后使用全局默认。切换应用、进入新网站或进出地址栏时，AIME 会根据识别到的新位置重新判断。浏览器暂时无法提供地址或焦点时，使用应用设置或全局默认。
+3. 如果想在聊天框里打中文、在同一应用的内置终端里敲英文，请授予 AIME 辅助功能权限，打开「设置 → 终端」，将输入模式设为「英文直输」。也可以选择「中文拼音」。默认的「跟随应用」沿用应用与网站规则，不影响终端补全。
+4. 焦点进入可识别的终端时，终端设置优先于网站、应用和全局默认。仍可手动切换，离开终端时恢复外面的输入状态。切换应用、进入新网站或进出地址栏时，AIME 会重新判断。自动切换不会打断正在输入的拼音。
+
+终端面板打开时，点击编辑器或聊天框仍按普通输入区处理。即使行高相同，AIME 也会尝试区分自绘终端和编辑器。重复点击同一窗口内已聚焦的终端时，如果暂时取不到光标或选区，就保留当前模式，包括手动切换的模式。确认回到编辑器后，恢复编辑器原来的模式。未授权辅助功能或宿主缺少必要的输入接口时，可能无法自动切换。
+
+#### 终端补全
+
+在「设置 → 终端」开启 **终端补全**，授权辅助功能，切换到 AIME 英文直输。补全默认关闭，可以独立于终端输入模式使用。
+
+在同一页的「触发方式」中选择 **Tab 触发**（默认）或 **自动触发**。切换立即生效，不影响本地项目候选开关。
+
+在「设置 → 终端」点「复制 Zsh 配置」，把下面一行放在 `~/.zshrc` 的按键配置之后，或在本机交互式 Zsh 中运行一次试用。这一行同时提供补全选框和焦点上报。终端补全与输入模式仍可分别设置。
+
+```zsh
+source "$HOME/Library/Input Methods/AIME.app/Contents/Resources/aime-terminal.zsh"
+```
+
+旧版的 `aime-completion.zsh` 和 `aime-focus.zsh` 仍可分别加载补全和焦点上报。如果已经配置了这两行，可以保留原配置，也可以用上面一行替换两行，无需重复添加。升级后新开终端标签页，或在原终端重新加载相应脚本即可。
+
+- **Tab 触发**。输入 `git sw` 后按一次 Tab，选框出现并选中 `switch`。选框关闭时，AIME 的 Zsh 脚本等到按 Tab 才解析命令段、别名和路径，在此之前不发送编辑行。没有候选或服务超时时，这次 Tab 交回原来的补全插件或 Shell。
+- **自动触发**。输入支持的命令及参数后自动显示候选。未配置脚本时，AIME 也可通过辅助功能尝试读取兼容终端的一行文字，可能包含 SSH 回显。此时只读提示，不接管按键。提示符、光标或终端控件无法识别时可能没有提示。
+
+选框没有空闲时间限制。只要当前编辑行和候选仍有效，停下来阅读或滚动查看终端内容都不会收起选框。按 Esc 取消，按 Enter 补入。切换焦点、断开会话或没有匹配项时，选框会关闭。
+
+| 本机 Zsh 选框已打开 | 操作 |
+| --- | --- |
+| Tab 或 ↓ | 下一项，末项后回到首项 |
+| ↑ | 上一项，首项前回到末项 |
+| Shift + Tab | 在「路径」和「参数」两个标签页之间切换，保留各页选中项 |
+| 继续输入或退格 | 按光标两侧的文字实时筛选，退格可恢复本次选框里的匹配项 |
+| Enter | 补入选中项。路径末尾选中目录时继续列出下一级，补全中间目录或选中文件时关闭选框 |
+| Esc | 收起选框，保留当前输入 |
+
+例如输入 `kubectl get pods --output=js`，打开选框后再按 Tab 选中 `jsonpath`，按回车补入。继续输入后立即按回车，AIME 会等当前筛选结果返回，避免选中上一轮的候选。补入失败或等待超时时，确认键不会执行命令。没有选框时保留原有回车和历史搜索。
+
+**补全命令名。** 例如本机已安装 `bat`，在行首输入 `ba` 后按 Tab，选中 `bat` 按 Enter，只会补上 `t`。再按 Tab 就能选择路径或参数。命令名候选来自当前 Zsh 的别名、函数、内置命令和 `PATH` 中的可执行文件，较短的匹配排在前面。即使开启自动触发，也只在按 Tab 时查询命令名。
+
+**在单词中间补全。** `▏` 表示光标。在 `git sw▏ch main` 中按 Tab，选中 `switch` 后按 Enter，结果是 `git switch▏ main`。AIME 只插入缺少的 `it`，光标移到词末。命令名、参数和路径都可以按光标两侧的文字筛选。没有匹配时，Tab 仍交给原来的补全插件或 Shell。
+
+**按光标所在的命令段补全。** 本机 Zsh 支持 `|`、`|&`、`&&`、`||` 和 `;`，分隔符两边可以没有空格。把光标放在 `echo "123" && bat - | sort` 的 `-` 后按 Tab，可选 `bat` 的参数。输入 `git sw` 后面已有 ` main || echo failed` 时，在 `sw` 后也可补成 `switch`。查询只用当前段从开头到光标所在词末的内容，确认后保留其他参数和前后命令。
+
+引号内或转义的分隔符按普通文本处理。光标位于双字符运算符内部，或遇到命令替换、复杂重定向等语法时，沿用原有补全。只读提示能取得光标位置时也会识别当前段，位置未知时按行尾判断。
+
+**可以先打开选框再输入。** 在 `git ` 后按 Tab，继续输入 `sw`，候选会缩小到 `switch`。在 `bat ` 后按 Tab，再按 Shift + Tab 切到「参数」，输入 `--la` 即可筛出 `--language=`。不用重新按 Tab，按 Enter 只补入选中的内容。
+
+**从当前 Zsh 获取命令参数。** 按 Tab 时，AIME 会使用当前会话通过 `compinit` 和 `compdef` 注册的补全函数。只要它提供可用的选项、子命令或枚举值，离线清单外的命令也能补全，例如 macOS 上的 `basename -` 和 `cmp -`。同名候选保留离线规则里的中文说明和顺序，新增项沿用 Zsh 提供的说明。补全结果取决于当前安装的补全函数，长列表只展示部分候选。
+
+普通打字和自动弹窗不会启动 Zsh 补全函数。按 Tab 后，继续输入只筛选本次取得的动态候选。函数执行超时或没有可用结果时，仍可使用离线规则。两边都没有匹配时，这次 Tab 交给原有的补全插件，包括 fzf-tab。
+
+**在路径和参数之间切换。** 输入 `bat` 或 `bat ` 后按 Tab。当两类候选都有结果时，选框默认显示「路径」，按 Shift + Tab 切到「参数」。切页不会改动命令行。输入 `bat -` 直接选参数，输入 `bat ./src/ma` 直接筛选文件。选中目录按回车可继续选择下一级。
+
+**路径候选由当前 Zsh 动态提供。** 没有收录在离线规则里的可执行程序、函数和它们的别名也可以补路径。在命令后输入空格再按 Tab 即可。若命令有专用补全器，可以先输入 `./`、`../`、`~/` 或绝对路径来表明要选文件。分支、主机名等专用位置优先使用相应规则，无法判断或无匹配时交还原有 Tab，可继续使用 fzf-tab。
+
+即使选择了自动触发，Zsh 也只在按 Tab 后开始查询路径。选框打开后可继续打字缩小范围，文件名中的空格由 Zsh 转义。匹配项很多时只显示部分结果，可输入更多前缀。按 Tab 补路径无需开启「本地项目候选」。
+
+**补全路径中间的目录。** 在 `cat My\ Pro▏ct/src/main.swift` 中按 Tab，选中 `My Project/` 后按 Enter，结果是 `cat My\ Project▏/src/main.swift`。候选只包含目录，光标停在原有的 `/` 前。后面的路径原样保留，即使文件尚未创建也能补全目录。
+
+目录名也可以留空。在 `cat src/▏/main.swift` 中按 Tab，可直接选择 `src` 下的目录，也可以继续输入来筛选。选中 `utils/` 后得到 `cat src/utils▏/main.swift`。即使右侧只有一个 `/`，也会保留两侧已有的斜杠，选中后关闭选框。
+
+**带引号和转义字符的路径也能从中间补全。** Zsh 保留已经输入的引号和反斜杠，只对补入的部分使用光标所在位置的写法。选中文件时，光标移到原有闭引号之后。在路径末尾选中目录时，光标留在引号内的 `/` 后面，方便继续选择下一级。
+
+| 按 Tab 时的位置 | 选中 `My Project Notes.txt` 后 |
+| --- | --- |
+| `bat "My Pr▏.txt"` | `bat "My Project Notes.txt"▏` |
+| `bat 'My Pr▏.txt'` | `bat 'My Project Notes.txt'▏` |
+| `bat My\ Pr▏.txt` | `bat My\ Project\ Notes.txt▏` |
+| `bat My\▏ Notes.txt` | `bat My\ Project\ Notes.txt▏` |
+
+光标在反斜杠和被转义的字符之间时，Zsh 会保留原来的两个字符，只在它们前后补入缺少的文字。圆括号、方括号、空格、`*` 和 `?` 等都按文件名里的实际字符匹配。
+
+| 按 Tab 时的位置 | 选中文件后 |
+| --- | --- |
+| `bat 报\▏(稿\).txt` | `bat 报告\(终稿\).txt▏` |
+| `bat 数据\▏[26\].csv` | `bat 数据\[2026\].csv▏` |
+| `bat 数据\[20\▏].csv` | `bat 数据\[2026\].csv▏` |
+
+**Zsh 别名随当前会话生效。** 脚本按需读取当前命令对应的别名，支持多层引用、固定子命令和简单选项。比如定义 `alias gm='go mod'` 后，输入 `gm ti` 可以补成 `gm tidy`，行首仍是 `gm`。在同一窗口修改或取消别名后，下一次补全就会使用新定义。每个标签页使用自己的别名，无需在 AIME 里另配映射。
+
+脚本不会执行别名内容。别名定义中有循环引用、管道、命令替换或无法识别的参数时，Tab 交回原有补全。此功能需要本机 Zsh 脚本，不读取函数体或远端 SSH 会话中的别名。
+
+离线参数规则覆盖 [1,052 个命令名](Resources/TerminalCatalog/commands.txt)，包括 Git、Docker、Kubernetes、Helm、Terraform、Homebrew、Go、Rust、Swift、AWS CLI 和常用 macOS 工具。常用候选附中文说明，部分扩展规则保留上游英文说明。离线规则无需另装 Carapace 或 Fig，也不会查询集群或调用大模型。
+
+| 在行尾按 Tab | 可以补成 |
+| --- | --- |
+| `brew ins` | `brew install` |
+| `swift bu` | `swift build` |
+| `xcodebuild -sch` | `xcodebuild -scheme` |
+| `go mod ti` | `go mod tidy` |
+| `docker compose up --det` | `docker compose up --detach` |
+| `curl --request G` | `curl --request GET` |
+| `rg --color=al` | `rg --color=always` |
+| `kubectl apply --dry-run=cl` | `kubectl apply --dry-run=client` |
+
+如果希望查看选项，可以先输入一个 `-`。例如 `ssh -` 显示常用选项，`ssh ` 留给原来的主机名补全。静态规则仅覆盖部分常用用法，命令行工具的版本可能影响可用参数。
+
+「设置 → 终端」里的 **本地项目候选** 默认关闭，仅供本机 Zsh 集成使用。开启后可在当前项目根目录试用 `git switch `、`yarn run ` 和 `cd `。按需读取常规 `.git` 分支引用、`package.json` 的脚本名或当前目录下的一级路径，跳过网络卷、外置 Git 工作树及无法核实的目录。不会向远端会话填入本机资源。
+
+AIME 只在本机临时处理补全内容，不上传、不记录到词库。和原生 Tab 一样，Zsh 补全函数可以自行调用外部程序或访问网络，请仅加载可信的补全脚本。脚本会过滤常见敏感参数，但无法识别所有秘密信息。在处理敏感命令时可关闭「终端补全」，同时停止读行、补全服务和候选显示。
+
+#### 可选的 Shell 焦点上报
+
+基础识别无需配置 Shell。如果应用只提供窗口信息、光标判断不稳定，而且终端支持焦点上报，可以按下面的说明试用。仍需授予 AIME 辅助功能权限，并为终端选定中文或英文。
+
+**Zsh** 使用[上方的统一配置](#终端补全)，无需再加一行。若焦点按键已被占用，脚本只跳过焦点上报，补全仍可使用。
+
+**Bash 和 fish** 的脚本仅提供焦点上报。在「设置 → 终端」点「Shell 焦点上报…」，选择当前 Shell，复制对应命令，在本机交互式终端里运行试用。要长期启用，把对应的一行放到配置文件末尾，位于其他按键配置之后。删除这一行即可停用。两种改动均在新开的 Shell 中生效。
+
+**Bash** 使用 `~/.bashrc`。登录 Shell 需从登录配置中加载该文件。脚本适用于 Readline 的默认 Emacs 键位，检测到按键冲突或已有退出钩子时会跳过加载。macOS 自带的 Bash 3.2 需要临时调整回车等提交键，并会额外重绘提示符。它无法列出全部 `bind -x` 绑定，如果自定义了 Ctrl-X 组合，建议只用基础识别。
+
+```bash
+[[ -r "$HOME/Library/Input Methods/AIME.app/Contents/Resources/aime-focus.bash" ]] && source "$HOME/Library/Input Methods/AIME.app/Contents/Resources/aime-focus.bash"
+```
+
+**fish 4.0 及以上版本** 使用 `~/.config/fish/config.fish`。如果自定义了 `XDG_CONFIG_HOME`，使用该目录下的 `fish/config.fish`。脚本监听 [fish 原生焦点事件](https://fishshell.com/docs/4.0/language.html#event-handlers)，保留原有按键绑定。
+
+```fish
+test -r "$HOME/Library/Input Methods/AIME.app/Contents/Resources/aime-focus.fish"; and source "$HOME/Library/Input Methods/AIME.app/Contents/Resources/aime-focus.fish"
+```
+
+焦点上报只向本机 AIME 发送状态，不发送命令或终端输出。Zsh 通过本地套接字直接上报，Bash 和 fish 在焦点变化时调用随 AIME 安装的 `aime-focus`。远程会话、tmux 和全屏程序可能接管焦点事件。没有收到上报时，AIME 继续使用基础识别。
 
 ### 登录和解锁后选用 AIME
 
@@ -584,7 +703,11 @@ AIME 在同一个 macOS 输入源里提供「中文拼音」和「英文直输�
 <details>
 <summary>焦点判断与输入源恢复的实现</summary>
 
-`BrowserFocus` 根据系统注册信息识别浏览器，借助辅助功能读取输入框的界面层级和网址。`CPSGetKeyFocusProcess` 用于判断实际接收键盘事件的进程，兼顾浮窗等 `LSUIElement` 应用。
+`InputFocus` 根据系统注册信息识别浏览器，启用浏览器规则时才读取地址栏层级和网址。终端识别优先检查当前焦点控件的辅助功能标识、角色和 DOM 类名，可识别 xterm.js 等终端。对于只暴露窗口的自绘界面，优先使用与当前前台进程匹配、晚于最近点击且仍然有效的 Shell 焦点事件。就绪本身不代表聚焦。
+
+没有新事件时，AIME 不等待通知，直接检查光标在三个索引位置的横向位移，再反查附近的字符索引，排除已有等宽文本的编辑器。后台查询到伪终端尺寸时，还需匹配行高和字符宽度。新会话尚未取得尺寸时，只有网格规律成立且反查返回零才判为终端。无组字时非零索引的表现依赖宿主实现，无法保证覆盖所有应用。识别过程不读取命令、终端输出或进程参数。
+
+`CPSGetKeyFocusProcess` 用于判断实际接收键盘事件的进程，兼顾浮窗等 `LSUIElement` 应用。
 
 `UnlockInputSourceMonitor` 监听 `com.apple.screenIsLocked` 与 `com.apple.screenIsUnlocked`。避开 `loginwindow` 和安全输入后，`FocusedInputSourceSelection` 通过目标应用的 TSM 通道（`com.apple.tsm.portname`）尝试恢复输入源，必要时回退到 `TISSelectInputSource`。
 
@@ -707,7 +830,7 @@ grep -m 1 'zhen-feather-' "$HOME/Library/Input Methods/AIME.app/Contents/Resourc
 <details>
 <summary>本机构建签名与权限</summary>
 
-[sign.sh](scripts/sign.sh) 首次运行时在登录钥匙串创建 `AI Pinyin Local Code Signing` 自签名证书（RSA 3072，有效期约 10 年），用于签署 `AIME.app` 和内置动态库。脚本不会将证书加入系统信任。首次使用私钥时，钥匙串可能请求授权。构建产物仅供本机使用，其他 Mac 请从源码构建。
+[sign.sh](scripts/sign.sh) 首次运行时在登录钥匙串创建 `AI Pinyin Local Code Signing` 自签名证书（RSA 3072，有效期约 10 年），用于签署 `AIME.app`、内置动态库和焦点上报程序。脚本不会将证书加入系统信任。首次使用私钥时，钥匙串可能请求授权。构建产物仅供本机使用，其他 Mac 请从源码构建。
 
 后续构建会复用同一签名身份。若更换证书，可能需要在「系统设置 → 隐私与安全性」重新授予辅助功能、麦克风和语音识别权限。若遇到「钥匙串已有同名证书，但缺少可用的私钥」，先在「钥匙串访问」核对该证书与配套私钥，优先恢复原有签名身份。
 
@@ -751,5 +874,6 @@ grep -m 1 'zhen-feather-' "$HOME/Library/Input Methods/AIME.app/Contents/Resourc
 - 小鹤 / 微软 / 搜狗双拼键位规则取自万象 Base 的 `wanxiang_algebra.yaml`（CC BY 4.0）
 - [`rime-ice`](https://github.com/iDvel/rime-ice) 提供的 `melt_eng` 英文词库、`radical_pinyin` 拆字反查与 `opencc/emoji.txt`（GPL-3.0 / Apache-2.0）
 - 清华大学开放中文词库 THUOCL（MIT）与 CC-CEDICT（CC BY-SA 4.0）
+- 终端补全采用 [Carapace v1.8.6](https://github.com/carapace-sh/carapace-bin/releases/tag/v1.8.6) 和 [Fig](https://github.com/withfig/autocomplete/tree/aef52acff84c45edde61ae610cc2c964802b9a38) 的静态命令结构、选项及部分固定值。见 [Carapace 许可](Resources/TerminalCatalog/Carapace-LICENSE.txt)、[Fig 许可](Resources/TerminalCatalog/Fig-LICENSE.txt) 和 [规则更新说明](scripts/terminal-catalog/README.md)。
 - 输入源恢复逻辑参考了 [macism](Engine/Licenses/macism-MIT.txt)（MIT）
 - 英文模式直输转换交互参考了 [UnimeType](https://unimetype.com) 的免切换双语混输理念

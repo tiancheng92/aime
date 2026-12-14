@@ -36,7 +36,21 @@ check ZhiyiDecoderCheck -O Sources/NeuralReranker.swift Sources/ZhiyiDecoder.swi
 check PinyinEngineCheck Sources/PinyinEngine.swift Sources/PinyinTypoCorrection.swift Sources/PinyinCorrectionHints.swift Sources/NeuralReranker.swift Sources/ZhiyiDecoder.swift Sources/InputExpansions.swift Sources/UsageStatistics.swift "${conversion[@]}"
 check MCPCheck Sources/MCPServer.swift "${conversion[@]}"
 check AppInputModeCheck "${sources[@]}"
-check BrowserFocusCheck Sources/BrowserFocus.swift
+check BrowserFocusCheck Sources/InputFocus.swift Sources/TerminalFocus.swift Sources/TerminalShell.swift
+check TerminalFocusCheck Sources/TerminalFocus.swift
+check TerminalLineReaderCheck Sources/TerminalFocus.swift Sources/TerminalLineReader.swift
+python3 -B scripts/terminal-catalog/fig_test.py
+cp -R Resources/TerminalCatalog .build/checks/
+check TerminalCompletionRulesCheck Sources/TerminalCompletionRules.swift
+check TerminalCatalogCheck Sources/TerminalCompletionRules.swift
+check TerminalLocalValuesCheck Sources/TerminalCompletionRules.swift Sources/TerminalLocalValues.swift
+check TerminalCompletionCheck "${sources[@]}"
+xcrun clang -Os -Wall -Wextra -Werror -target arm64-apple-macos27.0 Sources/aime-focus.c -o .build/checks/aime-focus
+check TerminalShellCheck Sources/TerminalShell.swift
+python3 -B Tests/TerminalShellCheck.py
+python3 -B Tests/TerminalCompletionZshCheck.py
+python3 -B Tests/TerminalBashCheck.py
+python3 -B Tests/TerminalFishCheck.py
 check UsageStatisticsCheck Tests/MockInputEnvironment.swift Sources/UsageStatistics.swift Sources/EnglishInputCounter.swift Sources/CompositionTarget.swift Sources/InputSourceSetup.swift Sources/Settings.swift
 check SettingsWindowCheck "${sources[@]}"
 check TrialCheck Tests/MockInputEnvironment.swift "${sources[@]}"
