@@ -354,14 +354,14 @@ final class MCPServer {
             let lexicon = try PinyinLexicon(url: databaseURL, domainDatabaseURL: domainDatabaseURL)
             switch name {
             case "get_lexicon_info":
-                let personal = try lexicon.personalWords()
-                let pending = try lexicon.pendingWords()
+                let personal = try lexicon.personalWordCount()
+                let pending = try lexicon.pendingWordCount()
                 let settings = try lexicon.candidateSettings()
                 let payload: [String: Any] = [
                     "version": version,
                     "database_path": lexicon.databaseURL.path,
-                    "personal_word_count": personal.count,
-                    "pending_learning_count": pending.count,
+                    "personal_word_count": personal,
+                    "pending_learning_count": pending,
                     "available_domain_count": lexicon.availableDomains.count,
                     "enabled_domains": settings.domains.map { ["id": $0.rawValue, "title": $0.title] }
                         .sorted { ($0["id"] ?? "") < ($1["id"] ?? "") },
@@ -374,13 +374,12 @@ final class MCPServer {
                 let rawLimit = arguments["limit"] as? Int ?? 100
                 let limit = max(1, min(500, rawLimit))
                 let offset = max(0, arguments["offset"] as? Int ?? 0)
-                let all = try lexicon.personalWords(matching: query)
-                let slice = offset < all.count ? Array(all[offset..<min(all.count, offset + limit)]) : []
+                let page = try lexicon.personalWordPage(matching: query, offset: offset, limit: limit)
                 let payload: [String: Any] = [
-                    "total_matched": all.count,
+                    "total_matched": page.total,
                     "offset": offset,
                     "limit": limit,
-                    "words": slice.map { ["text": $0.term, "code": $0.code, "weight": $0.uses] }
+                    "words": page.entries.map { ["text": $0.term, "code": $0.code, "weight": $0.uses] }
                 ]
                 return toolSuccess(payload)
 
@@ -410,7 +409,7 @@ final class MCPServer {
                     }
                 }
                 let removed = try lexicon.batchRemovePersonalWords(parsed)
-                let total = try lexicon.personalWords().count
+                let total = try lexicon.personalWordCount()
                 return toolSuccess([
                     "removed": removed,
                     "total_personal_words": total
@@ -519,7 +518,7 @@ final class MCPServer {
         }
 
         let summary = try lexicon.batchImportPersonalWords(valid, overwriteWeight: overwriteWeight, dryRun: dryRun)
-        let total = try lexicon.personalWords().count
+        let total = try lexicon.personalWordCount()
         let payload: [String: Any] = [
             "dry_run": dryRun,
             "imported": summary.imported,

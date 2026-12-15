@@ -45,6 +45,16 @@ struct TerminalLocalValuesCheck {
         let manifest = #"{"scripts":{"build":"not executed","start:dev":"true","bad\nname":"test","invalid":123}}"#
         try write("package.json", manifest)
         precondition(load(.scripts).scripts == ["build", "start:dev"])
+        try write("package.json", """
+        {"dependencies":{"scripts":{"nested":"ignored"}},"scripts":{
+            "null":null,"number":1,"array":["ignored"],"object":{"key":"value"},"flag":true,
+            "测试":"ok","empty":"","\\u0062uild:web":"unused"}}
+        """)
+        precondition(load(.scripts).scripts == ["build:web", "empty", "测试"])
+        for invalid in [#"{"scripts":[]}"#, #"{"scripts":false}"#, #"{"nested":{"scripts":{"build":"bad"}}}"#] {
+            try write("package.json", invalid)
+            precondition(load(.scripts).scripts.isEmpty)
+        }
         let many = Dictionary(uniqueKeysWithValues: (0..<700).map { ("run-\($0)", "example") })
         try JSONSerialization.data(withJSONObject: ["scripts": many]).write(to: project.appendingPathComponent("package.json"))
         precondition(load(.scripts).scripts.count == 512)
@@ -85,6 +95,26 @@ struct TerminalLocalValuesCheck {
         precondition(local.branches == ["feature/demo", "feature/packed", "main"])
         let suggestions = TerminalCompletionRules.suggestions(beforeCursor: "git switch fe", afterCursor: "", local: local)
         precondition(suggestions.map(\.value) == ["feature/demo", "feature/packed"])
+
+        // Skip unrelated tags without spending the branch budget. The last
+        // SHA-256 record has no final newline and preserves the original name.
+        let tags = String(repeating: "\(oid) refs/tags/version\n^\(oid)\n", count: 1600)
+        let sha256 = String(repeating: "0A", count: 32)
+        let packed = tags + """
+        \(oid) refs/heads/main
+        \(oid.dropFirst()) refs/heads/short
+        \(oid.dropFirst())z refs/heads/invalid
+        \(oid) refs/heads/
+        \(oid) refs/heads/control\tname
+        \(sha256) refs/heads/feature/新功能
+        """
+        try write(".git/packed-refs", packed)
+        precondition(load(.branches).branches == ["feature/demo", "feature/新功能", "main"])
+        try write(".git/packed-refs", (0..<600).map { "\(oid) refs/heads/b\($0)\n" }.joined())
+        let capped = load(.branches).branches
+        precondition(capped.count == 512 && capped.contains("b509") && !capped.contains("b510"))
+        try (Data(packed.utf8) + Data([0xff])).write(to: project.appendingPathComponent(".git/packed-refs"))
+        precondition(load(.branches).branches == ["feature/demo", "main"])
 
         precondition(files.changeCurrentDirectoryPath("src"))
         precondition(load(.branches).branches.isEmpty) // Stale cwd after prompt change.

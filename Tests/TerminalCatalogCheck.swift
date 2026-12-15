@@ -5,6 +5,11 @@ struct TerminalCatalogCheck {
     typealias Rules = TerminalCompletionRules
 
     static func main() throws {
+        precondition(Rules.native && Rules.completionNative, "The compiled terminal catalog and Rust core are required")
+        #if AIME_TERMINAL_AUDIT
+        let cases = TerminalCases.verify()
+        print("TerminalCases verified \(cases) cases")
+        #endif
         func suggestions(_ line: String) -> [Rules.Item] {
             Rules.suggestions(beforeCursor: line, afterCursor: "")
         }

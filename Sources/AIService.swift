@@ -19,8 +19,8 @@ struct AIResponseUsage {
     private(set) var cny: Double?
     private(set) var usd: Double?
 
-    init?(_ data: Data, endpoint: AIEndpoint, at date: Date) {
-        guard let usage = ResponseUsage(data) else { return nil }
+    init?(_ reply: [String: Any], endpoint: AIEndpoint, at date: Date) {
+        guard let usage = ResponseUsage(reply) else { return nil }
         input = usage.input
         output = usage.output
         total = usage.total
@@ -123,7 +123,7 @@ final class AIService: Sendable {
     /// Retries after a transient failure (network error, HTTP 429/5xx, a reply without usable content).
     static let transientRetries = 2
     /// The longest Retry-After worth waiting for; a longer one fails at once.
-    static let longestRetryAfter: Duration = .seconds(5)
+    private static let longestRetryAfter: TimeInterval = 5
     private static let openAIModelsWithNoReasoningEffort: Set<String> = [
         "gpt-5.1", "gpt-5.2", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.5",
         "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra"
@@ -657,12 +657,20 @@ final class AIService: Sendable {
         }
     }
 
-    private struct Reply: Decodable {
-        struct Choice: Decodable {
-            struct Message: Decodable { let content: String? }
-            let message: Message
+    /// Read the envelope once for both accounting and content. A malformed
+    /// response must not disable JSON mode as a well-formed empty reply can.
+    private struct Reply {
+        let content: String?
+
+        init?(_ object: [String: Any]) {
+            guard let choices = object["choices"] as? [[String: Any]] else { return nil }
+            for choice in choices {
+                guard let message = choice["message"] as? [String: Any] else { return nil }
+                if let value = message["content"], !(value is String || value is NSNull) { return nil }
+            }
+            let message = choices.first?["message"] as? [String: Any]
+            content = message?["content"] as? String
         }
-        let choices: [Choice]
     }
 
     /// "endpoint\nmodel\nparameter" entries for optional request parameters a server rejected.
@@ -724,8 +732,6 @@ final class AIService: Sendable {
             unsupportedParameters.withLock { _ = $0.insert(parameterScope + name) }
             cacheLog.info("模型\(reason)，去掉 \(name, privacy: .public) 后重试，模型=\(endpoint.model, privacy: .public)")
         }
-        var started = Date()
-        var data = Data(), response = URLResponse()
         var retriesLeft = Self.transientRetries
         var revised = false
         /// Waits before the next transient retry, or returns false when none is left.
@@ -739,36 +745,22 @@ final class AIService: Sendable {
             return true
         }
         while true {
-            while true {
-                var attempt = body
-                attempt.merge(optional) { current, _ in current }
-                request.httpBody = try JSONSerialization.data(withJSONObject: attempt)
-                try await throttle.acquire(ticket)
-                started = Date()
-                do {
-                    (data, response) = try await session.data(for: request, delegate: redirectPolicy)
-                } catch let error as URLError where error.code != .cancelled && error.code != .timedOut {
-                    // A timeout already waited long enough; other transport errors are worth retrying.
-                    if try await retry(after: .zero, "网络出错（\(error.code.rawValue)）") { continue }
-                    throw error
-                }
-                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                if status == 400 {
-                    let message = String(decoding: data.prefix(4096), as: UTF8.self).lowercased()
-                    let named = optional.keys.sorted().first { name in
-                        message.contains(name) || (name == "response_format" && (message.contains("json_object") || message.contains("response format")))
-                    }
-                    if let named { drop(named, "不接受该参数"); continue }
-                } else if (200..<300).contains(status), optional["response_format"] != nil,
-                          let reply = try? JSONDecoder().decode(Reply.self, from: data),
-                          reply.choices.first?.message.content?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
-                    // Some JSON modes occasionally return empty content; plain mode still follows the prompt.
-                    drop("response_format", "在 JSON 模式下返回空内容")
-                    continue
-                }
-                break
+            var attempt = body
+            attempt.merge(optional) { current, _ in current }
+            request.httpBody = try JSONSerialization.data(withJSONObject: attempt)
+            try await throttle.acquire(ticket)
+            let started = Date()
+            let data: Data, response: URLResponse
+            do {
+                (data, response) = try await session.data(for: request, delegate: redirectPolicy)
+            } catch let error as URLError where error.code != .cancelled && error.code != .timedOut {
+                // A timeout already waited long enough; other transport errors are worth retrying.
+                if try await retry(after: .zero, "网络出错（\(error.code.rawValue)）") { continue }
+                throw error
             }
-            let usage = AIResponseUsage(data, endpoint: endpoint, at: started)
+            let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let usage = object.flatMap { AIResponseUsage($0, endpoint: endpoint, at: started) }
+            let reply = object.flatMap(Reply.init)
             if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) || usage != nil {
                 // Only record requests that actually received a response (or reported usage),
                 // so mid-flight typing cancellations and transport/HTTP errors do not inflate
@@ -785,7 +777,7 @@ final class AIService: Sendable {
             // still cached, since it was paid for and the user may type the same spelling again.
             if await throttle.isSuperseded(ticket) {
                 if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                   let text = (try? JSONDecoder().decode(Reply.self, from: data))?.choices.first?.message.content,
+                   let text = reply?.content,
                    config == (try? settings.configuration()), (try? validate(text)) != nil {
                     results.withLock { $0.store(text, for: cacheKey) }
                 }
@@ -795,14 +787,23 @@ final class AIService: Sendable {
             guard let http = response as? HTTPURLResponse else { throw AIError("模型服务未返回 HTTP 响应。") }
             guard (200..<300).contains(http.statusCode) else {
                 let status = http.statusCode
+                if status == 400 {
+                    let message = String(decoding: data.prefix(4096), as: UTF8.self).lowercased()
+                    let named = optional.keys.sorted().first { name in
+                        message.contains(name) || (name == "response_format" && (message.contains("json_object") || message.contains("response format")))
+                    }
+                    if let named { drop(named, "不接受该参数"); continue }
+                }
                 if status == 429 || (500..<600).contains(status),
                    try await retry(after: status == 429 ? Self.retryAfter(http) : .zero, "失败（HTTP \(status)）") { continue }
                 cacheLog.error("AI 请求失败：HTTP \(status, privacy: .public)，服务=\(config.provider.rawValue, privacy: .public)，模型=\(endpoint.model, privacy: .public)")
                 throw AIError("\(config.provider.title)请求失败（HTTP \(status)），请核对接口、凭据和模型。")
             }
-            guard let reply = try? JSONDecoder().decode(Reply.self, from: data),
-                  let text = reply.choices.first?.message.content,
-                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            guard let text = reply?.content, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                if reply != nil, optional["response_format"] != nil {
+                    drop("response_format", "在 JSON 模式下返回空内容")
+                    continue
+                }
                 if try await retry(after: .zero, "未返回有效内容") { continue }
                 cacheLog.error("AI 响应缺少有效内容，服务=\(config.provider.rawValue, privacy: .public)，模型=\(endpoint.model, privacy: .public)")
                 throw AIError("模型服务未返回可用文字。")
@@ -820,7 +821,7 @@ final class AIService: Sendable {
                 continue
             }
             try Task.checkCancellation()
-                        results.withLock { $0.store(text, for: cacheKey) }
+            results.withLock { $0.store(text, for: cacheKey) }
             return result
         }
     }
@@ -829,7 +830,8 @@ final class AIService: Sendable {
     private static func retryAfter(_ response: HTTPURLResponse) -> Duration? {
         guard let value = response.value(forHTTPHeaderField: "Retry-After"),
               let seconds = Double(value.trimmingCharacters(in: .whitespaces)), seconds >= 0 else { return .zero }
-        let wait = Duration.milliseconds(Int(seconds * 1000))
-        return wait <= longestRetryAfter ? wait : nil
+        // Check the untrusted value before converting it to a bounded duration.
+        guard seconds <= longestRetryAfter else { return nil }
+        return .seconds(seconds)
     }
 }

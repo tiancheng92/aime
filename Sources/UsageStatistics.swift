@@ -1,6 +1,7 @@
 import Foundation
 import OSLog
 import SQLite3
+import Synchronization
 
 /// Token counts shared by text and transcription responses. Only the provider determines the cost currency.
 struct ResponseUsage {
@@ -11,9 +12,8 @@ struct ResponseUsage {
     let cost: Double?
     let serviceTier: String?
 
-    init?(_ data: Data) {
-        guard let reply = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let usage = reply["usage"] as? [String: Any] else { return nil }
+    init?(_ reply: [String: Any]) {
+        guard let usage = reply["usage"] as? [String: Any] else { return nil }
         func tokens(_ value: Any?) -> Int? {
             guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
                   let count = number as? Int, count >= 0 else { return nil }
@@ -121,9 +121,14 @@ final class UsageStatistics: @unchecked Sendable {
     private let databaseURL: URL
     private let log = Logger(subsystem: "io.github.tiancheng92.inputmethod.aime", category: "usage")
     private var database: OpaquePointer?
+    private var updateStatement: OpaquePointer?
+    private let pendingCharacters = Mutex<[String: Int]>([:])
 
     init(databaseURL: URL) { self.databaseURL = databaseURL }
-    deinit { sqlite3_close(database) }
+    deinit {
+        sqlite3_finalize(updateStatement)
+        sqlite3_close(database)
+    }
 
     static func visibleCount(_ text: String) -> Int {
         text.reduce(into: 0) { count, character in
@@ -143,7 +148,23 @@ final class UsageStatistics: @unchecked Sendable {
     func record(text: String, at date: Date = Date()) {
         let count = Self.visibleCount(text)
         guard count > 0 else { return }
-        append(DailyUsage(day: Self.day(for: date), characters: count))
+        let day = Self.day(for: date)
+        // Merge bursts only while the writer is busy. Schedule before unlocking
+        // so a subsequent days() on any instance still observes every submission.
+        pendingCharacters.withLock { pending in
+            let schedule = pending.isEmpty
+            pending[day, default: 0] += count
+            guard schedule else { return }
+            Self.queue.async { [self] in
+                let batch = pendingCharacters.withLock { counts in
+                    defer { counts = [:] }
+                    return counts
+                }
+                for (day, characters) in batch {
+                    write(DailyUsage(day: day, characters: characters))
+                }
+            }
+        }
     }
 
     func recordLocalHit(at date: Date = Date()) {
@@ -221,25 +242,30 @@ final class UsageStatistics: @unchecked Sendable {
     }
 
     private func append(_ row: DailyUsage) {
-        Self.queue.async { [self] in
-            do {
-                let update = try statement(Self.upsert)
-                defer { sqlite3_finalize(update) }
-                let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-                let bound = sqlite3_bind_text(update, 1, row.day, -1, transient)
-                guard bound == SQLITE_OK else { throw error(bound) }
-                let counts = [row.characters, row.inputTokens, row.outputTokens, row.totalTokens, row.incompleteRequests,
-                              row.requests, row.missingInput, row.missingOutput, row.missingTotal,
-                              row.trackedRequests, row.localHits, row.cacheRequests, row.cacheInputTokens, row.cachedInputTokens,
-                              row.cnyRequests, row.usdRequests, row.cnyNanounits, row.usdNanounits]
-                for (i, count) in counts.enumerated() {
-                    let rc = sqlite3_bind_int64(update, Int32(i + 2), Int64(count))
-                    guard rc == SQLITE_OK else { throw error(rc) }
-                }
-                let rc = sqlite3_step(update)
-                guard rc == SQLITE_DONE else { throw error(rc) }
-            } catch { log.error("统计写入失败：\(error.localizedDescription, privacy: .public)") }
-        }
+        Self.queue.async { [self] in write(row) }
+    }
+
+    // All writes and reads share the same serial queue. Rebind every column,
+    // including zeroes, before stepping the cached UPSERT.
+    private func write(_ row: DailyUsage) {
+        do {
+            let update = try updateStatement ?? statement(Self.upsert)
+            updateStatement = update
+            defer { sqlite3_reset(update) }
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            let bound = sqlite3_bind_text(update, 1, row.day, -1, transient)
+            guard bound == SQLITE_OK else { throw error(bound) }
+            let counts = [row.characters, row.inputTokens, row.outputTokens, row.totalTokens, row.incompleteRequests,
+                          row.requests, row.missingInput, row.missingOutput, row.missingTotal,
+                          row.trackedRequests, row.localHits, row.cacheRequests, row.cacheInputTokens, row.cachedInputTokens,
+                          row.cnyRequests, row.usdRequests, row.cnyNanounits, row.usdNanounits]
+            for (i, count) in counts.enumerated() {
+                let rc = sqlite3_bind_int64(update, Int32(i + 2), Int64(count))
+                guard rc == SQLITE_OK else { throw error(rc) }
+            }
+            let rc = sqlite3_step(update)
+            guard rc == SQLITE_DONE else { throw error(rc) }
+        } catch { log.error("统计写入失败：\(error.localizedDescription, privacy: .public)") }
     }
 
     func days(at date: Date = Date()) throws -> [DailyUsage] {

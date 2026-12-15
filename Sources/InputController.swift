@@ -500,7 +500,8 @@ private final class InputControllerCore {
             if event.type != .keyDown || event.keyCode == UInt16(kVK_Function) || globe.isDown { return false }
         }
         let before = composition.inputMode
-        let handled = composition.handle(event, client: client)
+        let filtering = AppInputModeSession.shared.terminalCompletionActive && TerminalCompletion.shared.isEditing
+        let handled = composition.handle(event, client: client, terminalMenuActive: filtering)
         if composition.inputMode != before, let targetHost {
             AppInputModeSession.shared.toggled(to: composition.inputMode, in: targetHost)
         }
@@ -521,17 +522,17 @@ private final class InputControllerCore {
     }
 
     static func terminalPlacement(for pid: pid_t) -> TerminalCompletion.Placement? {
-        guard let controller = active else { return nil }
-        return { [weak controller] in
-            guard let controller, Self.active === controller, let target = controller.target,
+        guard let controller = active, let target = controller.target else { return nil }
+        return .init(isCurrent: { [weak controller] in
+            guard let controller, Self.active === controller, controller.target?.isSameClient(as: target) == true,
                   case .system(let host) = target, controller.composition.allowsTerminalCompletion,
                   AppInputModeSession.shared.terminalCompletionActive, AppInputModeSession.isInputSourceSelected(),
                   AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
                   let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier == pid,
                   front.bundleIdentifier == controller.targetHost?.bundleID,
-                  controller.inputHost(host) == controller.targetHost, target.allowsAssistance else { return nil }
-            return target.placement(caret: 0)
-        }
+                  controller.inputHost(host) == controller.targetHost, target.allowsAssistance else { return false }
+            return true
+        }, measure: { target.placement(caret: 0) })
     }
 
     func commitComposition(_ host: IMKTextInput) {

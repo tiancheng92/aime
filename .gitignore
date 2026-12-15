@@ -34,3 +34,6 @@ xcuserdata/
 *.log
 .env
 .env.*
+
+# Local Cargo build and editor artifacts
+/Engine/AimeCore/target/

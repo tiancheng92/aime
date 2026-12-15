@@ -5,41 +5,31 @@ import OSLog
 @MainActor
 final class PinyinComposition {
     private let contextLog = Logger(subsystem: "io.github.tiancheng92.inputmethod.aime", category: "ai-context")
-    private var spelling = ""
-    // The confirmed prefix changes only on segment selection, undo or reset.
-    // Marking, layout and AI context all read it several times per key.
-    private var segments: [(text: String, raw: String)] = [] {
-        didSet { converted = segments.lazy.map(\.text).joined() }
-    }
-    private var converted = ""
-    private var rawInput: String {
-        segments.isEmpty ? spelling : segments.lazy.map(\.raw).joined() + spelling
-    }
-    private var caret = 0
-    private var selectingPrefix = false
+    private let preedit = CompositionBridge()
+    private var spelling: String { preedit.spelling }
+    private var converted: String { preedit.converted }
+    private var rawInput: String { preedit.rawInput }
+    private var caret: Int { preedit.caret }
+    private var selectingPrefix: Bool { preedit.selectingPrefix }
     /// The selected text a reconversion replaced. Cancelling the composition puts it back.
     private var reconverting: String?
     /// Longest selection a reconversion accepts, in characters.
     static let reconvertLimit = 32
     /// Runs when the reconvert key finds nothing selected. The input method switches input sources.
     var switchInputSource: () -> Void = {}
-    private var candidateInput: String {
-        guard selectingPrefix else { return spelling }
-        var prefix = spelling.prefix(caret)
-        while prefix.last == "'" { prefix = prefix.dropLast() }
-        return String(prefix)
+    private var presentation = 0
+    private var menu = PinyinEngine.Menu() {
+        didSet { presentation &+= 1 }
     }
-    private var words: [String] = []
-    private var loadedAllCandidates = false
-    private static let initialCandidateLimit = 18
-    private static let fullCandidateLimit = 90
+    /// Read-only view of the complete current menu, including offscreen rows.
+    var words: [String] { menu.words }
     private var page = 0
     private var selectedSlot = 0
     private var expanded = false
     /// In shuangpin `v` is an initial (小鹤 zh), so the full-pinyin V calculator mode is off.
     private var inVMode: Bool {
         // Reading the live scheme checks the settings database. Only V input needs it here.
-        segments.isEmpty && InputExpansions.isVModeInput(spelling) && !engine.scheme.isShuangpin
+        !preedit.hasSegments && InputExpansions.isVModeInput(spelling) && !engine.scheme.isShuangpin
     }
     private var pageWords: ArraySlice<String> {
         expanded ? words[...] : words.dropFirst(page).prefix(engine.candidateSettings.pageSize)
@@ -203,7 +193,7 @@ final class PinyinComposition {
         inputMode = mode
     }
 
-    func handle(_ event: NSEvent, client target: CompositionTarget) -> Bool {
+    func handle(_ event: NSEvent, client target: CompositionTarget, terminalMenuActive: Bool = false) -> Bool {
         // Carbon delivers both edges to the system IME, including in Command-consuming editors.
         if case .trial = target {
             if event.type == .keyUp { return gestureRecognizer.releaseKey(code: event.keyCode) }
@@ -220,7 +210,10 @@ final class PinyinComposition {
             return true
         }
         cancelGestures()
-        englishCounter.finish()
+        // ZLE edits a private buffer while filtering its menu. A delayed
+        // selectedRange query here can block the reply to that same shell.
+        if terminalMenuActive { englishCounter.cancel() }
+        else { englishCounter.finish() }
         if let activeTarget, !target.allowsAssistance || !activeTarget.isSameClient(as: target) {
             reset()
         }
@@ -235,10 +228,9 @@ final class PinyinComposition {
         if spelling.isEmpty, !isLetter(text) || !plainOrShift {
             recentWords.removeAll()
         }
-        if !english, !recording, !actionMenu.isVisible, segments.isEmpty, caret > 0, plainOrShift,
-           InputExpansions.acceptsVModeCharacter(text, currentSpelling: spelling), !engine.scheme.isShuangpin {
-            spelling.insert(contentsOf: text, at: spelling.index(spelling.startIndex, offsetBy: caret))
-            caret += 1
+        if !english, !recording, !actionMenu.isVisible, !preedit.hasSegments, caret > 0, plainOrShift,
+           InputExpansions.acceptsVModeCharacter(text, currentSpelling: spelling), !engine.scheme.isShuangpin,
+           preedit.insert(text) {
             update(target)
             return true
         }
@@ -255,23 +247,22 @@ final class PinyinComposition {
             return true
         }
         if english {
-            if let statistics { englishCounter.expect(event, in: target, statistics: statistics) }
+            if !terminalMenuActive, let statistics { englishCounter.expect(event, in: target, statistics: statistics) }
             return false
         }
         if !aiRound && detail != nil { detail = nil; show(target) }
         if !spelling.isEmpty {
             let key = Int(event.keyCode)
             func moveCaret(left: Bool, byCharacter: Bool) {
-                if left && caret == 0 && undoSegment(target) { return }
-                let position = byCharacter
-                    ? min(spelling.count, max(0, caret + (left ? -1 : 1)))
-                    : engine.syllableCaret(in: spelling, from: caret, movingLeft: left)
-                guard position != caret else { return }
-                clearAssistance(animateDismissal: true)
-                caret = position
-                selectingPrefix = !byCharacter && caret > 0 && caret < spelling.count
-                reloadWords()
-                mark(target)
+                let boundary = byCharacter ? nil : engine.syllableCaret(in: spelling, from: caret, movingLeft: left)
+                switch preedit.move(left: left, boundary: boundary) {
+                case .edit: update(target) // undid the previous segment
+                case .move:
+                    clearAssistance(animateDismissal: true)
+                    reloadWords()
+                    mark(target)
+                default: break
+                }
             }
             if modifiers == .option, key == kVK_LeftArrow || key == kVK_RightArrow {
                 moveCaret(left: key == kVK_LeftArrow, byCharacter: true)
@@ -303,15 +294,22 @@ final class PinyinComposition {
             if aiRound { clearAssistance(); show(target) }
             return false
         }
-        if isLetter(text) || (text == "'" && !spelling.isEmpty) || completesShuangpinPair(text) {
-            if spelling.isEmpty, target.allowsAssistance {
-                compositionOrigin = target.selection.location
-                captureInitialContext(target)
+        if isLetter(text) || (text == "'" && !spelling.isEmpty) || (text == ";" && engine.scheme.usesSemicolon && caret > 0) {
+            if spelling.isEmpty {
+                // anchor() checks focus and secure input before reading the selection.
+                // Only the selection-only path needs its own permission check.
+                if let start = initialAnchor(target) {
+                    initialContext = (target, start)
+                    compositionOrigin = start.selection.location
+                } else if target.allowsAssistance {
+                    compositionOrigin = target.selection.location
+                }
             }
-            spelling.insert(contentsOf: text, at: spelling.index(spelling.startIndex, offsetBy: caret))
-            caret += 1
-            update(target)
-            return true
+            // A semicolon is punctuation unless it completes a shuangpin pair.
+            if preedit.insert(text) {
+                update(target)
+                return true
+            }
         }
         if !spelling.isEmpty {
             if noModifiers, !inVMode, (text == "[" || text == "]"), !words.isEmpty {
@@ -323,14 +321,8 @@ final class PinyinComposition {
                     let word = words[index]
                     let chosen = String(text == "[" ? word.first! : word.last!)
                     if let rest = select(index, in: target) {
-                        if rest.isEmpty {
+                        if preedit.choose(chosen, remainder: rest) == .commit {
                             finish(converted + chosen, target, learning: nil)
-                        } else if spelling.hasSuffix(rest), spelling.count > rest.count {
-                            let consumed = String(spelling.dropLast(rest.count))
-                            segments.append((chosen, consumed))
-                            spelling = rest
-                            caret = rest.count
-                            update(target)
                         } else {
                             update(target)
                         }
@@ -340,14 +332,9 @@ final class PinyinComposition {
             }
             switch event.keyCode {
             case 51, 117:
-                if event.keyCode == 51 && caret == 0 && undoSegment(target) { return true }
-                let at = event.keyCode == 51 ? caret - 1 : caret
-                if (0..<spelling.count).contains(at) {
-                    spelling.remove(at: spelling.index(spelling.startIndex, offsetBy: at))
-                    caret = at
-                    if spelling.isEmpty {
-                        if !undoSegment(target) { finish("", target) }
-                    } else { update(target) }
+                if preedit.delete(backward: event.keyCode == 51) {
+                    if spelling.isEmpty { finish("", target) }
+                    else { update(target) }
                 }
                 return true
             default: break
@@ -368,7 +355,8 @@ final class PinyinComposition {
             var confirmed: String?
             let index = page + selectedSlot
             let learn = !engine.isNonLearning(at: index)
-            if words.indices.contains(index), let remainder = select(index, in: target) {
+            if words.indices.contains(index), let suffix = select(index, in: target),
+               let remainder = preedit.remainderForPunctuation(suffix) {
                 prefix = words[index] + remainder
                 if learn && remainder.isEmpty { confirmed = converted + words[index] }
             }
@@ -379,28 +367,19 @@ final class PinyinComposition {
         return false
     }
 
-    /// 微软/搜狗双拼 put the `ing` final on `;`: after a lone initial key it is a letter, otherwise punctuation.
-    private func completesShuangpinPair(_ text: String) -> Bool {
-        guard text == ";", engine.scheme.usesSemicolon, caret > 0 else { return false }
-        let head = spelling.prefix(caret)
-        let pending = head.reversed().prefix { $0 != "'" }
-        return pending.allSatisfy({ $0.isLowercase || $0 == ";" }) && pending.count % 2 == 1
-    }
-
     private func isLetter(_ text: String) -> Bool {
         guard text.utf8.count == 1, let byte = text.utf8.first else { return false }
         return (65...90).contains(byte) || (97...122).contains(byte)
     }
 
     /// Some IMK clients expose the insertion point only before the first marked text.
-    private func captureInitialContext(_ target: CompositionTarget) {
+    private func initialAnchor(_ target: CompositionTarget) -> InputAnchor? {
         let needsAI = (try? aiSettings.configuration()).map {
             $0.sentenceMode.allowsLocal || ($0.sentenceMode.allowsCloud && $0.isConfigured && ($0.manualEnabled || $0.automaticEnabled))
         } ?? false
-        if needsAI || (engine.currentSettings?.neuralRerankEnabled ?? engine.candidateSettings.neuralRerankEnabled),
-           let start = target.anchor() {
-            initialContext = (target, start)
-        }
+        guard needsAI || (engine.currentSettings?.neuralRerankEnabled ?? engine.candidateSettings.neuralRerankEnabled)
+        else { return nil }
+        return target.anchor()
     }
 
     /// Turns the selected Chinese back into its reading and composes it again; the marked text replaces the
@@ -416,7 +395,7 @@ final class PinyinComposition {
             flash("反查仅支持 \(Self.reconvertLimit) 字以内的中文。", target)
             return true
         }
-        guard let keys = engine.spelling(retyping: text) else {
+        guard let keys = engine.spelling(retyping: text), !keys.isEmpty else {
             flash("没有找到「\(text)」的读音。", target)
             return true
         }
@@ -424,10 +403,12 @@ final class PinyinComposition {
         clearAssistance()
         inputMode = .chinese
         compositionOrigin = range.location
-        captureInitialContext(target)
+        if let start = initialAnchor(target) { initialContext = (target, start) }
+        guard preedit.reconvert(keys) else {
+            flash("没有找到「\(text)」的读音。", target)
+            return true
+        }
         reconverting = text
-        spelling = keys
-        caret = keys.count
         update(target)
         return true
     }
@@ -520,9 +501,12 @@ final class PinyinComposition {
             if let slot = numberedSlot(n) { choose(slot, target) }
         case .nextPage, .previousPage:
             if refreshCandidatesIfChanged(target) { return true }
-            if !expanded, action == .nextPage, !words.isEmpty {
+            if !expanded, action == .nextPage, pageWords.indices.contains(page + selectedSlot) {
+                // The literal spelling can move from the end of a short
+                // list to the last grid row. Keep the user's choice.
+                let selected = words[page + selectedSlot]
                 ensureAllCandidates()
-                selectedSlot += page
+                selectedSlot = words.firstIndex(of: selected) ?? 0
                 page = 0
                 expanded = true
                 show(target)
@@ -552,7 +536,6 @@ final class PinyinComposition {
     private func update(_ target: CompositionTarget) {
         work?.cancel()
         if aiRound { detail = nil; suggestion = nil }
-        selectingPrefix = false
         reloadWords()
         mark(target)
         scheduleSuggestion(target, manual: false, alreadyShown: true)
@@ -562,20 +545,17 @@ final class PinyinComposition {
         expanded = false
         page = 0
         selectedSlot = 0
-        let limit = max(Self.initialCandidateLimit, engine.candidateSettings.pageSize * 2)
         let context = (initialContext?.anchor.before ?? "") + converted
-        words = engine.candidates(for: candidateInput, limit: limit, context: context)
-        loadedAllCandidates = words.count < limit
+        menu = engine.menu(for: preedit.candidateInput, context: context)
         if engine.candidateSettings.predictionEnabled, let resources = engine.offlineResources {
             OfflineInput.prewarm(resources: resources)
         }
     }
 
     private func ensureAllCandidates() {
-        guard !loadedAllCandidates else { return }
+        guard menu.canExpand else { return }
         let context = (initialContext?.anchor.before ?? "") + converted
-        words = engine.candidates(for: candidateInput, limit: Self.fullCandidateLimit, context: context)
-        loadedAllCandidates = true
+        menu = engine.menu(for: preedit.candidateInput, context: context, expanding: true)
     }
 
     private func collapseCandidates(_ target: CompositionTarget) {
@@ -604,11 +584,27 @@ final class PinyinComposition {
     private func moveCandidate(by step: Int, in target: CompositionTarget) {
         if refreshCandidatesIfChanged(target) { return }
         let index = page + selectedSlot + step
-        if index >= words.count { ensureAllCandidates() }
+        let extending = index >= words.count && menu.canExpand
+        if extending {
+            ensureAllCandidates()
+            // Exactly one initial batch is still a new query. Refresh its
+            // callbacks even when the requested next row does not exist.
+            if index >= words.count {
+                let last = max(0, words.count - 1)
+                let size = engine.candidateSettings.pageSize
+                page = last / size * size
+                selectedSlot = last % size
+                show(target)
+                return
+            }
+        }
         guard words.indices.contains(index) else { return }
         if pageWords.indices.contains(index) {
             selectedSlot = index - page
-            panel?.highlight(slot: selectedSlot)
+            // A page may straddle the initial 18-row limit. The panel did
+            // not yet contain the newly loaded slots or their annotations.
+            if extending { show(target) }
+            else { panel?.highlight(slot: selectedSlot) }
         } else {
             let pageSize = engine.candidateSettings.pageSize
             page = index / pageSize * pageSize
@@ -637,24 +633,25 @@ final class PinyinComposition {
 
     private func show(_ target: CompositionTarget) {
         let ticket = version
+        // An IMK placement query can synchronously deliver the next page key.
+        // A page change need not replace the menu or cancel AI work.
+        presentation &+= 1
+        let shown = presentation
         let candidates = pageWords
         candidateTarget = candidates.isEmpty ? nil : target
         guard !candidates.isEmpty || detail != nil || followup != nil else { panel?.dismiss(); return }
         let position = predicting ? anchor?.selection.location ?? 0 : converted.utf16.count + caret
         let known = clientLevel.flatMap { $0.target.isSameClient(as: target) ? $0.level : nil }
         let (rect, level) = target.placement(caret: position, knownLevel: known)
-        guard ticket == version else { return }
+        guard ticket == version, presentation == shown else { return }
         if known == nil { clientLevel = (target, level) }
         if panel == nil { panel = CandidateWindow() }
         let style: CandidateDetailStyle = dictation?.style
             ?? (aiRound && detail != nil ? .aiSuggestion : .plain)
         let annotations: [String?]? = {
             guard !predicting else { return nil }
-            let all = engine.candidateAnnotations
-            guard !all.isEmpty, candidates.startIndex < all.endIndex else { return nil }
-            let end = min(candidates.endIndex, all.endIndex)
-            let slice = all[candidates.startIndex..<end]
-            return slice.contains(where: { $0 != nil }) ? Array(slice) : nil
+            let labels = engine.annotations(for: candidates.indices)
+            return labels.contains(where: { $0 != nil }) ? labels : nil
         }()
         let labels: [String]?
         if predicting { labels = candidates.indices.map { String($0 - candidates.startIndex + 1) } }
@@ -668,7 +665,7 @@ final class PinyinComposition {
         }
         let canToggle = expanded || words.count > engine.candidateSettings.pageSize
         let toggleGrid: (() -> Void)? = canToggle ? { [weak self] in
-            guard let self, let target = self.candidateTarget else { return }
+            guard let self, self.presentation == shown, let target = self.candidateTarget else { return }
             if self.expanded { self.collapseCandidates(target) }
             else { _ = self.perform(.nextPage, target) }
         } : nil
@@ -676,9 +673,11 @@ final class PinyinComposition {
                     labels: labels, annotations: annotations, detailStyle: style,
                     suggestionPending: requestingSuggestion && suggestion == nil, prediction: predicting, correction: correction,
                     expandedColumns: expanded ? engine.candidateSettings.pageSize : nil,
-                    selectedSlot: selectedSlot, onHover: { [weak self] in self?.selectedSlot = $0 },
-                    onToggleGrid: toggleGrid) { [weak self] slot in
-            guard let self else { return }
+                    selectedSlot: selectedSlot, onHover: { [weak self] slot in
+                        guard let self, self.presentation == shown else { return }
+                        self.selectedSlot = slot
+                    }, onToggleGrid: toggleGrid) { [weak self] slot in
+            guard let self, self.presentation == shown else { return }
             if self.predicting {
                 // A click is not an IMK key callback, so the host can answer the focus check at once.
                 if self.words.indices.contains(self.page + slot) { _ = self.acceptPrediction(self.words[self.page + slot], in: target) }
@@ -687,11 +686,7 @@ final class PinyinComposition {
     }
 
     private func select(_ index: Int, in target: CompositionTarget) -> String? {
-        let remaining = target.allowsAssistance ? engine.select(index) : engine.remainder(after: index)
-        guard let remaining, selectingPrefix else { return remaining }
-        let prefix = candidateInput
-        guard prefix.hasSuffix(remaining) else { return nil }
-        return String(spelling.dropFirst(prefix.count - remaining.count).drop(while: { $0 == "'" }))
+        target.allowsAssistance ? engine.select(index) : engine.remainder(after: index)
     }
 
     private func choose(_ slot: Int, _ target: CompositionTarget, defaultCommit: Bool = false) {
@@ -705,29 +700,17 @@ final class PinyinComposition {
         let learn = !engine.isNonLearning(at: index)
         guard pageWords.indices.contains(index), let rest = select(index, in: target) else { return }
         let value = words[index]
-        if rest.isEmpty {
+        switch preedit.choose(value, remainder: rest) {
+        case .commit:
             // A number, click, explicit segment or reconversion is the user's decision, even for slot 1.
-            let reconsider = defaultCommit && index == 0 && !expanded && !selectingPrefix && segments.isEmpty
+            let reconsider = defaultCommit && index == 0 && !expanded && !selectingPrefix && !preedit.hasSegments
                 && reconverting == nil && learn && target.allowsAssistance
             let alternatives = reconsider ? engine.homophones(for: spelling, in: words) : []
             let confirmed = converted + value
             finish(confirmed, target, learning: learn ? confirmed : nil, alternatives: alternatives)
-        } else {
-            guard spelling.hasSuffix(rest), spelling.count > rest.count else { return }
-            let consumed = String(spelling.dropLast(rest.count))
-            segments.append((value, consumed))
-            spelling = rest
-            caret = rest.count
-            update(target)
+        case .edit: update(target)
+        default: break
         }
-    }
-
-    private func undoSegment(_ target: CompositionTarget) -> Bool {
-        guard let last = segments.popLast() else { return false }
-        spelling = last.raw + spelling
-        caret = last.raw.count
-        update(target)
-        return true
     }
 
     private func clearAssistance(keepingCandidatesIn target: CompositionTarget? = nil,
@@ -750,11 +733,10 @@ final class PinyinComposition {
         followup = nil
         if predicting {
             predicting = false
-            words = []
+            menu = PinyinEngine.Menu()
             page = 0
             selectedSlot = 0
             expanded = false
-            loadedAllCandidates = false
         }
         pendingPrediction = nil
         predictionField = nil
@@ -790,11 +772,11 @@ final class PinyinComposition {
         initialContext = nil
         clientLevel = nil
         compositionOrigin = nil
-        selectingPrefix = false
+        preedit.reset()
         expanded = false
-        loadedAllCandidates = false
-        if !segments.isEmpty { segments.removeAll() }
-        spelling = ""; caret = 0; page = 0; words = []
+        selectedSlot = 0
+        page = 0
+        menu = PinyinEngine.Menu()
         reconverting = nil
     }
 
@@ -1050,7 +1032,9 @@ private extension PinyinComposition {
     }
 
     func scheduleLocalSentence(_ target: CompositionTarget) {
-        guard spelling.utf8.count >= 4 else { return }
+        // Short drafts cannot run the decoder. Avoid a synchronous IMK
+        // focus query for each of these keystrokes.
+        guard spelling.utf8.count >= 4, target.allowsAssistance else { return }
         version &+= 1
         let ticket = version
         activeTarget = target
@@ -1140,7 +1124,7 @@ private extension PinyinComposition {
                 let result = await OfflineInput.shared.predictions(resources: resources, context: context,
                                                                    limit: options.predictionCount, habits: habits)
                 guard !Task.isCancelled, self.version == ticket else { return }
-                self.words = result
+                self.menu = PinyinEngine.Menu(result)
             }
             if checkEarlier, self.predictionCaret == nil, self.settings.key(for: .acceptSuggestion)?.chord.isEmpty == false {
                 let correction = await self.checkRecentWords(self.recentWords, at: snapshot, in: target, resources: resources)
@@ -1152,7 +1136,6 @@ private extension PinyinComposition {
             guard !Task.isCancelled, self.version == ticket, self.predicting else { return }
             self.work = nil
             guard valid else { self.clearAssistance(); return }
-            self.loadedAllCandidates = true
             self.selectedSlot = 0
             self.watchPosition(target)
             self.show(target)
@@ -1349,7 +1332,7 @@ private extension PinyinComposition {
             // suggestion. Only a pending indicator or a settings change needs another layout.
             clearAssistance(keepingCandidatesIn: target, alreadyShown: alreadyShown && !requestingSuggestion && detail == nil)
         }
-        guard !spelling.isEmpty, let policy = try? aiSettings.configuration(), target.allowsAssistance else {
+        guard !spelling.isEmpty, let policy = try? aiSettings.configuration() else {
             clearRound()
             return
         }
@@ -1363,7 +1346,7 @@ private extension PinyinComposition {
             return
         }
         let autoEligible = policy.automaticEnabled && engine.maxLocalCandidateLength >= policy.minimumLength
-        guard manual || aiRoundManual || autoEligible else {
+        guard manual || aiRoundManual || autoEligible, target.allowsAssistance else {
             clearRound()
             return
         }

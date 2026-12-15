@@ -1,5 +1,6 @@
+import CAimeCore
+import CryptoKit
 import Foundation
-import SQLite3
 import Synchronization
 
 /// Serialize Core ML decoding across clients. A cancelled keystroke waiting for the model costs no inference.
@@ -7,7 +8,7 @@ actor OfflineInput {
     static let shared = OfflineInput()
 
     /// Common Wanxiang words with their weights. Used only to demote rare or invented predictions.
-    private var words: (path: String, db: OpaquePointer?, lookup: OpaquePointer?)?
+    private var words: (root: URL, table: PredictionWeights?)?
 
     private static let warming = Atomic<Bool>(false)
 
@@ -19,8 +20,13 @@ actor OfflineInput {
     }
 
     func warmUp(resources: URL) {
-        _ = ZhiyiDecoder.shared(resources: resources)?.predict(context: "今天", limit: 1)
-        _ = weight(of: "今天", resources: resources)
+        if let decoder = ZhiyiDecoder.shared(resources: resources) {
+            _ = decoder.predict(context: "今天", limit: 1)
+            // Warming at model load is too early. Keep this on the offline
+            // actor, after the decoder's first prediction and off the key path.
+            if !Task.isCancelled { NeuralReranker.shared(resources: resources)?.prewarmLongerContext() }
+        }
+        _ = table(in: resources)?.lookup(["今天"])
     }
 
     func sentence(resources: URL, context: String, parts: [(text: String, literal: Bool)],
@@ -51,8 +57,7 @@ actor OfflineInput {
         // scoreRaw normally truncates long candidates. Here that could drop the evidence from
         // just one phrase and bias the comparison, so skip the entire group instead.
         guard !Task.isCancelled,
-              phrases.allSatisfy({ model.tokenizer.encodeCandidate($0).count <= model.tokenizer.maxCandidateTokens }),
-              let scores = model.scoreRaw(context: "", unitSlots: [], candidates: phrases),
+              let scores = model.scoreRaw(context: "", unitSlots: [], candidates: phrases, requireCompleteCandidates: true),
               let best = scores.indices.max(by: { scores[$0] < scores[$1] }), best != 0 else { return nil }
 
         // Require both a clear winner and a substantial gain over the *same* choice without
@@ -76,10 +81,14 @@ actor OfflineInput {
 
     /// Next words after `context`. `habits` are the user's own learned next words, offered first.
     func predictions(resources: URL, context: String, limit: Int, habits: [String] = []) -> [String] {
-        guard !Task.isCancelled, limit > 0, let model = ZhiyiDecoder.shared(resources: resources) else { return [] }
+        guard !Task.isCancelled, (1...((Int.max - 8) / 2)).contains(limit),
+              let model = ZhiyiDecoder.shared(resources: resources) else { return [] }
         // Over-generate: junk, near-duplicates and words already on screen are removed below.
         let scored = model.scoredPredictions(context: context, limit: limit * 2 + 8)
-        let ranked = Self.rank(scored, weight: { self.weight(of: $0, resources: resources) })
+        guard !Task.isCancelled else { return [] }
+        let weights = table(in: resources)?.lookup(scored.map(\.text))
+        let ranked = Self.rank(scored, weights: weights)
+        guard !Task.isCancelled else { return [] }
         return Self.merge(ranked: ranked, habits: habits, recent: context.suffix(6), limit: limit)
     }
 
@@ -93,10 +102,13 @@ actor OfflineInput {
     /// Dictionary words keep the model's order; rare (weight under 2000) and unknown words lose up to a few nats.
     /// Common words get no bonus, so generic words such as 可以 or 我们 are not pushed further up.
     /// Weak words are dropped, so a large prediction count is a limit and the list is not padded to reach it.
-    static func rank(_ scored: [(text: String, score: Float)], weight: (String) -> Int?) -> [String] {
+    static func rank(_ scored: [(text: String, score: Float)], weights: [UInt32]?) -> [String] {
+        precondition(weights == nil || weights?.count == scored.count)
         var ranked = [(text: String, score: Float)]()
-        for item in scored where !isJunk(item.text) {
-            ranked.append((item.text, item.score + 1.5 * quality(weight(item.text), length: item.text.count)))
+        for (i, item) in scored.enumerated() where !isJunk(item.text) {
+            // An unavailable table leaves model scores intact. Zero is an unknown word.
+            let weight = weights?[i] ?? 2000
+            ranked.append((item.text, item.score + 1.5 * quality(weight == 0 ? nil : Int(weight), length: item.text.count)))
         }
         ranked.sort { $0.score == $1.score ? $0.text < $1.text : $0.score > $1.score }
         guard let best = ranked.first?.score else { return [] }
@@ -141,24 +153,42 @@ actor OfflineInput {
         return result
     }
 
-    private func weight(of word: String, resources: URL) -> Int? {
-        let path = resources.appendingPathComponent("prediction-words.sqlite3").path
-        if words?.path != path {
-            if let words { sqlite3_finalize(words.lookup); sqlite3_close(words.db) }
-            var db: OpaquePointer?, lookup: OpaquePointer?
-            if sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) != SQLITE_OK
-                || sqlite3_prepare_v2(db, "SELECT weight FROM words WHERE term=?", -1, &lookup, nil) != SQLITE_OK {
-                sqlite3_finalize(lookup)
-                sqlite3_close(db)
-                db = nil
-                lookup = nil
-            }
-            words = (path, db, lookup)
+    private func table(in resources: URL) -> PredictionWeights? {
+        if words?.root != resources {
+            words = (resources, PredictionWeights(resources: resources))
         }
-        // Without the table every word ranks as the model scored it.
-        guard let lookup = words?.lookup else { return 2000 }
-        defer { sqlite3_reset(lookup) }
-        sqlite3_bind_text(lookup, 1, word, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-        return sqlite3_step(lookup) == SQLITE_ROW ? Int(sqlite3_column_int64(lookup, 0)) : nil
+        return words?.table
+    }
+}
+
+/// Owned by the decoder actor. No pointers to the signed resource escape a call.
+struct PredictionWeights {
+    private let data: Data
+
+    init?(resources: URL) {
+        let url = resources.appendingPathComponent("prediction-words.bin")
+        guard let file = try? Data(contentsOf: url, options: .mappedIfSafe), file.count > 32,
+              file.starts(with: "AIMEPRD1".utf8),
+              SHA256.hash(data: file.dropLast(32)).elementsEqual(file.suffix(32)) else { return nil }
+        data = file
+    }
+
+    func lookup(_ words: [String]) -> [UInt32]? {
+        if words.isEmpty { return [] }
+        guard words.count <= Int32.max else { return nil }
+        var bytes = [UInt8](), ends = [UInt32]()
+        bytes.reserveCapacity(words.count * 9)
+        ends.reserveCapacity(words.count)
+        for word in words {
+            guard word.utf8.count <= Int(UInt32.max) - bytes.count else { return nil }
+            bytes.append(contentsOf: word.utf8)
+            ends.append(UInt32(bytes.count))
+        }
+        var weights = [UInt32](repeating: 0, count: words.count)
+        let count = data.withUnsafeBytes { buffer in
+            aime_prediction_weights(buffer.bindMemory(to: UInt8.self).baseAddress, buffer.count - 32,
+                                    bytes, bytes.count, ends, ends.count, &weights)
+        }
+        return count == words.count ? weights : nil
     }
 }

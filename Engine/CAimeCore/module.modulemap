@@ -1,0 +1,4 @@
+module CAimeCore [system] {
+  header "aime_core.h"
+  export *
+}

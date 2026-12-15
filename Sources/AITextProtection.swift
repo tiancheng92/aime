@@ -32,7 +32,9 @@ final class AITextProtection: Sendable {
     private static let fencedCode = try! NSRegularExpression(pattern: #"(?ms)^[ \t]{0,3}(`{3,}|~{3,})[^\r\n]*\R.*?(?:^[ \t]{0,3}\1[ \t]*(?=\r?$)|\z)"#)
     private static let inlineCode = try! NSRegularExpression(pattern: #"(`+)[^`\r\n]+?\1"#)
     private static let url = try! NSRegularExpression(pattern: #"(?i)(?<![A-Za-z0-9_])(?:https?|ftps?|sftp|ssh|postgres(?:ql)?|mysql|redis(?:s)?|mongodb(?:\+srv)?)://[^\s<>`"'，。！？；：、（）【】《》「」]+"#)
-    private static let email = try! NSRegularExpression(pattern: #"(?i)[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}"#)
+    // All starts in the same local-part run lead to the same '@'. Retry only at
+    // its beginning or immediately after the previous nonoverlapping match.
+    private static let email = try! NSRegularExpression(pattern: #"(?i)(?:\G|(?<![A-Z0-9._%+-]))[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}"#)
     private static let quotedPath = try! NSRegularExpression(pattern: #"(?:"(?:[A-Za-z]:[\\/]|\\\\|~?/|\.\.?/)[^"\r\n]*"|'(?:[A-Za-z]:[\\/]|\\\\|~?/|\.\.?/)[^'\r\n]*')"#)
     // A bare leading "/" is also Chinese "or" (是/否, 前端/后端, qianduan/houduan): it only starts a path
     // when followed by ASCII, and right after a word it needs a second segment (打开/Users/test).

@@ -147,8 +147,8 @@ private func checkPricing() throws {
     let peak = "2026-12-07T09:00:00+08:00"
     func read(_ endpoint: AIEndpoint, _ fields: [String: Any], _ time: String = "2026-12-07T09:00:00+08:00",
               tier: String = "default") throws -> AIResponseUsage {
-        let data = try JSONSerialization.data(withJSONObject: ["usage": fields, "service_tier": tier])
-        return AIResponseUsage(data, endpoint: endpoint, at: ISO8601DateFormatter().date(from: time)!)!
+        let reply: [String: Any] = ["usage": fields, "service_tier": tier]
+        return AIResponseUsage(reply, endpoint: endpoint, at: ISO8601DateFormatter().date(from: time)!)!
     }
     for (time, expected) in [(peak, 0.00118), ("2026-12-07T12:00:00+08:00", 0.00059),
                              ("2026-12-06T10:00:00+08:00", 0.00059), ("2027-02-08T09:30:00+08:00", 0.00059)] {
@@ -309,6 +309,13 @@ private func checkPersonalConversion(_ service: AIService, settings: AISettings)
     let lexicon = try PinyinLexicon(url: settings.databaseURL, domainDatabaseURL: resources.appendingPathComponent("domain-lexicons.sqlite3"))
     try lexicon.setLearningThreshold(3)
     let input = AITextCandidate(segments: [.init(source: "devflow", text: "Dev Flow")])
+    let repeatedWords = Array(repeating: AITextSegment(source: "shijie", text: "世界"), count: 64)
+    let regions = AITextCandidate(segments: [.init(source: "🔈", text: "🔈", isProtected: true)] + repeatedWords + input.segments)
+    let body = String(repeating: "世界", count: 63)
+    precondition(regions.correction(in: "🔈" + body + "时节Dev Flow")?.form == "时节")
+    precondition(regions.correction(in: "🔈" + body + "世界DevFlow")?.form == "DevFlow")
+    precondition(regions.correction(in: "🔈" + body + "时节DevFlow") == nil)
+    precondition(regions.correction(in: "🔈" + body + "时代Dev Flow") == nil)
     for _ in 0..<2 { try lexicon.recordAICorrection(candidate: input, edited: "DevFlow") }
     var hints = try lexicon.conversionHints(for: "devflow", isEnglish: { _ in false })
     precondition(hints.automatic.isEmpty)
@@ -610,6 +617,19 @@ private func checkCustomActions(_ service: AIService, directory: URL) async thro
 private func checkProtectionLeniency() throws {
     let prose = "做 A/B 测试和 CI/CD，完成 1/2，24/7 在线，I/O 慢；我的 iPhone、iPad 和 macOS、iOS 都用 iCloud；password: 请联系管理员"
     let plain = try AITextProtection(fields: [prose])
+    let run = String(repeating: "a", count: 4096)
+    for (message, count) in [(run, 0), (run + "，name+tag@test.dev", 1),
+                             (run + "@test.dev", 1), ("a@b.co1z@c.dev", 2)] {
+        let masked = plain.mask(message)
+        precondition(!masked.contains("@") && plain.markerCount(in: masked) == count)
+        precondition(plain.restoringMarkers(in: masked) == message)
+    }
+    let pieces = ["联系 alice+", "support@", "example.test 了解详情"]
+    let split = try AITextProtection(fields: pieces, adjacent: pieces)
+    for piece in pieces {
+        let masked = split.mask(piece)
+        precondition(split.markerCount(in: masked) == 1 && split.restoringMarkers(in: masked) == piece)
+    }
     precondition(plain.mask(prose) == prose, "斜杠短语、产品名和中文说明不应被当成代码或凭据：\(plain.mask(prose))")
     // Credentials may hold non-ASCII letters; identifiers that merely start like a product name are still code.
     for (value, hidden) in [("secret=café2024", "café2024"), ("password=Pässwörd9", "Pässwörd9")] {
@@ -675,7 +695,8 @@ private func checkRetries(settings: AISettings, session: URLSession) async throw
     do { _ = try await service.polish("持续故障放弃"); preconditionFailure("持续 5xx 应失败") } catch is AIError {}
     precondition(MockAI.callCount == start + 3, "重试次数应有上限")
     MockAI.queuedStatuses = []
-    for (status, after, calls) in [(401, nil, 1), (429, "60", 1), (429, "0", 2)] as [(Int, String?, Int)] {
+    for (status, after, calls) in [(401, nil, 1), (429, "60", 1), (429, "1e100", 1),
+                                   (429, "1e500", 1), (429, "0", 2)] as [(Int, String?, Int)] {
         start = MockAI.callCount
         MockAI.queuedStatuses = [status]
         MockAI.retryAfter = after
@@ -1088,12 +1109,19 @@ private enum AICheck {
             var next = current
             next.compatible = AIEndpoint(baseURL: "https://generic.invalid/v1", model: "empty-json")
             try settings.save(next, replacing: current, keys: [.compatible: ""])
+            let stats = UsageStatistics(databaseURL: settings.databaseURL)
+            let before = try stats.days()[0]
             MockAI.emptyJSONReplies = 1
-            defer { MockAI.emptyJSONReplies = 0 }
+            MockAI.usage = ["prompt_tokens": 13, "completion_tokens": 0]
+            defer { MockAI.emptyJSONReplies = 0; MockAI.usage = nil }
             let calls = MockAI.callCount
             let converted = try await service.convert(spelling: spelling, before: "", after: "", candidates: candidates)
             precondition(converted == "而且还需要添加智能纠错" && MockAI.callCount == calls + 2 && !MockAI.jsonMode && MockAI.temperature == 0,
                          "JSON 模式返回空内容时应改用普通模式重试")
+            let after = try stats.days()[0]
+            precondition(after.requests == before.requests + 2 && after.inputTokens == before.inputTokens + 26,
+                         "JSON 空回复与降级重试上报的用量都应计入统计")
+            MockAI.usage = nil
             MockAI.reply = "这是解释。"
             _ = try await service.explain("LGTM", before: "", after: "")
             precondition(MockAI.parameter("response_format") == nil && MockAI.temperature == 0.2, "纯文本回复不应启用 JSON 模式")

@@ -21,7 +21,9 @@ Tone diacritics are normalized to toneless ASCII pinyin (preserving ü as v
 for lü/nü and mapping interjections n/ng/m to en/eng/me) and duplicate
 same-reading entries are merged by summing weights. The offline spelling
 correction index (typo-words.tsv) and the next-word ranking table
-(prediction-words.sqlite3) are frequency-filtered subsets of jichu.
+(prediction-words.sqlite3 and its packed index prediction-words.bin) are
+frequency-filtered subsets of jichu. The packed reading index (pinyin-readings.bin)
+is derived from the same readings as pinyin-readings.sqlite3.
 
 The radical_pinyin lookup schema/dictionary, emoji lookup table, and melt_eng
 English dictionary come from iDvel and the rime-ice contributors at revision

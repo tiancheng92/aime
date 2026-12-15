@@ -2,6 +2,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 app=${1:?Usage: prepare-engine.sh path/to/app}
+source "$root/Engine/lexicon-sources.conf"
 cache="$root/.build/engine"
 frameworks="$app/Contents/Frameworks"
 data="$app/Contents/Resources/Rime"
@@ -20,22 +21,20 @@ fetch() {
 }
 fetch librime.tar.bz2 https://github.com/rime/librime/releases/download/1.18.0/rime-1.18.0-macOS-universal.tar.bz2 e82c4986b4efae96887d25097cbf712b6f47ab1cb27a36d4222dff9ff597568e
 fetch Squirrel.pkg https://github.com/rime/squirrel/releases/download/1.1.2/Squirrel-1.1.2.pkg 614746013212937623d5bbab9901e9c43d1ec937aa32307d6b6092a05e308287
-fetch wanxiang-lts-zh-hans.gram https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/wanxiang-lts-zh-hans.gram 9dee9f9135e46dd953cfd4d233d566d839f2447738503d6047211b2313ef8bf6
-wanxiang_version=v18.2.4
-fetch "wanxiang-base-$wanxiang_version.zip" "https://github.com/amzxyz/rime-wanxiang/releases/download/$wanxiang_version/rime-wanxiang-base.zip" a62c2c580d343c679a0871c841fe7febae2caa612cdebe8efb553afe0dd0058d
-ice_revision=fbcc4a40e88062ec5924df7b302dc4c0e9f45359
+fetch wanxiang-lts-zh-hans.gram "$wanxiang_gram_url" "$wanxiang_gram_sha256"
+fetch "wanxiang-base-$wanxiang_version.zip" "$wanxiang_base_url" "$wanxiang_base_sha256"
 ice_file() {
     local relative=$1 digest=$2 filename=${1##*/}
-    fetch "ice-$ice_revision-$filename" "https://raw.githubusercontent.com/iDvel/rime-ice/$ice_revision/$relative" "$digest"
+    fetch "ice-$ice_revision-$filename" "$ice_url/$relative" "$digest"
     cp "$cache/ice-$ice_revision-$filename" "$data/$relative"
 }
-ice_file opencc/emoji.txt 09e29b83ad367ea273e9ab438e572a7621649d93b36924ead28852762d2898b1
-ice_file melt_eng.schema.yaml 81d01938e2c06c6b8c1cef15fee21955e3d6878cfa78e46545fffc3f51769829
-ice_file melt_eng.dict.yaml e23bd4ea294d5e04e7b50fbd160fb253e489f44f28c2b8911af276d96db04973
-ice_file en_dicts/en_ext.dict.yaml 67151f461391047171c18541673f0cc2d10b52b9860e489d7ddd75a1b11354ad
-ice_file en_dicts/en.dict.yaml 1049164da983c1c5a933d6401df9a8e5f8a378b0c67b102e0f75f0a65226ec44
-ice_file radical_pinyin.schema.yaml e5e0c5740a0114fb560870d95ff1efffd0a3951496268b98c9e8a43fdc52b240
-ice_file radical_pinyin.dict.yaml 298bb907aff1d17fdc34e097f35dcfd3547e8a28d2640fa2c87340ce7e2ce058
+ice_file opencc/emoji.txt "$ice_emoji_sha256"
+ice_file melt_eng.schema.yaml "$ice_melt_eng_schema_sha256"
+ice_file melt_eng.dict.yaml "$ice_melt_eng_dict_sha256"
+ice_file en_dicts/en_ext.dict.yaml "$ice_en_ext_dict_sha256"
+ice_file en_dicts/en.dict.yaml "$ice_en_dict_sha256"
+ice_file radical_pinyin.schema.yaml "$ice_radical_pinyin_schema_sha256"
+ice_file radical_pinyin.dict.yaml "$ice_radical_pinyin_dict_sha256"
 if [[ ! -d "$cache/lib-1.18.0" ]]; then
     work=$(mktemp -d "$cache/lib-XXXXXXXX")
     tar xjf "$cache/librime.tar.bz2" -C "$work"
@@ -114,8 +113,11 @@ if [[ ! -s "$word_index" ]]; then
     mv "$lookup/words.sqlite3" "$word_index"
 fi
 cp "$word_index" "$data/system-words.sqlite3"
-# Shared tables and source schemas determine which user-compiled fuzzy prisms are reusable.
-(cd "$data" && shasum -a 256 ai_pinyin_wanxiang.*.yaml ai_shuangpin_*.schema.yaml shuangpin-*.algebra cn_dicts/*.dict.yaml build/ai_pinyin_wanxiang.table.bin build/ai_pinyin_wanxiang.prism.bin wanxiang-lts-zh-hans.gram) \
+# Hash the inputs to the prism, not its embedded build timestamp. Unchanged
+# dictionaries retain their IDs while edits to inherited Rime presets invalidate them.
+(cd "$data" && shasum -a 256 ai_pinyin_wanxiang.*.yaml ai_shuangpin_*.schema.yaml shuangpin-*.algebra \
+    cn_dicts/*.dict.yaml build/ai_pinyin_wanxiang.table.bin wanxiang-lts-zh-hans.gram \
+    default.yaml default.custom.yaml key_bindings.yaml punctuation.yaml symbols.yaml ../../Frameworks/librime.1.dylib) \
     | shasum -a 256 | cut -c1-20 >"$data/fuzzy-version-wanxiang"
 # Bundle Zhiyi zhen-feather-1206 CoreML reranker and decoder (Apache-2.0, runs on Apple Silicon ANE/GPU).
 zhiyi_commit=0a1b1200a56e4ebc59923966e697fe14b5658725

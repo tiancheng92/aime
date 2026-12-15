@@ -393,6 +393,8 @@ codex mcp add aime -- "$HOME/Library/Input Methods/AIME.app/Contents/MacOS/AIME"
 
 万象 Base `v18.2.4` 和万象 LTS 生成候选，知意 `zhen-feather-1206` 结合光标前文调整顺序。例如，在「请检查数学」后输入 `gongshi`，首选是「公式」，换成「请核对学校」后，首选是「公示」。这项功能默认开启，可在「设置 → 拼音 → 上下文神经重排」中关闭。
 
+输入法启动后会在后台加载知意模型。模型就绪前，首屏候选沿用词库排序，错拼候选仍可选，暂时不根据上文提升排名。模型加载完成后，已显示的候选及其数字键位置保持不变。展开当前列表仍沿用首屏的重排状态，再输入或退格时才使用已就绪的模型。
+
 <table>
   <tr>
     <td width="50%" align="center">
@@ -448,7 +450,7 @@ flowchart TD
     subgraph GEN["1. 多路离线候选生成"]
         G1["个人词库内存索引 PersonalWordIndex<br/>精确和模糊匹配、长句前缀组合<br/>前缀补全、简拼与句中补全"]
         G2["54 组专业领域词库 domain-lexicons.sqlite3<br/>含中英混合术语（如 HTTP状态码 / Wi-Fi密码）"]
-        G3["librime 1.18 + 万象词库 v18.2.4 (173 万词条)<br/>+ 万象 LTS 语法模型 (librime-octagram)<br/>+ 按键换位纠错和动态编译模糊音 prism"]
+        G3["librime 1.18 + 万象词库 v18.2.4 (173 万词条)<br/>+ 万象 LTS 语法模型 (librime-octagram)<br/>+ 按键换位纠错和预编译模糊音 prism"]
         G4["melt_eng 英文词库<br/>英文前缀补全与大小写保留"]
     end
 
@@ -456,7 +458,7 @@ flowchart TD
     G1 & G2 & G3 & G4 --> M["候选去重与分层合并<br/>保留各自来源标记与 Rime 原始索引"]
 
     M --> R{"2. 是否启用知意 Core ML 重排<br/>applyNeuralRerank()"}
-    R -->|关闭、含大写字母、无上文短拼或候选不足| K["保留原有候选顺序"]
+    R -->|关闭、模型加载中、含大写字母、无上文短拼或候选不足| K["保留原有候选顺序"]
     R -->|至少 2 个符合条件的候选| N["知意 Feather 1206 · Core ML<br/>32k Unigram 分词 → PQ16 查表<br/>8 层 ModernBERT 为最多 12 个候选打分"]
     N -->|推理失败或分数无效| K
     N -->|推理成功| F["结合模型分数与万象原始排名<br/>只调整符合条件的 Rime 候选"]
@@ -697,7 +699,8 @@ test -r "$HOME/Library/Input Methods/AIME.app/Contents/Resources/aime-focus.fish
 ### 登录和解锁后选用 AIME
 
 - 在「设置 → 通用」开启「登录后自动选用 AIME」。内置 `SMAppService` 登录项通过 `--select-at-login` 在登录后选用 AIME。
-- 如果**锁屏或休眠**前正在用 AIME，解锁后系统切到 ABC，AIME 会等桌面和键盘焦点就绪后尝试恢复。解锁后手动选过输入源时会保留你的选择。
+- 如果**锁屏或休眠**前正在用 AIME，解锁后 AIME 最多等待 2 分钟。安全输入结束、前台应用获得键盘焦点且 AIME 可用后，才会尝试从 ABC 恢复，或重新连接已选中的 AIME。期间切换应用会加快检查。
+- 锁屏前使用其他输入源时，AIME 不会主动切换。解锁后检测到你手动换了输入源、AIME 已收到按键或再次锁屏，都会停止本轮恢复。安全输入期间系统可能临时切到 ABC，这时 AIME 只等待。
 - AIME 激活且绑定了 `中/英` 手势时，`CapsLockMapping` 会按键盘设备临时将 Caps Lock 映射为 `F20`。切出 AIME 或正常退出时尝试恢复原映射。若手势与系统冲突，可在「系统设置 → 键盘 → 文本输入 → 编辑」关闭「使用中/英键切换上次使用的拉丁输入法」。
 
 <details>
@@ -709,7 +712,9 @@ test -r "$HOME/Library/Input Methods/AIME.app/Contents/Resources/aime-focus.fish
 
 `CPSGetKeyFocusProcess` 用于判断实际接收键盘事件的进程，兼顾浮窗等 `LSUIElement` 应用。
 
-`UnlockInputSourceMonitor` 监听 `com.apple.screenIsLocked` 与 `com.apple.screenIsUnlocked`。避开 `loginwindow` 和安全输入后，`FocusedInputSourceSelection` 通过目标应用的 TSM 通道（`com.apple.tsm.portname`）尝试恢复输入源，必要时回退到 `TISSelectInputSource`。
+`UnlockInputSourceMonitor` 监听锁屏、解锁、输入源变更和应用激活通知。首次请求前，解锁后 3 秒内每 100 毫秒检查一次，随后每 500 毫秒检查一次。等待焦点和输入源就绪不消耗尝试次数。每轮最多尝试 3 次，前一次请求完成后才会重试。
+
+`FocusedInputSourceSelection` 通过前台应用的 TSM 通道（`com.apple.tsm.portname`）恢复输入源。仅当请求失败、同一应用仍持有键盘焦点、系统仍选中 ABC 且未处于安全输入时，才会回退到 `TISSelectInputSource`。请求返回后还会核对当前输入源。
 
 </details>
 
@@ -788,7 +793,17 @@ test -r "$HOME/Library/Input Methods/AIME.app/Contents/Resources/aime-focus.fish
 
 ## 六、构建、测试与安装
 
-需要 Apple Silicon Mac、macOS 27 或更高版本、Xcode（提供 `coremlc`）、Command Line Tools 和 [uv](https://docs.astral.sh/uv/)。在项目根目录运行以下命令。首次构建需要联网下载词库、模型和转换依赖。
+需要 Apple Silicon Mac、macOS 27 或更高版本、Xcode（提供 `coremlc`）、Command Line Tools、[uv](https://docs.astral.sh/uv/) 和支持 Rust 2024 Edition 的 Cargo 工具链（目标为 `aarch64-apple-darwin`）。Rust 核心静态链接到应用，安装成品无需 Rust 环境。首次构建需要联网下载词库、模型和转换依赖。
+
+在仓库根目录运行一条命令，即可按当前配置构建、签名并安装或升级 AIME。
+
+```sh
+./scripts/install.sh --build
+```
+
+静态词库和四种键盘的 **8,188 份模糊音方案**在构建时生成。首次使用某个组合时，Rime 直接读取包内文件。个人词库和动态词频仍可即时更新。更新内置词库请看[词库维护说明](Engine/Lexicons.md)，实测数据见[词库和模糊音性能对照](Tests/Performance/CompiledLexicons.md)。
+
+也可以分开执行构建、测试和安装。
 
 ```sh
 # 下载并校验资源，构建并签名 dist/AIME.app
@@ -800,6 +815,10 @@ test -r "$HOME/Library/Input Methods/AIME.app/Contents/Resources/aime-focus.fish
 # 安装或升级到 ~/Library/Input Methods/AIME.app
 ./scripts/install.sh
 ```
+
+AIME 使用 [Rust 输入引擎和 Swift macOS 宿主](Engine/InputEngine.md)。Rust 保存拼写、光标、分段选词和撤销状态，批量筛选 Rime 候选，合并个人词、专业词、混排、日期与 Emoji。拼音匹配、双拼解码、注音、个人词索引和尾词检索、知意分词与搜索、预测词频和终端补全也使用 Rust。读音与预测词频在构建时预编译。
+
+Swift 处理输入法事件与界面，管理 Rime 会话、词源查询、Core ML 调度、学习和词库写入。普通列表展开时可接着首屏读取。候选重排和可见区注音共用 Rime 余码，选词前再核对当前会话。模型在后台加载，已显示的候选顺序保持不变。终端只在需要显示或补入时解码菜单项。详见[核心回归和性能测试](Tests/Performance/README.md)及[批量调用对照](Tests/Performance/Batch.md)。
 
 首次构建时，`uv` 创建独立的 Python 3.12 环境。[模型转换脚本](scripts/convert-zhiyi-coreml.py) 使用上游 13 组选词样例校验 PyTorch 与 Core ML 的首选和分数，同时检查解码器的记忆投影、输出概率及注意力缓存。依赖安装中断时，可重新运行 `./scripts/build.sh`。后续构建会复用命中缓存的模型。
 
@@ -813,13 +832,19 @@ xcrun swift scripts/install.swift --status
 grep -m 1 'zhen-feather-' "$HOME/Library/Input Methods/AIME.app/Contents/Resources/Licenses/Sources.txt"
 ```
 
-首次安装时，脚本会尝试注册并启用输入源。根据 `--status` 的结果选择下一步。
+首次安装时，脚本会尝试注册并启用输入源。如果已安装的 AIME 从输入法菜单消失，或主输入模式无法选择，可以单独修复。
+
+```sh
+./scripts/install.sh --repair-source
+```
+
+修复命令只校验当前用户已安装的 AIME 签名，按需重新注册并启用输入源，再确认主输入模式可选。它不会安装 `dist` 中的构建、重启输入法或主动切换当前输入源。如果修复后仍有问题，根据 `--status` 的结果选择下一步。
 
 | 输入源状态 | 下一步 |
 | :--- | :--- |
 | 已启用 | 从输入法菜单选中 AIME 即可使用。 |
-| 已识别但未启用 | 在「系统设置 → 键盘 → 文本输入 → 编辑 → ＋」添加 AIME，再运行 `./scripts/install.sh`。 |
-| 尚未识别或只识别了部分输入源 | 注销并重新登录 macOS，在键盘设置中检查并按需添加 AIME，再运行 `./scripts/install.sh`。 |
+| 已识别但未启用 | 在「系统设置 → 键盘 → 文本输入 → 编辑 → ＋」添加 AIME，再运行 `./scripts/install.sh --repair-source`。 |
+| 尚未识别或只识别了部分输入源 | 注销并重新登录 macOS，在键盘设置中检查并按需添加 AIME，再运行 `./scripts/install.sh --repair-source`。 |
 
 **覆盖升级**会保留设置和个人词库。如果升级前选中了 AIME，完成后会重新选中。重复安装相同构建时无需重启输入法。升级失败时，脚本会尝试恢复旧版及原输入源状态。
 
@@ -859,7 +884,7 @@ grep -m 1 'zhen-feather-' "$HOME/Library/Input Methods/AIME.app/Contents/Resourc
 ### 本机数据
 
 - 输入设置、个人词库、预测习惯、AI 纠错记忆与每日统计存放于 `~/Library/Application Support/AIME/settings.sqlite3`。
-- Rime 动态词频和模糊音缓存存放于 `~/Library/Application Support/AIME/Rime/`。
+- Rime 动态词频、旧版或回退生成的模糊音缓存存放于 `~/Library/Application Support/AIME/Rime/`。
 - 候选框主题保存在本机的 `UserDefaults` 中。
 
 ---

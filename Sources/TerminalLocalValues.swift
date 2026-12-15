@@ -9,6 +9,29 @@ enum TerminalLocalValues {
     private static let fileLimit = 256 * 1024
     private static let itemLimit = 512
 
+    // Skip dependencies and other unrelated manifest sections. A single
+    // non-string script must not suppress valid siblings.
+    private struct Manifest: Decodable {
+        private enum Field: CodingKey { case scripts }
+        private struct Name: CodingKey {
+            let stringValue: String
+            var intValue: Int? { nil }
+            init(stringValue: String) { self.stringValue = stringValue }
+            init?(intValue: Int) { nil }
+        }
+
+        let scripts: [String]
+
+        init(from decoder: Decoder) throws {
+            let root = try decoder.container(keyedBy: Field.self)
+            let values = try root.nestedContainer(keyedBy: Name.self, forKey: .scripts)
+            scripts = values.allKeys.compactMap { name in
+                guard validName(name.stringValue), (try? values.decode(String.self, forKey: name)) != nil else { return nil }
+                return name.stringValue
+            }
+        }
+    }
+
     static func load(_ source: TerminalCompletionRules.Source, directory: String, pid: pid_t) -> Values {
         var info = proc_vnodepathinfo()
         let size = Int32(MemoryLayout.size(ofValue: info))
@@ -43,12 +66,8 @@ enum TerminalLocalValues {
             return source == .directories ? Values(directories: names) : Values(paths: names)
         case .scripts:
             guard let data = readFile("package.json", in: fd, device: status.st_dev),
-                  let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let scripts = manifest["scripts"] as? [String: Any] else { return Values() }
-            let names = scripts.compactMap { key, value in
-                value is String && validName(key) ? key : nil
-            }
-            return Values(scripts: Array(names.sorted().prefix(itemLimit)))
+                  let manifest = try? JSONDecoder().decode(Manifest.self, from: data) else { return Values() }
+            return Values(scripts: Array(manifest.scripts.sorted().prefix(itemLimit)))
         case .branches:
             return Values(branches: branches(in: fd, device: status.st_dev))
         }
@@ -140,16 +159,23 @@ enum TerminalLocalValues {
         }
         scan("refs/heads", prefix: "", depth: 0)
         if names.count < itemLimit, let data = readFile("packed-refs", in: git, device: device),
-           let packed = String(data: data, encoding: .utf8) {
-            for line in packed.split(separator: "\n") {
-                if names.count >= itemLimit { break }
-                guard let space = line.firstIndex(of: " "), [40, 64].contains(line[..<space].utf8.count),
-                      line[..<space].allSatisfy(\.isHexDigit) else { continue }
-                let ref = line[line.index(after: space)...]
-                let marker = "refs/heads/"
-                guard ref.hasPrefix(marker) else { continue }
-                let name = String(ref.dropFirst(marker.count))
-                if validName(name) { names.insert(name) }
+           var packed = String(data: data, encoding: .utf8) {
+            // Keep whole-file UTF-8 validation, but skip tags, remotes and peeled
+            // refs before checking object IDs. Stop scanning at the shared limit.
+            packed.withUTF8 { bytes in
+                let marker = " refs/heads/".utf8
+                var rest = bytes[...]
+                while !rest.isEmpty && names.count < itemLimit {
+                    let end = rest.firstIndex(of: 10) ?? rest.endIndex
+                    let line = rest[..<end]
+                    rest = rest[end...].dropFirst()
+                    guard let space = line.firstIndex(of: 32), line[space...].starts(with: marker) else { continue }
+                    let id = line[..<space]
+                    guard id.count == 40 || id.count == 64,
+                          id.allSatisfy({ (48...57).contains($0) || (97...102).contains($0 | 32) }) else { continue }
+                    let name = String(decoding: line[space...].dropFirst(marker.count), as: UTF8.self)
+                    if validName(name) { names.insert(name) }
+                }
             }
         }
         return names.sorted()

@@ -79,6 +79,13 @@ enum DictationCheck {
             ("就是说，我们明天开会，就是，十点。", "我们明天开会，十点。"),
             ("他说：“好的”", "他说：“好的”"),
             ("是这样 啊。", "是这样。"),
+            ("a.b... 嗯？ 继续! 版本 v1.2.3", "a.b？继续！版本v1.2.3"),
+            ("嗯 嗯，那个", "嗯嗯，那个"),
+            ("UH? OK; 没问题", "OK；没问题"),
+            ("仅有一个词", "仅有一个词"),
+            ("e\u{301}   test👩🏻‍💻 结果", "e\u{301} test👩🏻‍💻结果"),
+            ("A\u{037E} B", "A；B"),
+            ("a.\u{FE0F}b", "a.\u{FE0F}b"),
         ]
         for (input, expected) in cases {
             let output = DictationText.clean(input)
@@ -86,6 +93,7 @@ enum DictationCheck {
         }
         precondition(DictationText.tidy("明天上午 10:00开项目评审会 ，记得带上 测试报告。") == "明天上午10:00开项目评审会，记得带上测试报告。")
         precondition(DictationText.tidy("用 Kubernetes 部署 new build") == "用Kubernetes部署new build")
+        precondition(DictationText.tidy("\nabc　   def　中文  test\t") == "abc def中文test")
     }
 
     static func main() throws {

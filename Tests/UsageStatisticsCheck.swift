@@ -87,6 +87,17 @@ enum UsageStatisticsCheck {
         precondition(yesterday.inputTokens == 17 && yesterday.outputTokens == 7 && yesterday.totalTokens == 27)
         precondition(yesterday.tokenText(yesterday.inputTokens, missing: yesterday.missingInput) == "≥17")
         precondition(yesterday.tokenText(yesterday.outputTokens, missing: yesterday.missingOutput) == "7")
+
+        // One instance can receive a burst spanning midnight. Another
+        // connection must see the full totals immediately after submission.
+        DispatchQueue.concurrentPerform(iterations: 1_500) { index in
+            stats.record(text: "A 👋🏽", at: index.isMultiple(of: 3) ? before : after)
+        }
+        stats.recordLocalHit(at: after)
+        let burst = try UsageStatistics(databaseURL: file).days(at: after)
+        precondition(burst.count == 2 && burst[0].characters == 2_043 && burst[1].characters == 1_003)
+        precondition(burst[0].localHits == 1 && burst[1].localHits == 0)
+        precondition(burst[0].requests == today.requests && burst[1].requests == yesterday.requests)
     }
 
     static func checkPassthrough(file: URL) throws {

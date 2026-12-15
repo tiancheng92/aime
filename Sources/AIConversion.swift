@@ -24,13 +24,18 @@ struct AITextCandidate {
         for part in segments {
             let size = part.text.utf16.count
             defer { position += size }
-            guard !part.isProtected, Self.isSpelling(part.source), Self.isWordForm(part.text, for: part.source), size > 0 else { continue }
+            guard !part.isProtected, size > 0, Self.isSpelling(part.source) else { continue }
             let end = position + size
             let length = updated.length - position - (previous.length - end)
-            guard (1...96).contains(length),
-                  updated.substring(to: position) == previous.substring(to: position),
-                  updated.substring(from: position + length) == previous.substring(from: end) else { continue }
+            guard (1...96).contains(length) else { continue }
             let form = updated.substring(with: NSRange(location: position, length: length))
+            // Most corrections replace a word with a homophone of the same
+            // length. Skip unchanged slices before comparing both sides or
+            // transliterating a Chinese segment.
+            guard form != part.text,
+                  updated.substring(to: position) == previous.substring(to: position),
+                  updated.substring(from: position + length) == previous.substring(from: end),
+                  Self.isWordForm(part.text, for: part.source) else { continue }
             guard Self.isWordForm(form, for: part.source), found == nil else { return nil }
             found = (part, form)
         }

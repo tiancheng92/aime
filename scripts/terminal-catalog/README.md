@@ -2,7 +2,7 @@
 
 应用直接使用随源码提交的 [1,052 个命令名](../../Resources/TerminalCatalog/commands.txt) 和静态规则。普通构建无需安装补全工具，也不从上游拉取规则。Zsh 在加载脚本时读一次命令名清单，升级后新开标签页即可。
 
-[核心规则](../../Resources/TerminalCatalog/rules.json) 与 Swift 内置项覆盖 78 个命令名。扩展规则增加 621 个来自 Carapace 的命令和 353 个来自 Fig 的命令。扩展部分按命令名写入 `extended.jsonl`，`index.json` 记录每条记录的字节偏移和长度。Swift 按需解码当前命令，最多缓存 8 个命令。只有选项的命令通常需要输入 `-` 才会显示候选，空参数位置保留给原生补全。
+[核心规则](../../Resources/TerminalCatalog/rules.json) 与 Swift 内置项覆盖 78 个命令名。扩展规则增加 621 个来自 Carapace 的命令和 353 个来自 Fig 的命令。扩展部分按命令名写入 `extended.jsonl`，`index.json` 记录每条记录的字节偏移和长度。[打包工具](../prepare-terminal.swift)合并内置规则、翻译与继承项，在签名包内生成 `TerminalCatalog/terminal.bin`。应用只需这份二进制、命令名和别名路径清单以及许可证。修改目录后重新构建即可，无需提交生成文件。Rust 负责上下文匹配、Unicode 字符校验、候选筛选、动态参数合并和补入校验。Zsh 始终按原始序号处理动态候选和文件名，负责转义与最终补入。只有选项的命令通常需要输入 `-` 才会显示候选，空参数位置保留给原生补全。
 
 ## 路径参数
 

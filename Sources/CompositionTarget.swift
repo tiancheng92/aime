@@ -480,11 +480,25 @@ extension CompositionTarget {
               range.length <= NSNotFound - range.location else { return ("", "") }
         let start = Self.beforeWindowStart(for: range.location)
         let end = NSMaxRange(range)
-        let before = adjacentText(in: NSRange(location: start, length: range.location - start), preceding: true)
+        // A synchronous IMK query may change the focused field before it
+        // returns. Recheck before sending any text requests to that client.
         let documentLength = length
+        guard allowsAssistance else { return ("", "") }
         let available = (documentLength ?? NSNotFound) - end
         let probeTail = probeAfter || documentLength == nil || documentLength == 0 || available < 0
         var count = probeTail && available <= 0 ? min(256, NSNotFound - end) : max(0, min(256, available))
+        let leftCount = range.location - start
+        // At a plain insertion point the two context windows are contiguous.
+        // Keep nonempty ranges out of this request. Some clients clamp reads
+        // to one side, so only split an exact response.
+        if case .system = self, range.length == 0, !probeTail, leftCount > 0, count > 0 {
+            let both = NSRange(location: start, length: leftCount + count)
+            if let value = read(both), value.range == both {
+                return (value.text.substring(to: leftCount), value.text.substring(from: leftCount))
+            }
+            guard allowsAssistance else { return ("", "") }
+        }
+        let before = adjacentText(in: NSRange(location: start, length: leftCount), preceding: true)
         var after = adjacentText(in: NSRange(location: end, length: count), preceding: false)
         // A composition-relative document length cannot bound an absolute range. A host that
         // rejects overlong requests may still expose a short suffix such as a final punctuation mark.

@@ -26,8 +26,13 @@ enum TerminalCompletionFrame: Equatable, Sendable {
         let pathOffer: PathOffer?
         let offersArguments: Bool
 
-        var selectable: Bool {
-            after.isEmpty || (kind != .legacy && TerminalCompletionRules.canInsert(beforeCursor: before, afterCursor: after))
+        // Determined on the socket queue once per revision. Repeated key
+        // observations and panel redraws need no further suffix scans.
+        let selectable: Bool
+
+        func request() -> TerminalCompletionRules.Request {
+            .init(beforeCursor: before, afterCursor: after,
+                  offerPaths: pathOffer != nil && selectable, fallback: pathOffer?.fallback)
         }
 
         func reply(for item: TerminalCompletionRules.Item, local: TerminalCompletionRules.LocalValues,
@@ -36,16 +41,15 @@ enum TerminalCompletionFrame: Equatable, Sendable {
             let suffix: String
             if optionPage {
                 guard after.isEmpty, item.value.hasPrefix("-"),
-                      TerminalCompletionRules.optionPage(beforeCursor: before).contains(item) else { return nil }
+                      TerminalCompletionRules.optionMenu(beforeCursor: before).hasSuggestion(item)
+                else { return nil }
                 suffix = item.value
             } else {
                 guard let tail = TerminalCompletionRules.suffix(for: item, beforeCursor: before,
                                                                afterCursor: after, local: local) else { return nil }
                 suffix = tail
             }
-            guard suffix.utf8.count <= 256,
-                  suffix.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || "-._/:=+,".unicodeScalars.contains($0) })
-            else { return nil }
+            guard TerminalCompletionRules.validSuffix(suffix) else { return nil }
             let position = before.unicodeScalars.count
             return "APPLY\t\(revision)\t\(position)\t\(position)\t\(suffix)"
         }
@@ -56,7 +60,10 @@ enum TerminalCompletionFrame: Equatable, Sendable {
 
     init?(_ raw: String) {
         guard raw.utf8.count <= 2048 else { return nil }
-        let fields = raw.split(separator: "\t", omittingEmptySubsequences: false)
+        // Tabs always delimit whole graphemes. Split on their UTF-8 byte and
+        // bound invalid frames at one field beyond the largest ARGS packet.
+        let fields = raw.utf8.split(separator: 9, maxSplits: 130, omittingEmptySubsequences: false)
+            .map { raw[$0.startIndex..<$0.endIndex] }
         guard fields.count >= 2, let revision = UInt64(fields[1]), revision > 0 else { return nil }
         switch (fields[0], fields.count) {
         case ("HIDE", 2): self = .hide(revision)
@@ -67,6 +74,7 @@ enum TerminalCompletionFrame: Equatable, Sendable {
         case ("ARGS", 2...130):
             guard fields.count.isMultiple(of: 2) else { return nil }
             var rows = [TerminalCompletionRules.Item]()
+            rows.reserveCapacity((fields.count - 2) / 2)
             for i in stride(from: 2, to: fields.count, by: 2) {
                 let word = fields[i], detail = fields[i + 1]
                 guard !word.isEmpty, word.utf8.count <= 128, word != "-", word != "--",
@@ -89,15 +97,18 @@ enum TerminalCompletionFrame: Equatable, Sendable {
             let offer = fields.count >= 6 ? Edit.PathOffer(rawValue: String(fields[5])) : nil
             guard fields.count == 5 || (kind == .legacy ? fields[5] == "SEMICOLON" : offer != nil),
                   fields.count < 7 || fields[6] == "ZSH" else { return nil }
-            guard let offset = Int(fields[2]), offset >= 0, offset <= fields[4].unicodeScalars.count,
+            let line = fields[4].unicodeScalars
+            guard let offset = Int(fields[2]), offset >= 0, offset <= fields[4].utf8.count,
+                  let cut = line.index(line.startIndex, offsetBy: offset, limitedBy: line.endIndex),
                   fields[3].hasPrefix("/"), fields[3].rangeOfCharacter(from: .controlCharacters) == nil,
                   fields[4].rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
-            let line = fields[4].unicodeScalars
-            let cut = line.index(line.startIndex, offsetBy: offset)
+            let before = String(line[..<cut]), after = String(line[cut...])
+            let selectable = after.isEmpty || (kind != .legacy &&
+                TerminalCompletionRules.canInsert(beforeCursor: before, afterCursor: after))
             self = .line(Edit(kind: kind, revision: revision, directory: String(fields[3]),
-                              before: String(line[..<cut]), after: String(line[cut...]),
+                              before: before, after: after,
                               alternateKey: fields.count == 6 && kind == .legacy,
-                              pathOffer: offer, offersArguments: fields.count == 7))
+                              pathOffer: offer, offersArguments: fields.count == 7, selectable: selectable))
         default: return nil
         }
     }
@@ -106,24 +117,33 @@ enum TerminalCompletionFrame: Equatable, Sendable {
 @MainActor
 final class TerminalCompletion {
     typealias Rules = TerminalCompletionRules
-    typealias Placement = () -> (NSRect, Int)?
+    // Navigation still validates the active field on each action. Only a new
+    // edit or its delayed cursor correction needs geometry from the client.
+    struct Placement {
+        let isCurrent: () -> Bool
+        let measure: () -> (NSRect, Int)
+    }
     static let shared = TerminalCompletion()
     private var settings = PinyinLexicon.TerminalCompletionSettings()
     private var panel: TerminalCompletionPanel?
     private var service: TerminalShell?
     private var placement: Placement?
-    private var menuCaret: NSRect?
+    private var menuAnchor: (caret: NSRect, level: Int)?
     private var host: pid_t?
     private var peer: TerminalShell.Peer?
     private var edit: TerminalCompletionFrame.Edit?
+    var isEditing: Bool {
+        guard peer != nil, let edit, edit.selectable else { return false }
+        return menuAnchor != nil || edit.kind == .open || edit.kind == .filter
+    }
     private enum PathMenu { case inactive, requested, visible, options }
     private var pathMenu = PathMenu.inactive
     private enum ArgumentRequest { case open(Rules.Request), filter }
     private var awaitingArguments: ArgumentRequest?
     private var arguments = [Rules.Item]()
-    private var otherChoices = [Rules.Item]()
+    private var otherChoices = Rules.Menu(items: [])
     private var otherIndex = 0
-    private var choices = [Rules.Item]()
+    private var choices = Rules.Menu(items: [])
     private var local = Rules.LocalValues()
     private var index = 0
     private var generation: UInt64 = 0
@@ -172,22 +192,22 @@ final class TerminalCompletion {
         if panel?.isVisible == true { panel?.dismiss(animated: animated) }
         host = nil
         placement = nil
-        menuCaret = nil
+        menuAnchor = nil
         peer = nil
         edit = nil
         pathMenu = .inactive
         awaitingArguments = nil
         arguments = []
-        otherChoices = []
+        otherChoices = Rules.Menu(items: [])
         otherIndex = 0
-        choices = []
+        choices = Rules.Menu(items: [])
         local = .init()
         index = 0
     }
 
     // Observe only the disposition of a key. Never build a command by logging
     // keystrokes, or consume navigation/Tab/Enter on behalf of a terminal.
-    func observe(_ event: NSEvent, pid: pid_t, placement: @escaping Placement) {
+    func observe(_ event: NSEvent, pid: pid_t, placement: Placement) {
         guard settings.enabled else { return }
         let mods = event.modifierFlags.intersection([.command, .control, .option])
         // In manual mode only ZLE can start a menu. A second Tab or arrow
@@ -225,7 +245,7 @@ final class TerminalCompletion {
         begin(pid: pid, placement: placement)
     }
 
-    private func begin(pid: pid_t, placement: @escaping Placement) {
+    private func begin(pid: pid_t, placement: Placement) {
         host = pid
         started = now
         lastInput = started
@@ -238,13 +258,19 @@ final class TerminalCompletion {
             for delay in [560, 240] {
                 do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
                 guard self?.generation == ticket else { return }
-                let items = await Task.detached(priority: .userInitiated) { () -> [Rules.Item] in
-                    guard let line = TerminalLineReader.read(pid: pid) else { return [] }
-                    return Rules.suggestions(beforeCursor: line.beforeCursor, afterCursor: line.afterCursor)
+                let menu = await Task.detached(priority: .userInitiated) { () -> Rules.Menu in
+                    guard let line = TerminalLineReader.read(pid: pid) else { return Rules.Menu(items: []) }
+                    return Rules.Request(beforeCursor: line.beforeCursor, afterCursor: line.afterCursor).menu()
                 }.value
                 guard let self, generation == ticket, peer == nil, !Task.isCancelled else { return }
-                choices = items
-                if !choices.isEmpty { display(); return }
+                choices = menu
+                if !choices.isEmpty {
+                    guard let placement = self.placement, placement.isCurrent() else { cancel(); return }
+                    let anchor = placement.measure()
+                    guard generation == ticket, peer == nil, !Task.isCancelled else { return }
+                    display(at: anchor)
+                    return
+                }
             }
         }
     }
@@ -286,12 +312,12 @@ final class TerminalCompletion {
             }
             peer = sender
             edit = line
-            menuCaret = nil
+            menuAnchor = nil
             pathMenu = .inactive
-            otherChoices = []
+            otherChoices = Rules.Menu(items: [])
             otherIndex = 0
             index = 0
-            choices = []
+            choices = Rules.Menu(items: [])
             local = .init()
             // Keep the visible window in place while replacing its rows.
             // Selection stays disarmed until SHOW for this exact revision.
@@ -304,7 +330,7 @@ final class TerminalCompletion {
                 guard explicit || filtering, line.selectable else { cancel(); return }
                 // FILTER comes with an immediate ARGS from the shell's cache.
                 if filtering {
-                    guard placement?() != nil else { cancel(); return }
+                    guard placement?.isCurrent() == true else { cancel(); return }
                     awaitingArguments = .filter
                     return
                 }
@@ -323,19 +349,18 @@ final class TerminalCompletion {
             guard peer == sender, let edit, edit.revision == revision, pathMenu == .requested else { return }
             guard !IsSecureEventInputEnabled() else { cancel(); return }
             pathMenu = .visible
-            choices = names.map { Rules.Item(value: $0, detail: $0.hasSuffix("/") ? "目录" : "文件") }
-            otherChoices = Rules.merging(Rules.optionPage(beforeCursor: edit.before),
-                                         with: arguments.filter { $0.value.hasPrefix("-") })
+            choices = Rules.Menu(items: names.map { Rules.Item(value: $0, detail: $0.hasSuffix("/") ? "目录" : "文件") })
+            otherChoices = Rules.optionMenu(beforeCursor: edit.before, arguments: arguments)
             if choices.isEmpty {
                 choices = otherChoices
-                otherChoices = []
+                otherChoices = Rules.Menu(items: [])
                 pathMenu = .options
             }
             show(edit, to: sender)
         case .next(let revision), .previous(let revision), .page(let revision), .accept(let revision):
             guard peer == sender, let edit, revision == edit.revision, edit.selectable,
-                  menuCaret != nil, panel?.isPresenting == true, choices.indices.contains(index),
-                  !IsSecureEventInputEnabled(), placement?() != nil else {
+                  let menuAnchor, panel?.isPresenting == true, choices.indices.contains(index),
+                  !IsSecureEventInputEnabled(), placement?.isCurrent() == true else {
                 if peer == sender && edit?.revision == revision { cancel() }
                 else { close(revision) }
                 return
@@ -345,16 +370,16 @@ final class TerminalCompletion {
                 swap(&choices, &otherChoices)
                 swap(&index, &otherIndex)
                 pathMenu = pathMenu == .visible ? .options : .visible
-                display()
+                display(at: menuAnchor)
             } else if case .accept = frame {
                 if pathMenu == .visible {
                     // Only ZLE owns the actual suffix and shell quoting.
                     service?.reply("PICK\t\(revision)\t\(index + 1)", to: sender)
                     if choices[index].value.hasSuffix("/") { return } // ZLE sends FILTER for the child directory.
                     self.edit = nil
-                } else if let position = arguments.firstIndex(of: choices[index]) {
+                } else if let position = choices.argumentPosition(at: index, in: arguments) {
                     // Dynamic words are append-only, with the suffix held by ZLE.
-                    service?.reply("ARG\t\(revision)\t\(position + 1)", to: sender)
+                    service?.reply("ARG\t\(revision)\t\(position)", to: sender)
                     self.edit = nil
                 } else if let reply = edit.reply(for: choices[index], local: local, optionPage: pathMenu == .options) {
                     service?.reply(reply, to: sender)
@@ -365,7 +390,7 @@ final class TerminalCompletion {
                 let delta: Int
                 if case .previous = frame { delta = -1 } else { delta = 1 }
                 index = (index + delta + choices.count) % choices.count
-                display()
+                display(at: menuAnchor)
             }
         case .hide(let revision):
             if peer == sender {
@@ -380,6 +405,12 @@ final class TerminalCompletion {
     }
 
     private func prepare(_ line: TerminalCompletionFrame.Edit, from sender: TerminalShell.Peer) {
+        // For command names and unindexed tools ZLE sends no command text.
+        // Answer QUERY/LIST immediately, without waiting behind two tasks.
+        if line.before.isEmpty, line.kind == .open || line.kind == .filter {
+            queryOrComplete(line, from: sender, request: line.request())
+            return
+        }
         // First use can decode a large command definition. Keep it off the IMK
         // thread and revalidate the revision before requesting any shell work.
         pending = Task { [weak self] in
@@ -389,49 +420,52 @@ final class TerminalCompletion {
                 do { try await Task.sleep(for: .milliseconds(24)) } catch { return }
             }
             guard !Task.isCancelled else { return }
-            let parsed = await Task.detached(priority: .userInitiated) {
-                Rules.Request(beforeCursor: line.before, afterCursor: line.after,
-                              offerPaths: line.pathOffer != nil && line.selectable, fallback: line.pathOffer?.fallback)
-            }.value
+            let parsed = await Task.detached(priority: .userInitiated) { line.request() }.value
             guard let self, !Task.isCancelled, edit == line, peer == sender else { return }
             guard !IsSecureEventInputEnabled() else { cancel(); return }
-            if line.kind == .open && line.offersArguments {
-                guard placement?() != nil else { cancel(); return }
-                awaitingArguments = .open(parsed)
-                let mode = parsed.pathKind == nil ? "words" : "options"
-                service?.reply("QUERY\t\(line.revision)\t\(mode)", to: sender)
-            } else {
-                complete(line, from: sender, request: parsed)
-            }
+            queryOrComplete(line, from: sender, request: parsed)
+        }
+    }
+
+    private func queryOrComplete(_ line: TerminalCompletionFrame.Edit, from sender: TerminalShell.Peer, request: Rules.Request) {
+        if line.kind == .open && line.offersArguments {
+            guard placement?.isCurrent() == true else { cancel(); return }
+            awaitingArguments = .open(request)
+            let mode = request.pathKind == nil ? "words" : "options"
+            service?.reply("QUERY\t\(line.revision)\t\(mode)", to: sender)
+        } else {
+            complete(line, from: sender, request: request)
         }
     }
 
     private func complete(_ line: TerminalCompletionFrame.Edit, from sender: TerminalShell.Peer, request: Rules.Request) {
         if let kind = request.pathKind {
-            guard placement?() != nil else { cancel(); return }
+            guard placement?.isCurrent() == true else { cancel(); return }
             pathMenu = .requested
             service?.reply("LIST\t\(line.revision)\t\(kind)", to: sender)
             return
         }
         if line.pathOffer == .bare && arguments.isEmpty { cancel(); return }
+        guard settings.localResources, let source = request.source else {
+            choices = request.menu(arguments: arguments)
+            show(line, to: sender)
+            return
+        }
         let ticket = generation
-        let source = settings.localResources ? request.source : nil
-        pending = Task { [weak self] in
-            if line.kind != .open, source != nil {
+        pending = Task { [weak self, arguments] in
+            if line.kind != .open {
                 // Ordinary edits already waited 24 ms before parsing.
                 do { try await Task.sleep(for: .milliseconds(line.kind == .filter ? 75 : 51)) } catch { return }
             }
             guard let self, generation == ticket, edit == line, !Task.isCancelled else { return }
-            if let source {
-                guard placement?() != nil else { cancel(); return }
-                let values = await Task.detached(priority: .userInitiated) {
-                    TerminalLocalValues.load(source, directory: line.directory, pid: sender.pid)
-                }.value
-                guard generation == ticket, edit == line, !Task.isCancelled else { return }
-                local = values
-            }
-            let catalog = request.suggestions(local: local)
-            choices = Rules.merging(catalog, with: arguments)
+            guard placement?.isCurrent() == true else { cancel(); return }
+            let (values, menu) = await Task.detached(priority: .userInitiated) {
+                let values = TerminalLocalValues.load(source, directory: line.directory, pid: sender.pid)
+                return (values, request.menu(local: values, arguments: arguments))
+            }.value
+            guard generation == ticket, edit == line, peer == sender, !Task.isCancelled else { return }
+            local = values
+            choices = menu
             show(line, to: sender)
         }
     }
@@ -458,16 +492,19 @@ final class TerminalCompletion {
                         corrected = cell
                     }
                 }
-                guard let (reported, level) = placement?() else { cancel(); return }
+                guard let placement, placement.isCurrent() else { cancel(); return }
+                // The second pass cannot use a failed AX correction. Avoid
+                // asking a possibly busy host for geometry we would discard.
+                if menuAnchor != nil, cursor != nil, corrected == nil { return }
+                let (reported, level) = placement.measure()
+                guard !Task.isCancelled, edit == line, peer == sender else { return }
                 let caret = corrected ?? reported
-                if let menuCaret {
-                    // A failed geometry refresh must not undo a good cell.
-                    if cursor != nil && corrected == nil { return }
-                    if caret == menuCaret { return }
+                if let menuAnchor {
+                    if caret == menuAnchor.caret && level == menuAnchor.level { return }
                 }
-                let first = menuCaret == nil
+                let first = menuAnchor == nil
                 if present(at: caret, level: level) {
-                    menuCaret = caret
+                    menuAnchor = (caret, level)
                     if first, line.kind != .legacy, line.selectable {
                         service?.reply("SHOW\t\(line.revision)", to: sender)
                     }
@@ -478,13 +515,8 @@ final class TerminalCompletion {
         }
     }
 
-    @discardableResult
-    private func display() -> Bool {
-        guard let (caret, level) = placement?(), present(at: menuCaret ?? caret, level: level) else {
-            cancel()
-            return false
-        }
-        return true
+    private func display(at anchor: (caret: NSRect, level: Int)) {
+        if !present(at: anchor.caret, level: anchor.level) { cancel() }
     }
 
     private func present(at caret: NSRect, level: Int) -> Bool {

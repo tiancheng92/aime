@@ -10,6 +10,16 @@ var enabled = expectedIDs
 var running = true
 var newBundle = false
 var launches = 0
+var repairs = 0
+var selectable = true
+var locked = false
+func sessionLocked() -> Bool { locked }
+
+func verify(_ app: URL, id: String, identity: String) throws {
+    precondition(app == destination && id == bundleID)
+    if identity != "valid" { throw failure("signature failed") }
+}
+func sourceReady() -> Bool { expectedIDs.isSubset(of: enabled) && selectable }
 
 func currentID() -> String { current }
 func waitUntil(_ done: () -> Bool) -> Bool { done() }
@@ -40,7 +50,11 @@ func atomicMove(_ from: URL, _ to: URL, swap: Bool) throws {
     if faults.contains(newBundle ? .rollback : .move) { throw failure("move failed") }
     newBundle.toggle()
 }
-func prepareInputSource(_ app: URL) throws {
+func prepareInputSource(_ app: URL, retry: String = "scripts/install.sh") throws {
+    if retry == "scripts/install.sh --repair-source" {
+        precondition(app == destination)
+        repairs += 1
+    }
     enabled = expectedIDs
     if faults.contains(.prepare) { throw failure("prepare failed") }
 }
@@ -103,3 +117,33 @@ precondition(newBundle && launches == 0)
 simulate([.prepare], active: false, upgrading: false)
 precondition(newBundle && launches == 0)
 print("安装回滚通过：进程、输入源、恢复失败与首次安装待批准。")
+
+faults = []
+enabled = []
+current = keyboard
+running = true
+newBundle = false
+do {
+    try repairInputSource(identity: "invalid")
+    preconditionFailure("签名不匹配时应停止修复")
+} catch { precondition(error.localizedDescription == "signature failed") }
+precondition(repairs == 0 && enabled.isEmpty)
+locked = true
+do {
+    try repairInputSource(identity: "valid")
+    preconditionFailure("锁屏时缺少第三方输入源不应触发重新注册")
+} catch { precondition(error.localizedDescription == lockedSourceMessage) }
+precondition(repairs == 0 && enabled.isEmpty && current == keyboard && running)
+locked = false
+try repairInputSource(identity: "valid")
+precondition(repairs == 1 && enabled == expectedIDs && current == keyboard && running && !newBundle)
+current = modeID
+try repairInputSource(identity: "valid")
+precondition(repairs == 1 && current == modeID)
+selectable = false
+do {
+    try repairInputSource(identity: "valid")
+    preconditionFailure("主模式无法选择时不应报告成功")
+} catch { precondition(error.localizedDescription.contains("仍无法选择")) }
+precondition(repairs == 2 && current == modeID && running && !newBundle)
+print("输入源修复通过，覆盖签名检查、重新启用、重复执行和不可选状态。")

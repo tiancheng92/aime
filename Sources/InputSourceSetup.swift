@@ -45,10 +45,16 @@ enum InputSourceSetup {
                session["CGSSessionScreenIsLocked"] as? Bool != true
     }
 
-    fileprivate static var desktopReady: Bool {
+    // A source-change notification on the unlocked desktop may be a user
+    // choice even while secure input prevents us from selecting anything.
+    fileprivate static var sessionReady: Bool {
         desktopReady(session: CGSessionCopyCurrentDictionary() as? [String: Any],
                      frontmost: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
-                     secureInput: IsSecureEventInputEnabled())
+                     secureInput: false)
+    }
+
+    fileprivate static var desktopReady: Bool {
+        !IsSecureEventInputEnabled() && sessionReady
     }
 
     fileprivate static func enabledSource(_ modeID: String) -> TISInputSource? {
@@ -117,42 +123,95 @@ enum InputSourceSetup {
 
 struct UnlockSelection {
     static let abc = "com.apple.keylayout.ABC"
+    static let maxWait: TimeInterval = 120
     let modeID: String
     private var lastDesktopSource: String?
-    private enum Phase { case desktop, locked, returning }
+    private enum Phase { case desktop, locked, returning, selecting }
     private var phase = Phase.desktop
+    private var unlockedAt: TimeInterval = 0
+    private var attempts = 0
+    private(set) var requestID = 0
     var awaitingDesktop: Bool { phase == .returning }
+    var restoring: Bool { awaitingDesktop || phase == .selecting }
 
     init(modeID: String) { self.modeID = modeID }
 
     mutating func lock() {
-        if awaitingDesktop { lastDesktopSource = nil }
+        if restoring { lastDesktopSource = nil }
         phase = .locked
     }
 
-    mutating func unlock() {
-        // Starting during a lock gives us no prior user choice.
-        if phase == .desktop { lastDesktopSource = nil }
+    @discardableResult
+    mutating func unlock(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        // A repeated notification must not extend the wait or restart a request.
+        guard phase == .locked else { return false }
+        guard lastDesktopSource == modeID else { phase = .desktop; return false }
+        unlockedAt = now
+        attempts = 0
         phase = .returning
+        return true
     }
 
     mutating func expire() {
-        if awaitingDesktop { phase = .desktop; lastDesktopSource = nil }
+        if restoring { phase = .desktop; lastDesktopSource = nil }
     }
 
-    mutating func observe(source: String?, desktopReady: Bool, sourceChanged: Bool) -> Bool {
-        guard desktopReady, let source else { return false }
+    func canContinue(at now: TimeInterval, lastInputAt: TimeInterval) -> Bool {
+        restoring && lastInputAt < unlockedAt && now - unlockedAt < Self.maxWait
+    }
+
+    func retryDelay(at now: TimeInterval) -> TimeInterval {
+        if attempts > 0 { return 0.25 * Double(attempts) }
+        return now - unlockedAt < 3 ? 0.1 : 0.5
+    }
+
+    func isCurrent(_ request: Int) -> Bool {
+        phase == .selecting && request == requestID
+    }
+
+    mutating func complete(_ request: Int, restored: Bool) {
+        guard isCurrent(request) else { return }
+        if restored {
+            phase = .desktop
+            lastDesktopSource = modeID
+        } else if attempts < 3 {
+            phase = .returning
+        } else {
+            expire()
+        }
+    }
+
+    mutating func observe(source: String?, desktopReady: Bool, sourceChanged: Bool, targetReady: Bool = true) -> Bool {
+        // Secure input may force ABC even after loginwindow has gone away.
+        // A different layout on the returned desktop is a new choice.
+        if !desktopReady && awaitingDesktop && sourceChanged, let source, source != Self.abc && source != modeID {
+            expire()
+        }
+        guard desktopReady, let source else {
+            if sourceChanged && phase == .selecting { expire() }
+            return false
+        }
         if phase == .locked {
             // The desktop can become active just before the unlock notification arrives.
             if sourceChanged && source != modeID { lastDesktopSource = nil }
             return false
         }
         // An input-source change on the returned desktop can be a manual selection.
-        if awaitingDesktop && sourceChanged && source == modeID { return false }
-        let restore = awaitingDesktop && !sourceChanged && lastDesktopSource == modeID && (source == Self.abc || source == modeID)
+        if phase == .selecting && !sourceChanged { return false }
+        if awaitingDesktop {
+            // The system may announce AIME before attaching an IMK client.
+            if sourceChanged && source == modeID && attempts == 0 { return false }
+            if !sourceChanged && (source == Self.abc || source == modeID) {
+                guard targetReady else { return false }
+                phase = .selecting
+                attempts += 1
+                requestID &+= 1
+                return true
+            }
+        }
         phase = .desktop
         lastDesktopSource = source
-        return restore
+        return false
     }
 }
 
@@ -160,8 +219,6 @@ struct UnlockSelection {
 final class UnlockInputSourceMonitor: NSObject {
     private var state: UnlockSelection
     private var retry: Timer?
-    private var unlockedAt: TimeInterval = 0
-    private var sourceRevision = 0
     private let lastInputAt: @MainActor () -> TimeInterval
     private let notifications = DistributedNotificationCenter.default()
 
@@ -176,68 +233,95 @@ final class UnlockInputSourceMonitor: NSObject {
             notifications.addObserver(self, selector: action, name: Notification.Name(name),
                                       object: nil, suspensionBehavior: .deliverImmediately)
         }
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(activated),
+            name: NSWorkspace.didActivateApplicationNotification, object: nil)
         observe()
     }
 
     isolated deinit {
         retry?.invalidate()
         notifications.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
     @objc private func locked(_ notification: Notification) {
         retry?.invalidate()
-        unlockedAt = 0
+        retry = nil
         state.lock()
     }
 
     @objc private func unlocked(_ notification: Notification) {
-        state.unlock()
-        unlockedAt = ProcessInfo.processInfo.systemUptime
-        guard state.awaitingDesktop, retry?.isValid != true else { return }
-        // loginwindow can still own focus when it posts the unlock notification.
-        let deadline = unlockedAt + 3
-        retry = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+        guard state.unlock() else { return }
+        scheduleCheck()
+    }
+
+    @objc private func activated(_ notification: Notification) {
+        // Allow the activating app to acquire keyboard focus first.
+        if state.awaitingDesktop { scheduleCheck(after: 0.1) }
+    }
+
+    private func scheduleCheck(after delay: TimeInterval? = nil) {
+        retry?.invalidate()
+        retry = nil
+        guard state.awaitingDesktop else { return }
+        let delay = delay ?? state.retryDelay(at: ProcessInfo.processInfo.systemUptime)
+        retry = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                if ProcessInfo.processInfo.systemUptime >= deadline { self.state.expire() }
+                self.retry = nil
                 self.observe()
-                if !self.state.awaitingDesktop {
-                    self.retry?.invalidate()
-                    self.retry = nil
-                }
+                self.scheduleCheck()
             }
         }
     }
 
     @objc private func sourceChanged(_ notification: Notification) {
-        sourceRevision &+= 1
         observe(sourceChanged: true)
+        if !state.awaitingDesktop {
+            retry?.invalidate()
+            retry = nil
+        }
+    }
+
+    private var canContinue: Bool {
+        state.canContinue(at: ProcessInfo.processInfo.systemUptime, lastInputAt: lastInputAt())
     }
 
     private func observe(sourceChanged: Bool = false) {
+        if state.restoring && !canContinue { state.expire() }
         let ready = InputSourceSetup.desktopReady
-        let source = ready ? InputSourceSetup.selectedID : nil
+        let canObserve = ready || (sourceChanged && state.restoring && InputSourceSetup.sessionReady)
+        let source = canObserve ? InputSourceSetup.selectedID : nil
         let host = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        var target: TISInputSource?
         if state.awaitingDesktop && !sourceChanged && ready {
             // The workspace can report a frontmost app while loginwindow still has keyboard focus.
             guard let host, FocusedInputSourceSelection.keyboardFocusMatches(host) != false else { return }
+            target = InputSourceSetup.enabledSource(state.modeID)
         }
-        guard state.observe(source: source, desktopReady: ready, sourceChanged: sourceChanged),
-              let source, let host, let target = InputSourceSetup.enabledSource(state.modeID) else { return }
-        let unlock = unlockedAt
-        let revision = sourceRevision
+        guard state.observe(source: source, desktopReady: ready, sourceChanged: sourceChanged, targetReady: target != nil),
+              let source, let host, let target else { return }
+        let request = state.requestID
         let stillValid: @MainActor @Sendable () -> Bool = { [weak self] in
             guard let self else { return false }
-            return self.unlockedAt == unlock && self.sourceRevision == revision &&
-                (source != self.state.modeID || self.lastInputAt() < unlock)
+            return self.state.isCurrent(request) && self.canContinue
         }
-        FocusedInputSourceSelection.select(target, replacing: source, for: host, whileValid: stillValid) { selected in
-            Logger(subsystem: "io.github.tiancheng92.inputmethod.aime", category: "Unlock").info("Focused input source selection accepted: \(selected)")
-            // Older systems may only support the global selection API.
-            guard !selected, stillValid(), source == UnlockSelection.abc, FocusedInputSourceSelection.keyboardFocusMatches(host) != false,
-                  InputSourceSetup.desktopReady, InputSourceSetup.selectedID == source,
-                  NSWorkspace.shared.frontmostApplication?.processIdentifier == host else { return }
-            _ = TISSelectInputSource(target)
+        FocusedInputSourceSelection.select(target, replacing: source, for: host, whileValid: stillValid) { [weak self] selected in
+            guard let self, state.isCurrent(request) else { return }
+            guard canContinue else { state.expire(); return }
+            let sameHost = InputSourceSetup.desktopReady &&
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == host &&
+                FocusedInputSourceSelection.keyboardFocusMatches(host) != false
+            let current = sameHost ? InputSourceSetup.selectedID : nil
+            var restored = selected && current == state.modeID
+            // Only fall back on the same, still eligible ABC session.
+            if !selected, source == UnlockSelection.abc, current == source,
+               let enabled = InputSourceSetup.enabledSource(state.modeID) {
+                restored = TISSelectInputSource(enabled) == noErr && InputSourceSetup.selectedID == state.modeID
+            }
+            state.complete(request, restored: restored)
+            scheduleCheck()
+            Logger(subsystem: "io.github.tiancheng92.inputmethod.aime", category: "Unlock").info("Unlock selection accepted: \(restored)")
         }
     }
 }

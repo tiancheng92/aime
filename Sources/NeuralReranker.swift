@@ -2,14 +2,16 @@ import CoreML
 import Foundation
 import os
 import Synchronization
+import CAimeCore
 
-/// Pure-Swift 32k Unigram Viterbi tokenizer matching Zhiyi zhen-feather-1206's
+/// 32k Unigram Viterbi tokenizer matching Zhiyi zhen-feather-1206's
 /// `tokenizer.json` (`prepend_scheme: always`) and `tokenizer.candidates.json` (`never`).
 final class ZhiyiTokenizer {
     let bosID: Int32
     let eosID: Int32
     let unkID: Int32
     let maskID: Int32
+    let vocabSize: Int
     let maxContextTokens: Int
     let maxCandidateTokens: Int
     let maxSlots: Int
@@ -22,7 +24,7 @@ final class ZhiyiTokenizer {
     private let edgeStart: [Int32]
     private let edgeBytes: [UInt8]
     private let edgeTargets: [Int32]
-    private var byteTokens: [Int32]
+    private let byteTokens: [Int32]
 
     private struct CompactVocab: Decodable {
         let bos: Int32
@@ -48,11 +50,15 @@ final class ZhiyiTokenizer {
 
     init?(url: URL) {
         guard let data = try? Data(contentsOf: url),
-              let parsed = try? JSONDecoder().decode(CompactVocab.self, from: data) else { return nil }
+              let parsed = try? JSONDecoder().decode(CompactVocab.self, from: data),
+              parsed.max_slots > 0, parsed.context_tokens > 0, parsed.candidate_tokens > 0,
+              [parsed.bos, parsed.eos, parsed.unk, parsed.mask].allSatisfy({ parsed.vocab.indices.contains(Int($0)) })
+        else { return nil }
         bosID = parsed.bos
         eosID = parsed.eos
         unkID = parsed.unk
         maskID = parsed.mask
+        vocabSize = parsed.vocab.count
         maxContextTokens = parsed.context_tokens
         maxCandidateTokens = parsed.candidate_tokens
         maxSlots = parsed.max_slots
@@ -65,7 +71,7 @@ final class ZhiyiTokenizer {
             guard pair.count == 2,
                   case .string(let piece) = pair[0],
                   case .number(let score) = pair[1] else { continue }
-            let id = Int32(index)
+            guard let id = Int32(exactly: index), Float(score).isFinite else { return nil }
             if piece.count == 6, piece.hasPrefix("<0x"), piece.hasSuffix(">") {
                 let hex = piece.dropFirst(3).dropLast(1)
                 if let value = UInt8(hex, radix: 16) {
@@ -117,134 +123,106 @@ final class ZhiyiTokenizer {
         byteTokens = bytes
     }
 
-    func encodeContext(_ text: String) -> [Int32] {
-        encode(text, prependMetaspace: true)
-    }
+    #if AIME_TOKENIZER_AUDIT
+    // Successful rows, successful batches and rejected inputs.
+    private static let audit = Mutex([0, 0, 0])
+    static var calls: [Int] { audit.withLock { $0 } }
+    #endif
 
-    func encodeCandidate(_ text: String) -> [Int32] {
-        encode(text, prependMetaspace: false)
-    }
+    func encodeContext(_ text: String) -> [Int32] { encode(text, mode: 1) }
+    func encodeCandidate(_ text: String) -> [Int32] { encode(text, mode: 0) }
 
-    private func encode(_ raw: String, prependMetaspace: Bool) -> [Int32] {
-        guard !raw.isEmpty else { return [] }
-        let cleaned = raw.replacingOccurrences(of: "<mask>", with: " ")
-        let normalized = cleaned.replacingOccurrences(of: " ", with: "\u{2581}")
-        let prefixed = (prependMetaspace && !normalized.hasPrefix("\u{2581}"))
-            ? ("\u{2581}" + normalized)
-            : normalized
-
-        // Metaspace(split=true): split before every U+2581 (keeping U+2581 on the right chunk).
-        var result = [Int32]()
-        result.reserveCapacity(prefixed.count)
-        let metaspace: Character = "\u{2581}"
-        var start = prefixed.startIndex
-        var idx = prefixed.index(after: start)
-        while idx < prefixed.endIndex {
-            if prefixed[idx] == metaspace {
-                viterbiEncode(prefixed[start..<idx], into: &result)
-                start = idx
-            }
-            idx = prefixed.index(after: idx)
+    private func encode(_ raw: String, mode: UInt32) -> [Int32] {
+        guard !raw.isEmpty, raw.utf8.count <= Self.maxBytes else { return [] }
+        var text = raw
+        var end = UInt32(raw.utf8.count), written: UInt32 = 0
+        return text.withUTF8 { bytes in
+            tokenize(bytes, ends: &end, count: 1, mode: mode, offsets: &written) ?? []
         }
-        if start < prefixed.endIndex {
-            viterbiEncode(prefixed[start..<prefixed.endIndex], into: &result)
+    }
+
+    // Every space can expand to three byte tokens, plus one metaspace per row.
+    // The ABI returns the number of IDs as a signed 32-bit integer.
+    private static let maxRows = 256
+    private static let maxBytes = Int(Int32.max) / 3 - maxRows
+
+    /// Finish Viterbi before truncating each row. Splitting a row can change its optimal prefix.
+    func encodeCandidates(_ texts: [String], limit: Int? = nil) -> [[Int32]] {
+        var result = [[Int32]]()
+        result.reserveCapacity(texts.count)
+        var next = 0
+        while next < texts.count {
+            var bytes = [UInt8]()
+            var ends = [UInt32]()
+            ends.reserveCapacity(min(Self.maxRows, texts.count - next))
+            while next < texts.count, ends.count < Self.maxRows {
+                let text = texts[next]
+                guard text.utf8.count <= Self.maxBytes - bytes.count else { break }
+                bytes.append(contentsOf: text.utf8)
+                ends.append(UInt32(bytes.count))
+                next += 1
+            }
+            guard !ends.isEmpty else { return [] }
+            var offsets = Array(repeating: UInt32(0), count: ends.count)
+            guard let ids = bytes.withUnsafeBufferPointer({
+                tokenize($0, ends: ends, count: ends.count, mode: 0, offsets: &offsets)
+            }), offsets.last == UInt32(ids.count) else { return [] }
+            var start = 0
+            for offset in offsets {
+                let end = Int(offset)
+                guard start <= end, end <= ids.count else { return [] }
+                result.append(Array(ids[start..<end].prefix(max(0, limit ?? (end - start)))))
+                start = end
+            }
         }
         return result
     }
 
-    @inline(__always)
-    private func child(of node: Int, byte: UInt8) -> Int? {
-        var low = Int(edgeStart[node]), high = Int(edgeStart[node + 1])
-        while low < high {
-            let mid = (low + high) >> 1
-            let value = edgeBytes[mid]
-            if value == byte { return Int(edgeTargets[mid]) }
-            if value < byte { low = mid + 1 } else { high = mid }
+    private func tokenize(_ bytes: UnsafeBufferPointer<UInt8>, ends: UnsafePointer<UInt32>, count: Int,
+                          mode: UInt32, offsets: UnsafeMutablePointer<UInt32>) -> [Int32]? {
+        let capacity = 3 * (bytes.count + count)
+        var status: Int32 = -1
+        let ids = [Int32](unsafeUninitializedCapacity: capacity) { out, initialized in
+            status = withTrie { table in
+                aime_tokenize(table, bytes.baseAddress, bytes.count, ends, count, mode, out.baseAddress, capacity, offsets)
+            }
+            initialized = (0...capacity).contains(Int(status)) ? Int(status) : 0
         }
-        return nil
+        #if AIME_TOKENIZER_AUDIT
+        Self.audit.withLock { $0[status != ids.count ? 2 : count > 1 ? 1 : 0] += 1 }
+        #endif
+        return status == ids.count ? ids : nil
     }
 
-    private func viterbiEncode(_ segment: Substring, into out: inout [Int32]) {
-        let utf8 = Array(segment.utf8)
-        let n = utf8.count
-        guard n > 0 else { return }
-
-        var bestScore = Array(repeating: -Float.infinity, count: n + 1)
-        var bestPrev = Array(repeating: -1, count: n + 1)
-        var bestToken = Array(repeating: unkID, count: n + 1)
-        bestScore[0] = 0
-
-        for i in 0..<n {
-            let base = bestScore[i]
-            guard base.isFinite else { continue }
-            var node = 0
-            var matched = false
-            var j = i
-            while j < n, let next = child(of: node, byte: utf8[j]) {
-                node = next
-                j += 1
-                let tid = tokenIDs[node]
-                if tid >= 0 {
-                    matched = true
-                    let candScore = base + scores[node]
-                    if candScore > bestScore[j] {
-                        bestScore[j] = candScore
-                        bestPrev[j] = i
-                        bestToken[j] = tid
+    /// The descriptor and all six buffers are borrowed within the same synchronous call.
+    private func withTrie(_ body: (UnsafePointer<AimeTokenizerTable>) -> Int32) -> Int32 {
+        tokenIDs.withUnsafeBufferPointer { ids in
+            scores.withUnsafeBufferPointer { weights in
+                edgeStart.withUnsafeBufferPointer { starts in
+                    edgeBytes.withUnsafeBufferPointer { edges in
+                        edgeTargets.withUnsafeBufferPointer { targets in
+                            byteTokens.withUnsafeBufferPointer { bytes in
+                                var table = AimeTokenizerTable(
+                                    ids: ids.baseAddress, scores: weights.baseAddress, starts: starts.baseAddress,
+                                    edges: edges.baseAddress, targets: targets.baseAddress, byte_tokens: bytes.baseAddress,
+                                    nodes: ids.count, edge_count: edges.count)
+                                return body(&table)
+                            }
+                        }
                     }
                 }
             }
-            // UTF-8 byte fallback when no vocabulary piece starts at i.
-            if !matched {
-                let step = utf8CharLength(utf8[i])
-                let end = min(n, i + step)
-                let fallbackScore = base - 100.0 * Float(end - i)
-                if fallbackScore > bestScore[end] {
-                    bestScore[end] = fallbackScore
-                    bestPrev[end] = i
-                    bestToken[end] = -2 // sentinel: emit byteTokens[i..<end]
-                }
-            }
         }
-
-        // Backtrack token spans.
-        var spans = [(start: Int, end: Int, token: Int32)]()
-        var pos = n
-        while pos > 0 {
-            let prev = bestPrev[pos]
-            guard prev >= 0 else { break }
-            spans.append((prev, pos, bestToken[pos]))
-            pos = prev
-        }
-        for span in spans.reversed() {
-            if span.token == -2 {
-                for b in span.start..<span.end {
-                    out.append(byteTokens[Int(utf8[b])])
-                }
-            } else {
-                out.append(span.token)
-            }
-        }
-    }
-
-    private func utf8CharLength(_ firstByte: UInt8) -> Int {
-        if firstByte < 0x80 { return 1 }
-        if (firstByte & 0xE0) == 0xC0 { return 2 }
-        if (firstByte & 0xF0) == 0xE0 { return 3 }
-        if (firstByte & 0xF8) == 0xF0 { return 4 }
-        return 1
     }
 }
 
 /// Zero-copy mmap reader for Zhiyi's PQ16 hashed n-gram memory table (1,000,003 × 64).
 final class ZhiyiNGramTable {
-    static let noneID: Int64 = -7
-
     let rows: Int
     let vocabSize: Int
-    private let mapped: Data
-    private let idmap: [Int32]
-    private let codebooksF16: [Float16] // 16 * 256 * 4
+    let mapped: Data
+    let idmap: [Int32]
+    private let codebookBits: [UInt16] // 16 * 256 * 4 binary16 values, shared read-only
     private let codesOffset: Int
 
     init?(url: URL) {
@@ -275,65 +253,69 @@ final class ZhiyiNGramTable {
         }
         idmap = ids
 
-        var cb = Array(repeating: Float16(0), count: codebookFloats)
+        var cb = Array(repeating: UInt16(0), count: codebookFloats)
         let cbStart = 12 + idmapBytes
-        data.withUnsafeBytes { raw in
+        let valid = data.withUnsafeBytes { raw in
             for i in 0..<codebookFloats {
-                cb[i] = Float16(raw.loadUnaligned(fromByteOffset: cbStart + i * 4, as: Float.self))
+                let value = raw.loadUnaligned(fromByteOffset: cbStart + i * 4, as: Float.self)
+                guard abs(value) <= Float(Float16.greatestFiniteMagnitude) else { return false }
+                cb[i] = Float16(value).bitPattern
             }
+            return true
         }
-        codebooksF16 = cb
+        guard valid else { return nil }
+        codebookBits = cb
     }
 
-    @inline(__always)
-    func oldID(for tokenID: Int32) -> Int64 {
-        let idx = Int(tokenID)
-        guard idx >= 0 && idx < vocabSize else { return Self.noneID }
-        return Int64(idmap[idx])
-    }
+    #if AIME_NGRAM_AUDIT
+    private static let audit = Mutex([0, 0, 0, 0])
+    static var calls: [Int] { audit.withLock { $0 } }
+    #endif
 
-    @inline(__always)
-    func hash2(salt: Int64, _ t1: Int64, _ t2: Int64) -> Int {
-        var x = salt &* 0x9E37_79B1 &+ 12345
-        x = (x ^ (t1 &+ 1)) &* 0x100_0000_01B3
-        x = x ^ (x >> 29)
-        x = (x ^ (t2 &+ 1)) &* 0x100_0000_01B3
-        x = x ^ (x >> 29)
-        let mod = x % Int64(rows)
-        return Int(mod < 0 ? mod + Int64(rows) : mod)
-    }
-
-    @inline(__always)
-    func hash3(salt: Int64, _ t1: Int64, _ t2: Int64, _ t3: Int64) -> Int {
-        var x = salt &* 0x9E37_79B1 &+ 12345
-        x = (x ^ (t1 &+ 1)) &* 0x100_0000_01B3
-        x = x ^ (x >> 29)
-        x = (x ^ (t2 &+ 1)) &* 0x100_0000_01B3
-        x = x ^ (x >> 29)
-        x = (x ^ (t3 &+ 1)) &* 0x100_0000_01B3
-        x = x ^ (x >> 29)
-        let mod = x % Int64(rows)
-        return Int(mod < 0 ? mod + Int64(rows) : mod)
-    }
-
-    @inline(__always)
-    func writeRow(_ row: Int, to dst: UnsafeMutablePointer<Float16>) {
-        let base = codesOffset + row * 16
-        mapped.withUnsafeBytes { raw in
-            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            codebooksF16.withUnsafeBufferPointer { cb in
-                guard let cbBase = cb.baseAddress else { return }
-                for p in 0..<16 {
-                    let code = Int(ptr[base + p])
-                    let srcOffset = (p * 256 + code) * 4
-                    let dstOffset = p * 4
-                    dst[dstOffset] = cbBase[srcOffset]
-                    dst[dstOffset + 1] = cbBase[srcOffset + 1]
-                    dst[dstOffset + 2] = cbBase[srcOffset + 2]
-                    dst[dstOffset + 3] = cbBase[srcOffset + 3]
+    /// Borrow the mapped codes and the two small decoded arrays for one synchronous batch.
+    /// Rebinding only changes the view of the Float16 bits, with no numeric conversion.
+    private func lookup(mode: UInt32, ids: [Int32], prefix: Int, markers: [Int32],
+                        output: UnsafeMutableBufferPointer<Float16>) -> Bool {
+        let written = mapped.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            idmap.withUnsafeBufferPointer { map in
+                codebookBits.withUnsafeBufferPointer { bits in
+                    let codes = raw.bindMemory(to: UInt8.self).baseAddress?.advanced(by: codesOffset)
+                    var table = AimeNGramTable(idmap: map.baseAddress, codes: codes, codebooks: bits.baseAddress,
+                                               vocab_size: map.count, rows: rows, codes_len: raw.count - codesOffset)
+                    return output.withMemoryRebound(to: UInt16.self) { dst in
+                        aime_ngram(&table, mode, ids, ids.count, prefix, markers,
+                                   min(markers.count, NeuralReranker.maxCandidates), dst.baseAddress, dst.count)
+                    }
                 }
             }
         }
+        #if AIME_NGRAM_AUDIT
+        Self.audit.withLock { $0[written == output.count ? Int(mode) : 3] += 1 }
+        #endif
+        return written == output.count
+    }
+
+    /// Fill all of tok_ng, including zeros outside the context and candidate spans.
+    func writeTokens(_ ids: [Int32], prefix: Int, markers: [Int32],
+                     to output: UnsafeMutableBufferPointer<Float16>) -> Bool {
+        guard (2...NeuralReranker.maxSequenceLength).contains(ids.count), (2...ids.count).contains(prefix),
+              output.count.isMultiple(of: 128), (ids.count...NeuralReranker.maxSequenceLength).contains(output.count / 128),
+              output.baseAddress != nil else { return false }
+        return lookup(mode: 0, ids: ids, prefix: prefix, markers: markers, output: output)
+    }
+
+    /// Four additional rows used by the sentence and next-word decoder.
+    func writeExtra(_ ids: [Int32], prefix: Int, to output: UnsafeMutableBufferPointer<Float16>) -> Bool {
+        guard (2...NeuralReranker.maxSequenceLength).contains(ids.count), (2...ids.count).contains(prefix),
+              output.count == 4 * 64, output.baseAddress != nil else { return false }
+        return lookup(mode: 1, ids: ids, prefix: prefix, markers: [], output: output)
+    }
+
+    /// Direct reads isolate PQ16 expansion from the model's hash and sequence layout.
+    func writeRows(_ indices: [Int32], to output: UnsafeMutableBufferPointer<Float16>) -> Bool {
+        guard (1...4096).contains(indices.count), output.count == indices.count * 64,
+              indices.allSatisfy({ $0 >= 0 && Int($0) < rows }), output.baseAddress != nil else { return false }
+        return lookup(mode: 2, ids: indices, prefix: 0, markers: [], output: output)
     }
 }
 
@@ -398,13 +380,25 @@ final class NeuralReranker: @unchecked Sendable {
               fm.fileExists(atPath: vocabURL.path),
               fm.fileExists(atPath: ngramURL.path),
               let tok = ZhiyiTokenizer(url: vocabURL),
-              let table = ZhiyiNGramTable(url: ngramURL) else { return nil }
+              let table = ZhiyiNGramTable(url: ngramURL),
+              table.rows == 1_000_003, table.vocabSize == tok.vocabSize else { return nil }
         let config = MLModelConfiguration()
         config.computeUnits = .all
         guard let loaded = try? MLModel(contentsOf: modelURL, configuration: config) else { return nil }
         tokenizer = tok
         ngram = table
         model = loaded
+    }
+
+    /// The decoder's short warm-up uses the smallest shape. Exercise the next
+    /// shape before a growing document makes ranking cross that boundary.
+    /// Synthetic IDs go directly to the encoder, never into the score cache.
+    func prewarmLongerContext() {
+        let size = Self.buckets[1]
+        var ids = [Int32](repeating: tokenizer.unkID, count: size)
+        ids[0] = tokenizer.bosID
+        ids[size - 1] = tokenizer.eosID
+        _ = encode(inputIDs: ids, unitIDs: [Int32](repeating: 0, count: size), prefixLen: size)
     }
 
     /// Build Zhiyi slot units (`f:<syl>` / `p:<prefix>` / `l:<char>`) from typed pinyin spelling.
@@ -479,12 +473,16 @@ final class NeuralReranker: @unchecked Sendable {
     }
 
     /// Low-level scoring directly from pre-built slot unit IDs (used for upstream test-vector verification).
-    func scoreRaw(context: String, unitSlots: [Int32], candidates: [String]) -> [Float]? {
+    func scoreRaw(context: String, unitSlots: [Int32], candidates: [String],
+                  requireCompleteCandidates: Bool = false) -> [Float]? {
         let count = min(candidates.count, Self.maxCandidates)
         guard count >= 2 else { return nil }
 
-        let encodedCandidates = candidates.prefix(count).map {
-            Array(tokenizer.encodeCandidate($0).prefix(tokenizer.maxCandidateTokens))
+        let texts = candidates.count == count ? candidates : Array(candidates.prefix(count))
+        let encodedCandidates = tokenizer.encodeCandidates(texts, limit: requireCompleteCandidates ? nil : tokenizer.maxCandidateTokens)
+        guard encodedCandidates.count == count else { return nil }
+        if requireCompleteCandidates && encodedCandidates.contains(where: { $0.count > tokenizer.maxCandidateTokens }) {
+            return nil
         }
         let candTotal = encodedCandidates.reduce(0) { $0 + $1.count }
         let slots = Array(unitSlots.prefix(tokenizer.maxSlots))
@@ -494,6 +492,7 @@ final class NeuralReranker: @unchecked Sendable {
 
         let ctxBudget = min(tokenizer.maxContextTokens, Self.maxSequenceLength - fixedOverhead)
         let rawCtx = context.isEmpty ? [Int32]() : tokenizer.encodeContext(context)
+        guard context.isEmpty || !rawCtx.isEmpty else { return nil }
         let ctxTokens = rawCtx.count > ctxBudget ? Array(rawCtx.suffix(ctxBudget)) : rawCtx
 
         var inputIDs = [Int32]()
@@ -578,72 +577,24 @@ final class NeuralReranker: @unchecked Sendable {
         memset(idsPtr, 0, seqLen * MemoryLayout<Int32>.stride)
         memset(unitsPtr, 0, seqLen * MemoryLayout<Int32>.stride)
         memset(candPtr, 0, seqLen * MemoryLayout<Float16>.stride)
-        memset(tokNgPtr, 0, seqLen * 128 * MemoryLayout<Float16>.stride)
         memset(markerPtr, 0, Self.maxCandidates * MemoryLayout<Int32>.stride)
 
         for i in 0..<realLen {
             idsPtr[i] = inputIDs[i]
             unitsPtr[i] = unitIDs[i]
         }
-        var markerSet = Set<Int>()
-        markerSet.reserveCapacity(mCount)
         for i in 0..<mCount {
             let pos = Int(markers[i])
             markerPtr[i] = markers[i]
             if pos >= 0 && pos < realLen {
                 candPtr[pos] = 1.0
-                markerSet.insert(pos)
             }
         }
 
-        // Precompute old 256k token IDs for n-gram hashing.
-        var oldIDs = [Int64]()
-        oldIDs.reserveCapacity(realLen)
-        for tid in inputIDs { oldIDs.append(ngram.oldID(for: tid)) }
+        let tokNg = UnsafeMutableBufferPointer(start: tokNgPtr, count: tokNgArr.count)
+        guard ngram.writeTokens(inputIDs, prefix: prefixLen, markers: markers, to: tokNg) else { return nil }
 
-        let c1 = prefixLen >= 2 ? oldIDs[prefixLen - 2] : ZhiyiNGramTable.noneID
-        let c2 = prefixLen >= 3 ? oldIDs[prefixLen - 3] : ZhiyiNGramTable.noneID
-
-        // 1. Context token n-gram keys: 1 <= p < prefixLen - 1
-        if prefixLen > 2 {
-            for p in 1..<(prefixLen - 1) {
-                let prev1 = oldIDs[p - 1]
-                let prev2 = p >= 2 ? oldIDs[p - 2] : ZhiyiNGramTable.noneID
-                let r2 = ngram.hash2(salt: 1, prev1, oldIDs[p])
-                let r3 = ngram.hash3(salt: 2, prev2, prev1, oldIDs[p])
-                let base = tokNgPtr.advanced(by: p * 128)
-                ngram.writeRow(r2, to: base)
-                ngram.writeRow(r3, to: base.advanced(by: 64))
-            }
-        }
-
-        // 2. Candidate token n-gram keys: first marker ..< realLen - 1
-        if mCount > 0 {
-            let firstMarker = Int(markers[0])
-            if firstMarker >= 0 && firstMarker < realLen - 1 {
-                var curStart = firstMarker
-                for p in firstMarker..<(realLen - 1) {
-                    if markerSet.contains(p) { curStart = p }
-                    let off = p - curStart
-                    let prev1: Int64
-                    let prev2: Int64
-                    if off == 0 {
-                        prev1 = c1; prev2 = c2
-                    } else if off == 1 {
-                        prev1 = oldIDs[p - 1]; prev2 = c1
-                    } else {
-                        prev1 = oldIDs[p - 1]; prev2 = oldIDs[p - 2]
-                    }
-                    let r2 = ngram.hash2(salt: 1, prev1, oldIDs[p])
-                    let r3 = ngram.hash3(salt: 2, prev2, prev1, oldIDs[p])
-                    let base = tokNgPtr.advanced(by: p * 128)
-                    ngram.writeRow(r2, to: base)
-                    ngram.writeRow(r3, to: base.advanced(by: 64))
-                }
-            }
-        }
-
-        // 3. Prefix + padding (+ sliding window) attention masks
+        // Prefix + padding (+ sliding window) attention masks
         let totalMask = seqLen * seqLen
         for i in 0..<totalMask {
             fullPtr[i] = Self.maskFill

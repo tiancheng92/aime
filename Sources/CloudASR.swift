@@ -37,18 +37,18 @@ enum CloudASR {
         try settings.verifyDictationUpload(using: config)
         let started = Date()
         let data = try await AIHTTP.send(request, service: "\(provider) 语音识别", session: session)
-        struct Transcription: Decodable { let text: String }
-        guard let reply = try? JSONDecoder().decode(Transcription.self, from: data) else {
+        guard let reply = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let transcript = reply["text"] as? String else {
             throw AIError("\(provider) 语音识别返回的数据格式无效。")
         }
-        let usage = ResponseUsage(data)
+        let usage = ResponseUsage(reply)
         let usd: Double? = if case .openRouter = route { usage?.cost } else { nil }
         // Transcription is usually billed by audio length; a reply without token counts is complete.
         UsageStatistics(databaseURL: settings.databaseURL).recordRequest(
             input: usage?.input, output: usage?.output, total: usage?.total,
             cachedInput: usage?.cachedInput, estimatedUSD: usd, billedByTokens: false, at: started
         )
-        let text = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw AIError("\(provider) 未识别到文字。") }
         return text
     }
@@ -88,7 +88,8 @@ enum CloudASR {
         let channels = u16(format.lowerBound + 2)
         let rate = u32(format.lowerBound + 4)
         let frameBytes = channels * 2
-        guard channels > 0, rate > 0, audio.count >= frameBytes else { return wav }
+        guard channels == 1 || channels == 2, rate > 0, audio.count >= frameBytes,
+              audio.count.isMultiple(of: frameBytes) else { return wav }
         let frames = audio.count / frameBytes
         let window = max(1, rate / 50)  // 20 ms
         var levels: [Double] = []
@@ -96,13 +97,20 @@ enum CloudASR {
         var frame = 0
         while frame < frames {
             let end = min(frames, frame + window)
-            var sum = 0.0
+            // Sum in integer space. Even a full-scale 20 ms window at
+            // 48 kHz fits in 40 bits. A sliced Data may not be aligned.
+            var left: Int64 = 0, right: Int64 = 0
             for index in frame..<end {
                 let at = audio.lowerBound + index * frameBytes
-                let sample = Double(Int16(bitPattern: UInt16(u16(at))))
-                sum += sample * sample
+                let sample = Int64(Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: at, as: Int16.self)))
+                left &+= sample &* sample
+                if channels == 2 {
+                    let other = Int64(Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: at + 2, as: Int16.self)))
+                    right &+= other &* other
+                }
             }
-            levels.append((sum / Double(end - frame)).squareRoot())
+            // A stereo microphone may carry speech on only one side.
+            levels.append((Double(max(left, right)) / Double(end - frame)).squareRoot())
             frame = end
         }
         // Voice is whatever is about 10 dB above the quietest windows or within 30 dB of the loudest, whichever

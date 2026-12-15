@@ -31,9 +31,22 @@ struct TerminalCompletionCheck {
         precondition(dynamic.pathOffer == .files && dynamic.before.isEmpty)
         guard case .line(let query) = Frame("OPEN\t4\t0\t/\t\tPATHS\tZSH") else { fatalError() }
         precondition(query.offersArguments && query.before.isEmpty && !dynamic.offersArguments)
+        precondition(dynamic.request().pathKind == "files" && query.request().pathKind == nil)
+        for kind in ["OPEN", "FILTER"] {
+            guard case .line(let shell) = Frame(kind + "\t8\t0\t/\t\tBARE\tZSH") else { fatalError() }
+            let request = shell.request()
+            let commands = [TerminalCompletionRules.Item(value: "bat", detail: "命令")]
+            let menu = request.menu(arguments: commands)
+            precondition(request.source == nil && request.pathKind == nil && request.menu().isEmpty)
+            precondition(menu.items == commands && menu.argumentPosition(at: 0, in: commands) == 1)
+        }
         precondition(Frame("ARGS\t4\t--color=\t选择颜色\tblue\t") == .arguments(4, [
             .init(value: "--color=", detail: "选择颜色"), .init(value: "blue", detail: "")]))
         precondition(Frame("ARGS\t4") == .arguments(4, []))
+        let full = String(repeating: "\t--flag\t", count: 64)
+        precondition(Frame("ARGS\t4" + full) == .arguments(4, Array(repeating: .init(value: "--flag", detail: ""), count: 64)))
+        precondition(Frame("ARGS\t4" + full + "\t") == nil)
+        precondition(Frame("ARGS\t4" + String(repeating: "\t", count: 1600)) == nil)
         for invalid in ["OPEN\t4\t0\t/\t\tPATHS\tOTHER", "EDIT\t4\t0\t/\t\tPATHS\tZSH",
                         "ARGS\t4\t--x", "ARGS\t4\t\tlabel", "ARGS\t4\t--a|b\tlabel",
                         "ARGS\t4\tbad name\t", "ARGS\t4\t--flag\t\u{1b}[31m",
@@ -64,6 +77,11 @@ struct TerminalCompletionCheck {
         }
         guard case .line(let unicode) = Frame("LINE\t2\t4\t/tmp\t中文😀A -q") else { fatalError() }
         precondition(unicode.before == "中文😀A" && unicode.after == " -q")
+        precondition(Frame("OPEN\t2\t3\t/tmp\t中文") == nil)
+        precondition(Frame("OPEN\t2\t\(Int.max)\t/tmp\tabc") == nil)
+        // ZLE can put the cursor between the base and combining scalar.
+        guard case .line(let accent) = Frame("OPEN\t3\t5\t/tmp\tbat e\u{301}中") else { fatalError() }
+        precondition(accent.before == "bat e" && accent.after == "\u{301}中")
         guard !IsSecureEventInputEnabled(), NSScreen.main != nil else {
             print("终端补全协议通过。系统安全输入已启用或无显示器，跳过真实候选窗交互。")
             return
@@ -108,8 +126,8 @@ struct TerminalCompletionCheck {
     static func checkAppearance(at caret: NSRect) {
         let panel = TerminalCompletionPanel()
         panel.alphaValue = 0
-        let words = [TerminalCompletionRules.Item(value: "bat", detail: "命令"),
-                     TerminalCompletionRules.Item(value: "bash", detail: "命令")]
+        let words = TerminalCompletionRules.Menu(items: [.init(value: "bat", detail: "命令"),
+                                                         .init(value: "bash", detail: "命令")])
         guard let surface = panel.contentView as? CandidatePopoverView,
               let grid = surface.subviews.compactMap({ $0 as? CandidateGrid }).first,
               let tabs = surface.subviews.compactMap({ $0 as? TerminalCompletionTabs }).first,
@@ -135,6 +153,7 @@ struct TerminalCompletionCheck {
             precondition(tabs.isHidden)
             if !CandidateMotion.reduceMotion {
                 precondition(surface.layer?.animation(forKey: "strip-offset") != nil)
+                precondition(!panel.hasShadow, "终端补全入场时不能先显示阴影")
                 precondition(grid.frame.height < CandidateGrid.totalHeight(forRows: words.count))
                 precondition(pill.animation(forKey: "pill-pop") != nil)
                 precondition(panel.present(words, index: 0, selectable: true, at: caret, level: 0))
@@ -162,20 +181,20 @@ struct TerminalCompletionCheck {
                 precondition(panel.present(words, index: 1, selectable: true, at: caret, level: 0))
                 precondition(pill.animation(forKey: "pill-move") != nil, "重复显示同一选择不能中断滑动")
             }
-            let flags = [TerminalCompletionRules.Item(value: "--list-languages", detail: "列出支持的语言")]
+            let flags = TerminalCompletionRules.Menu(items: [.init(value: "--list-languages", detail: "列出支持的语言")])
             precondition(panel.present(flags, index: 0, selectable: true, at: caret, level: 0))
             settle(rows: flags.count, hasTabs: false, at: caret)
             precondition(emblem.frame.midY == grid.convert(pill.frame, to: surface).midY)
             precondition(emblem.frame.minY > divider.frame.maxY, "单条候选的标志不能压到底部分隔线")
             let longKey = pill.frame
-            let short = [TerminalCompletionRules.Item(value: "-h", detail: "帮助")]
+            let short = TerminalCompletionRules.Menu(items: [.init(value: "-h", detail: "帮助")])
             precondition(panel.present(short, index: 0, selectable: true, at: caret, level: 0))
             let shortKey = pill.frame
             precondition(bat.stringValue == "-h" && shortKey.width < longKey.width, "同一位置的新候选应重新测量")
             let detail = labels.first { $0.stringValue == "帮助" }!
             let compactWidth = bat.frame.width
             precondition(detail.alignment == .right)
-            let expanded = [TerminalCompletionRules.Item(value: "-h", detail: "显示完整帮助信息")]
+            let expanded = TerminalCompletionRules.Menu(items: [.init(value: "-h", detail: "显示完整帮助信息")])
             precondition(panel.present(expanded, index: 0, selectable: true, at: caret, level: 0))
             precondition(detail.stringValue == expanded[0].detail && detail.alignment == .left &&
                          bat.frame.width < compactWidth && pill.frame == shortKey,
@@ -185,7 +204,7 @@ struct TerminalCompletionCheck {
                          bat.frame.width == compactWidth && detail.alignment == .right)
             precondition(panel.present(short, index: 0, selectable: true, at: caret, level: 0))
             precondition(!pill.isHidden && pill.frame == shortKey && bat.font == CandidateWindow.makeCandidateFonts().first)
-            let paths = [TerminalCompletionRules.Item(value: "中文 文档.txt", detail: "文件")]
+            let paths = TerminalCompletionRules.Menu(items: [.init(value: "中文 文档.txt", detail: "文件")])
             precondition(panel.present(paths, index: 0, selectable: true, paths: true, otherCount: 9, at: caret, level: 0))
             settle(rows: paths.count, hasTabs: true, at: caret)
             precondition(emblem.frame.midY == grid.convert(pill.frame, to: surface).midY, "标签栏不应影响标志对齐")
@@ -217,10 +236,10 @@ struct TerminalCompletionCheck {
             precondition(panel.present(flags, index: 0, selectable: true, otherCount: 3, at: moved, level: 0))
             precondition(panel.frame == tabbedFrame && !tabs.isHidden && grid.frame.height == tabbedHeight)
             panel.dismiss(animated: true)
-            precondition(!panel.isPresenting)
+            precondition(!panel.isPresenting && (!panel.isVisible || !panel.hasShadow))
             precondition(panel.present(words, index: 0, selectable: false, at: caret, level: 0))
             RunLoop.current.run(until: Date().addingTimeInterval(0.28))
-            precondition(panel.isPresenting && tabs.isHidden && tab.isHidden, "旧退场回调不能关闭新窗口")
+            precondition(panel.isPresenting && panel.hasShadow && tabs.isHidden && tab.isHidden, "旧退场回调不能关闭新窗口")
             precondition(pill.isHidden && !panel.frame.intersects(caret))
             panel.dismiss()
             precondition(!panel.isVisible && labels.allSatisfy { $0.stringValue.isEmpty })
@@ -256,11 +275,18 @@ struct TerminalCompletionCheck {
         func panel() -> TerminalCompletionPanel? {
             app.windows.compactMap { $0 as? TerminalCompletionPanel }.first { $0.isVisible }
         }
+        var checks = 0, measurements = 0
         func key(_ code: Int, _ modifiers: NSEvent.ModifierFlags = []) {
             let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
                 windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false,
                 keyCode: UInt16(code))!
-            completion.observe(event, pid: getpid()) { (caret, 0) }
+            completion.observe(event, pid: getpid(), placement: .init(isCurrent: {
+                checks += 1
+                return !exists("blurred")
+            }, measure: {
+                measurements += 1
+                return (caret, 0)
+            }))
         }
         wait("private sockets") {
             ["completion.sock", "focus.sock"].allSatisfy { fm.fileExists(atPath: directory.appendingPathComponent($0).path) }
@@ -282,7 +308,7 @@ struct TerminalCompletionCheck {
                 time.sleep(0.01)
         # Keep the old window visible while holding back the new ARGS.
         # Neither navigation nor Return may use a row from the previous SHOW.
-        for action in (b"NEXT", b"ACCEPT"):
+        for action in (b"NEXT", b"ACCEPT", b"BLUR"):
             name = action.decode()
             ready("ready"+name); wait("type"+name)
             pid, master = pty.fork()
@@ -294,8 +320,15 @@ struct TerminalCompletionCheck {
                         assert stream.readline() == b"MODE\tTAB\n"
                         conn.sendall(b"OPEN\t1\t6\t/tmp\tgit sw\n")
                         assert stream.readline() == b"SHOW\t1\n"
-                        conn.sendall(b"FILTER\t2\t6\t/tmp\tgit sw\tPATHS\tZSH\n"+action+b"\t2\n")
-                        assert stream.readline() == b"CLOSE\t2\n"
+                        if action == b"BLUR":
+                            # Even a valid cached anchor cannot authorize an edit after a focus switch.
+                            ready("blurred")
+                            conn.sendall(b"ACCEPT\t1\n")
+                            assert stream.readline() == b"CLOSE\t1\n"
+                            (home/"blurred").unlink()
+                        else:
+                            conn.sendall(b"FILTER\t2\t6\t/tmp\tgit sw\tPATHS\tZSH\n"+action+b"\t2\n")
+                            assert stream.readline() == b"CLOSE\t2\n"
                 os._exit(0)
             assert os.waitpid(pid, 0)[1] == 0, name
             os.close(master)
@@ -396,7 +429,7 @@ struct TerminalCompletionCheck {
         """#, root.path]
         try child.run()
         defer { if child.isRunning { child.terminate() } }
-        for action in ["NEXT", "ACCEPT"] {
+        for action in ["NEXT", "ACCEPT", "BLUR"] {
             wait("ready \(action)") { exists("ready\(action)") }
             key(kVK_Tab)
             signal("type\(action)")
@@ -451,6 +484,8 @@ struct TerminalCompletionCheck {
                 completion.configure(.init())
                 precondition(panel() == nil)
             }
+            let beforeNavigation = (checks, measurements)
+            if i == 3 { precondition(completion.isEditing) }
             signal("accept\(i)")
             if i == 4 || i == 6 {
                 func visible(_ text: String, in view: NSView) -> Bool {
@@ -486,6 +521,13 @@ struct TerminalCompletionCheck {
                 signal("childFiles")
             }
             wait("dismiss \(i)") { panel() == nil }
+            if i == 3 {
+                // Three page switches, three moves and Enter all revalidate
+                // focus, using the anchor already corrected after redraw.
+                precondition(checks - beforeNavigation.0 == 7 && measurements == beforeNavigation.1,
+                             "导航与确认应逐次验证焦点，不再读取光标和窗口层级")
+                precondition(!completion.isEditing)
+            }
         }
         wait("child exit") { !child.isRunning }
         precondition(child.terminationStatus == 0)

@@ -96,7 +96,7 @@
     emulate -L zsh
     # Bump when the shell integration or its catalog changes. Older scripts
     # had no revision and used the mere presence of a widget as a guard.
-    local revision=11
+    local revision=12
     [[ ${_aime_completion_revision-} == "$revision" && ${+functions[_aime_completion_start]} == 1 ]] && return 0
     zmodload zsh/net/socket zsh/system zsh/parameter zsh/zselect zsh/langinfo zsh/datetime 2>/dev/null || return 0
     [[ ${langinfo[CODESET]:u} == UTF-8 ]] || return 0
@@ -182,12 +182,10 @@
         literal[component_end]=${3:-${#literal[tail]}}
     }
 
-    # Decode a path without evaluating it. The completion widget's PREFIX
-    # can be re-quoted by ZLE, particularly for paths like dir/"my file".
-    # Keep raw offsets for editing and literal text for filename matching.
-    _aime_completion_literal() {
-        local raw=$1 char quote='' at_cursor='' left='' right='' decoded='' escaped=''
-        local -i cut=$2 i=1 closing=0 slash=0
+    # Decode mixed quoting and escapes into _aime_completion_literal's locals.
+    _aime_completion_decode() {
+        local char quote='' decoded=''
+        local -i i=1
         # Zsh string subscripts rescan a multibyte prefix on each lookup.
         # Split once and keep indexing in ZLE characters, not UTF-8 bytes.
         local -a chars=( "${(@s::)raw}" )
@@ -237,6 +235,35 @@
             at_cursor=$quote left=$decoded
         else
             right=$decoded
+        fi
+    }
+
+    # Decode a path without evaluating it. The completion widget's PREFIX
+    # can be re-quoted by ZLE, particularly for paths like dir/"my file".
+    # Keep raw offsets for editing and literal text for filename matching.
+    _aime_completion_literal() {
+        local raw=$1 at_cursor='' left='' right='' escaped=''
+        local outer=$raw[1] body=$raw[2,-1]
+        local -i cut=$2 closing=0 slash=0
+        # A single quoted span needs only two slices, even on a long path.
+        # A closing quote at the caret still belongs to the original suffix.
+        if [[ ( $outer == "'" || $outer == '"' ) && ${body%"$outer"} != *"$outer"* &&
+              ( $outer == "'" || $body != *[\\\$\`]* ) ]]; then
+            if [[ $body == *"$outer" ]]; then
+                (( cut < ${#raw} )) || return 1
+                body=${body%"$outer"}
+                closing=1
+            fi
+            at_cursor=$outer
+            if (( cut < 0 )); then
+                left=$body
+            else
+                left=${body:0:$(( cut - 1 ))}
+                right=${body:$(( cut - 1 ))}
+                [[ $right != */* ]] || slash=$(( ${#${right%%/*}} + 1 ))
+            fi
+        else
+            _aime_completion_decode || return 1
         fi
         # Only offer literal path arguments. Never expand a quoted tilde.
         local full=$left$escaped$right
@@ -289,10 +316,16 @@
     # Keep the original bytes, including spacing, on both sides of the edit.
     _aime_completion_segment() {
         [[ ${#BUFFER} -lt 2048 && $BUFFER != *[[:cntrl:]]* ]] || return 1
-        local word
+        local word padding
         local -i pos=0 start=0 separated=0 has_word=0 boundary=0 active=0
         for word in "${(@Z+c+)BUFFER}"; do
-            while [[ $BUFFER[pos+1] == ' ' ]]; do (( ++pos )); done
+            if [[ $BUFFER[pos+1] == ' ' ]]; then
+                (( ++pos ))
+                if [[ $BUFFER[pos+1] == ' ' ]]; then
+                    padding=${${BUFFER:$pos}%%[^\ ]*}
+                    (( pos += ${#padding} ))
+                fi
+            fi
             # Decline syntax that the lexer normalized or could not finish.
             [[ ${BUFFER:$pos:${#word}} == "$word" ]] || return 1
             case $word in

@@ -5,6 +5,11 @@ struct TerminalCompletionRulesCheck {
     typealias Rules = TerminalCompletionRules
 
     static func main() {
+        precondition(Rules.native && Rules.completionNative, "The compiled terminal catalog and Rust core are required")
+        #if AIME_COMPLETION_AUDIT
+        let cases = CompletionCases.verify()
+        print("CompletionCases verified \(cases) cases")
+        #endif
         let flags = Rules.optionPage(beforeCursor: "bat ")
         let extra = Rules.Item(value: "--runtime", detail: "Available in this shell")
         precondition(flags.contains(.init(value: "--language=", detail: "指定语法高亮语言")))

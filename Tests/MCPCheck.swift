@@ -141,6 +141,26 @@ enum MCPCheck {
         let matchedWords = list.json?["words"] as! [[String: Any]]
         precondition(matchedWords[0]["weight"] as? Int == 99)
 
+        let info = toolPayload(server.handleRequestLine(encode([
+            "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+            "params": ["name": "get_lexicon_info", "arguments": [:]]
+        ]))!)
+        precondition(info.json?["personal_word_count"] as? Int == 5 && info.json?["pending_learning_count"] as? Int == 0)
+        for query in ["", "  ", "Z", "之", "不存在"] {
+            let all = try lexicon.personalWords(matching: query)
+            for offset in [0, 1, 4, 5, Int.max] {
+                let page = toolPayload(server.handleRequestLine(encode([
+                    "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                    "params": ["name": "list_personal_words", "arguments": ["query": query, "limit": 2, "offset": offset]]
+                ]))!)
+                precondition(page.json?["total_matched"] as? Int == all.count)
+                let words = page.json?["words"] as! [[String: Any]]
+                let expected = all.dropFirst(offset).prefix(2)
+                precondition(words.compactMap { $0["text"] as? String } == expected.map(\.term))
+                precondition(words.compactMap { $0["code"] as? String } == expected.map(\.code))
+            }
+        }
+
         // Validate the whole batch before deleting any reading.
         func remove(_ words: [[String: Any]]) -> (isError: Bool, text: String, json: [String: Any]?) {
             toolPayload(server.handleRequestLine(encode([

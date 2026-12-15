@@ -94,6 +94,18 @@ enum CloudASRCheck {
         try CloudASR.validateWAV(trimmed)
         let seconds = Double(trimmed.count - 44) / Double(rate * 2)
         precondition(abs(seconds - 1.5) < 0.05, "裁掉首尾静音后应保留语音与前后各 0.5 秒：\(seconds)")
+        // Speakers on different channels must both survive the cut.
+        var stereo = [Int16](repeating: 0, count: rate * 10)
+        for i in 0..<(rate / 2) {
+            stereo[rate * 3 + 2 * i] = .min
+            stereo[rate * 6 + 2 * i + 1] = .max
+        }
+        var stereoWav = wave(rate: rate, channels: 2, frames: rate * 5)
+        stereoWav.replaceSubrange(44..<stereoWav.count, with: stereo.withUnsafeBytes { Data($0) })
+        let cropped = CloudASR.trimSilence(stereoWav)
+        try CloudASR.validateWAV(cropped)
+        precondition(cropped.dropFirst(44) == stereoWav[(44 + rate * 4)..<(44 + rate * 16)],
+                     "双声道只应裁去两端各一秒的静音")
         // Hold-to-talk with no real silence: gaps between words, a loud phrase, then a soft trailing word.
         func tone(_ seconds: Double, _ amplitude: Double) -> [Int16] {
             (0..<Int(seconds * Double(rate))).map { Int16(amplitude * sin(Double($0) * 2 * .pi * 220 / Double(rate))) }

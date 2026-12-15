@@ -168,6 +168,7 @@ final class TerminalCompletionPanel: NSPanel {
         emblem.refreshColors()
         if reduced {
             if isDismissing { dismiss(); return }
+            background.setShadow(true)
             stopGeometry()
             if let destination { place(destination) }
             background.layer?.removeAllAnimations()
@@ -283,15 +284,14 @@ final class TerminalCompletionPanel: NSPanel {
     }
 
     // Highlight just the name and align the descriptions in a separate column.
-    private func arrangeRows(_ items: [TerminalCompletionRules.Item], layout: Layout, paths: Bool) -> NSRect? {
+    private func arrangeRows(_ page: [TerminalCompletionRules.Item], layout: Layout, paths: Bool) -> NSRect? {
         let left = grid.leadingInset
         let right = layout.frame.width - CandidateGrid.horizontalInset
-        let page = items[layout.start..<(layout.start + layout.count)]
         let shortDetails = paths || page.allSatisfy { $0.detail.dropFirst(4).isEmpty }
         let split = shortDetails ? right - 70 : left + floor((right - left) / 2)
         for (i, row) in rows.enumerated() {
             guard i < layout.count else { row.hide(); continue }
-            let item = items[layout.start + i]
+            let item = page[i]
             let current = selected == i
             let content = Row.Content(item: item, selected: current, paths: paths,
                                       shortDetails: shortDetails, width: layout.frame.width)
@@ -333,7 +333,9 @@ final class TerminalCompletionPanel: NSPanel {
         return selected.map { rows[$0].keyFrame }
     }
 
-    func present(_ items: [TerminalCompletionRules.Item], index: Int, selectable: Bool, paths: Bool = false, otherCount: Int = 0, legacy: Bool = false, alternateKey: Bool = false, at caret: NSRect, level: Int) -> Bool {
+    func present(_ items: TerminalCompletionRules.Menu, index: Int, selectable: Bool, paths: Bool = false,
+                 otherCount: Int = 0, legacy: Bool = false, alternateKey: Bool = false,
+                 at caret: NSRect, level: Int) -> Bool {
         let hasTabs = otherCount > 0
         let sameLine = lastCaret.map { abs($0.midY - caret.midY) < caret.height / 2 } ?? false
         guard let visible = NSScreen.screens.first(where: {
@@ -367,14 +369,17 @@ final class TerminalCompletionPanel: NSPanel {
         if opening || headerChanged || displayLink != nil || currentFrame != layout.frame {
             move(to: layout, opening: opening, follow: follow)
         }
-        let target = arrangeRows(items, layout: layout, paths: paths)
+        // A menu can contain thousands of packed rows. Decode this page once
+        // for sizing, drawing and the action hint.
+        let page = items.page(layout.start..<(layout.start + layout.count))
+        let target = arrangeRows(page, layout: layout, paths: paths)
         let hint: String
         if !selectable {
             hint = "仅提示  ·  Tab 使用终端原生补全"
         } else if legacy {
             hint = "⌃X 再按 ,  下一项     ⌃X 再按 \(alternateKey ? ";" : ".")  补入"
         } else {
-            let action = paths && items[index].value.hasSuffix("/") ? "进入目录" : "补入"
+            let action = paths && page[index - layout.start].value.hasSuffix("/") ? "进入目录" : "补入"
             hint = "Tab / ↓ 下一项    ↑ 上一项    ↩ \(action)    Esc 取消"
         }
         let position = selectable ? "\(index + 1) / \(items.count)" : ""
@@ -394,10 +399,7 @@ final class TerminalCompletionPanel: NSPanel {
         }
         if opening {
             emblem.signal(entering: true)
-            if !CandidateMotion.reduceMotion, let layer = background.layer {
-                CandidateMotion.transition(layer, entering: true, caretOffset: caretOffset,
-                                           resume: isDismissing ? { self.cancelDismissal() } : nil)
-            } else if isDismissing { cancelDismissal() }
+            background.appear(caretOffset: caretOffset, resume: isDismissing ? { self.cancelDismissal() } : nil)
         } else if let previous, let selected, previous != selected {
             emblem.signal(towardRight: selected > previous)
         }
@@ -420,6 +422,8 @@ final class TerminalCompletionPanel: NSPanel {
         if animated, isVisible, !CandidateMotion.reduceMotion, let layer = background.layer {
             guard !isDismissing else { return }
             isDismissing = true
+            // Suppress the same WindowServer rim as the composition panel.
+            background.setShadow(false)
             let token = dismissal
             CATransaction.begin()
             CATransaction.setCompletionBlock { [weak self] in
@@ -430,11 +434,12 @@ final class TerminalCompletionPanel: NSPanel {
             CATransaction.commit()
             return
         }
+        orderOut(nil)
         if isDismissing { cancelDismissal() }
+        background.setShadow(true)
         lastSide = nil
         lastCaret = nil
         selected = nil
-        orderOut(nil)
         tabs.reset()
         emblem.stopSignal()
         background.layer?.removeAllAnimations()

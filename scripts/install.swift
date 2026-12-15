@@ -40,6 +40,22 @@ func enabledIDs(_ id: String) -> Set<String> {
     Set(sources(id).filter { property($0, kTISPropertyInputSourceIsEnabled) == true }.map(sourceID))
 }
 
+func sourceReady() -> Bool {
+    guard expectedIDs.isSubset(of: enabledIDs(bundleID)) else { return false }
+    let query: [String: Any] = [
+        kTISPropertyBundleID as String: bundleID,
+        kTISPropertyInputSourceID as String: modeID,
+        kTISPropertyInputSourceIsSelectCapable as String: true
+    ]
+    // Also check the active list. An enabled mode may not be selectable yet.
+    return (TISCreateInputSourceList(query as CFDictionary, false)?.takeRetainedValue() as? [TISInputSource])?.first != nil
+}
+
+func sessionLocked() -> Bool {
+    let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+    return session?["CGSSessionScreenIsLocked"] as? Bool == true
+}
+
 func waitUntil(_ done: () -> Bool) -> Bool {
     let deadline = ProcessInfo.processInfo.systemUptime + 5
     while !done(), ProcessInfo.processInfo.systemUptime < deadline {
@@ -186,32 +202,32 @@ func atomicMove(_ from: URL, _ to: URL, swap: Bool) throws {
     }
 }
 
-func registrationPending(registered: Set<String>, enabled: Set<String>) -> String? {
+func registrationPending(registered: Set<String>, enabled: Set<String>, retry: String = "scripts/install.sh") -> String? {
     let required = expectedIDs
     let settings = "「系统设置 → 键盘 → 文本输入 → 编辑 → ＋」"
     if registered.isEmpty {
-        return "当前登录会话尚未识别 AIME。请退出 macOS 用户再重新登录，到\(settings)检查并按需添加 AIME，然后重新运行 scripts/install.sh。"
+        return "当前登录会话尚未识别 AIME。请退出 macOS 用户再重新登录，到\(settings)检查并按需添加 AIME，然后重新运行 \(retry)。"
     }
     if !required.isSubset(of: registered) {
-        return "当前登录会话只识别了部分 AIME 输入源。请重新登录 macOS，到\(settings)检查 AIME，然后重新运行 scripts/install.sh。"
+        return "当前登录会话只识别了部分 AIME 输入源。请重新登录 macOS，到\(settings)检查 AIME，然后重新运行 \(retry)。"
     }
     if !required.isSubset(of: enabled) {
-        return "macOS 已识别 AIME，输入源尚未启用。请在\(settings)添加 AIME，然后重新运行 scripts/install.sh。"
+        return "macOS 已识别 AIME，输入源尚未启用。请在\(settings)添加 AIME，然后重新运行 \(retry)。"
     }
     return nil
 }
 
-func prepareInputSource(_ app: URL) throws {
+func prepareInputSource(_ app: URL, retry: String = "scripts/install.sh") throws {
     try register(app)
     // The parent and mode can arrive at different times. Obtain fresh TIS references after registration.
     let appeared = waitUntil({ expectedIDs.isSubset(of: Set(sources(bundleID).map(sourceID))) })
     var enableError: Error?
     if appeared {
-        do { try setEnabled(bundleID, expectedIDs) }
+        do { try setEnabled(bundleID, expectedIDs.union(enabledIDs(bundleID))) }
         catch { enableError = error }
         if waitUntil({ expectedIDs.isSubset(of: enabledIDs(bundleID)) }) { return }
     }
-    if let reason = registrationPending(registered: Set(sources(bundleID).map(sourceID)), enabled: enabledIDs(bundleID)) {
+    if let reason = registrationPending(registered: Set(sources(bundleID).map(sourceID)), enabled: enabledIDs(bundleID), retry: retry) {
         throw failure([reason, enableError?.localizedDescription].compactMap { $0 }.joined(separator: " "))
     }
 }
@@ -240,6 +256,20 @@ func install(identity: String) throws {
     try installStaged(copy, upgrading: upgrading, removeStage: &removeStage)
 }
 #endif
+
+// The login window can hide third-party sources even from the full TIS list.
+let lockedSourceMessage = "屏幕已锁定，系统可能暂时隐藏 AIME。请解锁后再检查输入源。"
+
+// Repair only the installed bundle. A newer, untested build may exist in dist.
+func repairInputSource(identity: String) throws {
+    try verify(destination, id: bundleID, identity: identity)
+    if sourceReady() { return }
+    guard !sessionLocked() else { throw failure(lockedSourceMessage) }
+    try prepareInputSource(destination, retry: "scripts/install.sh --repair-source")
+    guard waitUntil(sourceReady) else {
+        throw failure("AIME 已启用，但当前登录会话仍无法选择主输入模式。请检查系统键盘设置。")
+    }
+}
 
 func installStaged(_ copy: URL, upgrading: Bool, removeStage: inout Bool) throws {
     let originalID = currentID()
@@ -339,21 +369,37 @@ do {
     if CommandLine.arguments.dropFirst() == ["--status"] {
         if try !exists(destination) {
             print("当前用户尚未安装 AIME。")
+        } else if sourceReady() {
+            print("已启用输入源：\(modeID)" + (currentID() == modeID ? "（当前选中）" : "（可切换）"))
+        } else if sessionLocked() {
+            print(lockedSourceMessage)
         } else {
-            let message = registrationPending(registered: Set(sources(bundleID).map(sourceID)), enabled: enabledIDs(bundleID))
-            print(message ?? "已启用输入源：\(modeID)")
+            let message = registrationPending(registered: Set(sources(bundleID).map(sourceID)), enabled: enabledIDs(bundleID),
+                                              retry: "scripts/install.sh --repair-source")
+            print("可先执行 scripts/install.sh --repair-source 修复已安装的 AIME。")
+            print(message ?? "AIME 主输入模式暂时不可选。")
         }
         exit(0)
     }
-    guard CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--install",
+    guard CommandLine.arguments.count == 3, ["--install", "--repair-source"].contains(CommandLine.arguments[1]),
           CommandLine.arguments[2].range(of: "^[A-Fa-f0-9]{40}$", options: .regularExpression) != nil else {
         throw failure("请使用 scripts/install.sh 安装。")
     }
-    try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+    let repair = CommandLine.arguments[1] == "--repair-source"
+    if repair {
+        guard try exists(destination) else { throw failure("当前用户尚未安装 AIME，无法修复输入源。") }
+    } else {
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
     let fd = open(directory.path, O_RDONLY | O_DIRECTORY)
     guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw failure("无法锁定安装目录，请检查是否有另一个安装正在进行。") }
     defer { close(fd) }
-    try install(identity: CommandLine.arguments[2])
+    if repair {
+        try repairInputSource(identity: CommandLine.arguments[2])
+        print("已确认 AIME 输入源已启用且可切换。")
+    } else {
+        try install(identity: CommandLine.arguments[2])
+    }
 } catch {
     FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
     exit(1)

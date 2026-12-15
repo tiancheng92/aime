@@ -16,7 +16,7 @@ enum DictationText {
     }
 
     private struct Word {
-        var text: String
+        let text: Substring
         var after = Pause.none
         var mark: Character = "。"
     }
@@ -24,84 +24,94 @@ enum DictationText {
     /// Removes redundant hesitation words set apart by pauses, turns spoken pauses (..、…) into commas and drops
     /// spaces next to Chinese text: "我想一下..啊..叫那个小李来修一下 啊 那个 bug" → "我想一下，叫那个小李来修一下bug".
     static func clean(_ text: String) -> String {
-        let chars = Array(text)
+        // Live transcription revisits the entire confirmed prefix on each
+        // partial result. Slice the original text instead of copying its characters.
         var words: [Word] = []
-        var current = ""
-        func pause(_ kind: Pause, mark: Character = "。") {
-            if !current.isEmpty { words.append(Word(text: current)); current = "" }
-            guard !words.isEmpty else { return }
-            if kind > words[words.count - 1].after { words[words.count - 1].after = kind }
-            if kind == .stop { words[words.count - 1].mark = mark }
-        }
-        for (index, char) in chars.enumerated() {
-            switch char {
-            case " ", "\t", "\u{3000}": pause(.space)
-            case "，", ",", "、", "…", "~", "～": pause(.comma)
-            case "。", "！", "？", "；", "\n": pause(.stop, mark: char)
-            case "!", "?", ";": pause(.stop, mark: ["!": "！", "?": "？", ";": "；"][char]!)
+        var start = text.startIndex
+        for index in text.indices {
+            let char = text[index]
+            let kind: Pause
+            var mark: Character = "。"
+            guard let scalar = char.unicodeScalars.first, char.unicodeScalars.count == 1 else { continue }
+            switch scalar {
+            case " ", "\t", "\u{3000}": kind = .space
+            case "，", ",", "、", "…", "~", "～": kind = .comma
+            case "。", "！", "？", "；", "\n": kind = .stop; mark = char
+            case "!": kind = .stop; mark = "！"
+            case "?": kind = .stop; mark = "？"
+            case ";", "\u{037E}": kind = .stop; mark = "；" // Canonically equivalent semicolons.
             case ".":
                 // A period inside a number or a Latin word (3.5, v1.2) is not a pause.
-                let previous = index > 0 ? chars[index - 1] : " "
-                let next = index + 1 < chars.count ? chars[index + 1] : " "
-                if previous.isASCII, next.isASCII, previous.isLetter || previous.isNumber, next.isLetter || next.isNumber {
-                    current.append(char)
-                } else {
-                    pause(.comma)
-                }
-            default: current.append(char)
+                let next = text.index(after: index)
+                if index > start, next < text.endIndex,
+                   isLatinOrDigit(text[text.index(before: index)]), isLatinOrDigit(text[next]) { continue }
+                kind = .comma
+            default: continue
+            }
+            if start < index { words.append(Word(text: text[start..<index])) }
+            start = text.index(after: index)
+            if let last = words.indices.last {
+                words[last].after = max(words[last].after, kind)
+                if kind == .stop { words[last].mark = mark }
             }
         }
-        if !current.isEmpty { words.append(Word(text: current)) }
+        if start == text.startIndex { return text }
+        if start < text.endIndex { words.append(Word(text: text[start...])) }
 
-        var kept: [Word] = []
-        for (index, word) in words.enumerated() {
-            let apartBefore = index == 0 || words[index - 1].after != .none
-            let apart = apartBefore && (word.after != .none || index == words.count - 1)
-            let redundant = apart && words.count > 1
-                && (hesitations.contains(word.text.lowercased()) || fillers.contains(word.text))
+        var result = ""
+        result.reserveCapacity(text.utf8.count)
+        var pending: Word?
+        for word in words {
+            // All words are already bounded by pauses. Keep a lone hesitation.
+            let redundant = words.count > 1
+                && (hesitations.contains(word.text.lowercased()) || fillers.contains(String(word.text)))
             if redundant {
                 // The word's pause joins the previous one, so a sentence end after a filler survives.
-                if var last = kept.popLast() {
-                    if word.after > last.after { last.after = word.after; last.mark = word.mark }
-                    kept.append(last)
+                if let last = pending, word.after > last.after {
+                    pending?.after = word.after
+                    pending?.mark = word.mark
                 }
                 continue
             }
-            kept.append(word)
-        }
-        guard !kept.isEmpty else { return tidy(text) }
-
-        var result = ""
-        for (index, word) in kept.enumerated() {
-            result += word.text
-            let last = index == kept.count - 1
-            switch word.after {
-            case .none: break
-            case .space:
-                if !last, let end = word.text.last, let next = kept[index + 1].text.first,
-                   !isChinese(end), !isChinese(next) { result += " " }
-            case .comma:
-                if !last { result += "，" }
-            case .stop:
-                result.append(word.mark)
+            if let last = pending {
+                switch last.after {
+                case .none: break
+                case .space:
+                    if let end = last.text.last, let next = word.text.first,
+                       !isChinese(end), !isChinese(next) { result.append(" ") }
+                case .comma: result.append("，")
+                case .stop: result.append(last.mark)
+                }
             }
+            result += word.text
+            pending = word
         }
+        guard let last = pending else { return tidy(text) }
+        if last.after == .stop { result.append(last.mark) }
         return result
     }
 
     /// Drops spaces the recognizer puts next to Chinese characters or full-width punctuation ("会 ，记得" → "会，记得").
     static func tidy(_ text: String) -> String {
-        let chars = Array(text)
+        guard text.utf8.contains(32) || text.unicodeScalars.contains("\u{3000}") else {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         var result = ""
-        var index = 0
-        while index < chars.count {
-            guard chars[index] == " " || chars[index] == "\u{3000}" else { result.append(chars[index]); index += 1; continue }
-            var end = index
-            while end < chars.count, chars[end] == " " || chars[end] == "\u{3000}" { end += 1 }
-            if index > 0, end < chars.count, !isChinese(chars[index - 1]), !isChinese(chars[end]) { result.append(" ") }
-            index = end
+        result.reserveCapacity(text.utf8.count)
+        var previous: Character?
+        var space = false
+        for char in text {
+            if char == " " || char == "\u{3000}" { space = true; continue }
+            if space, let previous, !isChinese(previous), !isChinese(char) { result.append(" ") }
+            result.append(char)
+            previous = char
+            space = false
         }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isLatinOrDigit(_ char: Character) -> Bool {
+        char.isASCII && (char.isLetter || char.isNumber)
     }
 
     private static func isChinese(_ char: Character) -> Bool {

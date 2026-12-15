@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// One keyboard slip in a frequent word. The index contains canonical readings only.
 /// No live Rime session or user dictionary is touched while exploring alternate inputs.
@@ -8,74 +9,134 @@ struct PinyinTypoCorrection: Sendable {
         let frequency: Int
     }
 
-    struct Match {
+    struct Match: Equatable {
         let spelling: String
         let word: String
         let wholeWord: Bool
         let confident: Bool
     }
 
+    /// scripts/prepare-typo-index.py stores TSV byte offsets and frequencies.
+    /// Keep the dictionary mapped and materialize only the words that hit.
+    private struct CompiledWords: Sendable {
+        let source: Data
+        let table: Data
+        let slots: Int
+        var codes: Data { table[(44 + slots * 8)...] }
+
+        init?(_ url: URL) {
+            let binary = url.deletingPathExtension().appendingPathExtension("bin")
+            guard let data = try? Data(contentsOf: binary, options: .mappedIfSafe),
+                  data.count > 44, data.starts(with: "AIMETYP1".utf8),
+                  let text = try? Data(contentsOf: url, options: .mappedIfSafe), !text.isEmpty else { return nil }
+            let count = data.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 40, as: UInt32.self))) }
+            guard count.nonzeroBitCount == 1, 44 + count * 8 < data.count else { return nil }
+            var digest = SHA256()
+            digest.update(data: text)
+            digest.update(data: data.dropFirst(40))
+            guard digest.finalize().elementsEqual(data[8..<40]) else { return nil }
+            source = text
+            table = data
+            slots = count
+        }
+
+        func entry(for key: UnsafeBufferPointer<UInt8>) -> Entry? {
+            guard (1...22).contains(key.count) else { return nil }
+            let hash = key.reduce(UInt32(2166136261)) { ($0 ^ UInt32($1)) &* 16777619 }
+            return table.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Entry? in
+                source.withUnsafeBytes { (text: UnsafeRawBufferPointer) -> Entry? in
+                    var slot = Int(hash) & (slots - 1)
+                    for _ in 0..<slots {
+                        let pos = 44 + slot * 8
+                        let start = Int(UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: pos, as: UInt32.self))) - 1
+                        let end = start + key.count
+                        guard start >= 0 else { return nil }
+                        if end < text.count, text[end] == 9, text[start..<end].elementsEqual(key) {
+                            let freq = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: pos + 4, as: UInt32.self))
+                            let term = text[(end + 1)...].prefix { $0 != 9 }
+                            return Entry(word: String(decoding: term, as: UTF8.self), frequency: Int(freq))
+                        }
+                        slot = (slot + 1) & (slots - 1)
+                    }
+                    return nil
+                }
+            }
+        }
+    }
+
+    private let compiled: CompiledWords?
     private let words: [String: Entry]
 
+    private func entry(for code: String) -> Entry? {
+        guard let compiled else { return words[code] }
+        var code = code
+        return code.withUTF8 { compiled.entry(for: $0) }
+    }
+
+    let lookup: NativeTypoIndex?
+
     init(resources: URL?) {
+        let url = resources?.appendingPathComponent("typo-words.tsv")
+        compiled = url.flatMap(CompiledWords.init)
+        if let compiled {
+            words = [:]
+            lookup = NativeTypoIndex(serializedCodes: compiled.codes)
+            return
+        }
         var index = [String: Entry]()
-        if let url = resources?.appendingPathComponent("typo-words.tsv"),
-           let text = try? String(contentsOf: url, encoding: .utf8) {
+        if let url, let text = try? String(contentsOf: url, encoding: .utf8) {
             index.reserveCapacity(32_000)
             for row in text.split(separator: "\n") {
                 let fields = row.split(separator: "\t")
-                guard fields.count == 3, let frequency = Int(fields[2]) else { continue }
+                guard fields.count == 3, (1...22).contains(fields[0].utf8.count),
+                      fields[0].utf8.allSatisfy({ (97...122).contains($0) }), let frequency = Int(fields[2]),
+                      (1...Int.max / 12).contains(frequency) else { continue }
                 index[String(fields[0])] = Entry(word: String(fields[1]), frequency: frequency)
             }
         }
         words = index
+        lookup = NativeTypoIndex(codes: index.keys)
     }
 
-    private static let neighbors: [UInt8: [UInt8]] = {
-        let rows = ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
-        var keys = [(key: UInt8, x: Int, y: Int)]()
-        for (y, row) in rows.enumerated() {
-            for (x, key) in row.utf8.enumerated() {
-                keys.append((key, 4 * x + [0, 1, 3][y], y))
-            }
-        }
-        return Dictionary(uniqueKeysWithValues: keys.map { center in
-            (center.key, keys.filter {
-                $0.key != center.key && abs($0.x - center.x) <= 4 && abs($0.y - center.y) <= 1
-            }.map(\.key))
-        })
-    }()
+    /// The trie and the set must describe the same dictionary snapshot.
+    struct SyllableTable: Sendable {
+        let syllables: Set<Substring>
+        let index: NativeSyllableIndex?
 
-    /// Boundaries with a complete pinyin reading on the left or right of a non-pinyin span.
-    static func syllableEdges(_ bytes: [UInt8], syllables: Set<Substring>) -> (prefix: [Bool], suffix: [Bool]) {
-        let end = bytes.count
-        var prefix = [Bool](repeating: false, count: end + 1)
-        var suffix = prefix
-        prefix[0] = true
-        suffix[end] = true
-        func isSyllable(_ start: Int, _ stop: Int) -> Bool {
-            syllables.contains(String(decoding: bytes[start..<stop], as: UTF8.self)[...])
+        init(_ syllables: Set<Substring>) {
+            self.syllables = syllables
+            index = NativeSyllableIndex(syllables: syllables)
         }
-        for i in 0..<end where prefix[i] {
-            for j in (i + 1)...min(i + 6, end) where isSyllable(i, j) { prefix[j] = true }
-        }
-        let valid = prefix[end]
-        if !valid {
-            for j in stride(from: end, through: 1, by: -1) where suffix[j] {
-                for i in max(0, j - 6)..<j where isSyllable(i, j) { suffix[i] = true }
+
+        func edges(_ bytes: [UInt8]) -> (prefix: [Bool], suffix: [Bool]) {
+            guard let result = index?.edges(bytes) else {
+                // Without a valid segmentation only the two outer boundaries are known.
+                var prefix = [Bool](repeating: false, count: bytes.count + 1)
+                var suffix = prefix
+                prefix[0] = true
+                suffix[bytes.count] = true
+                return (prefix, suffix)
             }
+            #if AIME_SPELLING_AUDIT
+            SpellingAudit.edges()
+            #endif
+            return result
         }
-        return (prefix, suffix)
     }
 
     func match(_ spelling: String, syllables: Set<Substring>) -> Match? {
-        guard !words.isEmpty, (4...64).contains(spelling.utf8.count),
+        match(spelling, table: SyllableTable(syllables))
+    }
+
+    func match(_ spelling: String, table: SyllableTable) -> Match? {
+        let syllables = table.syllables
+        guard let lookup, (4...64).contains(spelling.utf8.count),
               spelling.utf8.allSatisfy({ (97...122).contains($0) }),
-              words[spelling] == nil, !syllables.contains(spelling[...]) else { return nil }
+              entry(for: spelling) == nil, !syllables.contains(spelling[...]) else { return nil }
         let bytes = Array(spelling.utf8)
         let end = bytes.count
 
-        let (prefix, suffix) = Self.syllableEdges(bytes, syllables: syllables)
+        let (prefix, suffix) = table.edges(bytes)
         let valid = prefix[end]
         // Leave mixed full spelling + a single initial to the decoder. In particular, never
         // erase a pending final consonant merely because the preceding word is frequent.
@@ -84,50 +145,52 @@ struct PinyinTypoCorrection: Sendable {
                 && (i == 0 || bytes[i - 1] != bytes[i]) && (i + 1 == end || bytes[i + 1] != bytes[i])
         }
 
-        var ranked = [String: (score: Int, word: String, whole: Bool)]()
+        // Confidence needs only the highest score for a different spelling.
+        // A new winner always leaves the old winner in second place.
+        var best: (spelling: String, score: Int, word: String, whole: Bool)?
+        var runnerUp = 0
         let mask = (1 << PinyinLexicon.groups.count) - 1
         let canonical = PinyinLexicon.fuzzyCanonical(spelling, mask: mask)
         func probe(_ start: Int, _ stop: Int) {
-            var chunk = Array(bytes[start..<stop])
+            let original = bytes[start..<stop]
             let whole = start == 0 && stop == end
-            func consider(_ multiplier: Int) {
-                let code = String(decoding: chunk, as: UTF8.self)
-                guard let entry = words[code] else { return }
+            func rank(_ code: String, _ multiplier: Int, _ entry: Entry) {
                 // A missing final letter is usually an unfinished syllable, not an error.
-                if stop == end, chunk.starts(with: bytes[start..<stop]) { return }
-                let fixed = whole ? code : String(decoding: bytes[..<start] + chunk + bytes[stop...], as: UTF8.self)
+                if stop == end, code.utf8.starts(with: original) { return }
+                let fixed = whole ? code : String(decoding: bytes[..<start], as: UTF8.self) + code + String(decoding: bytes[stop...], as: UTF8.self)
                 // Leave all fuzzy pairs to the user's enabled Rime rules, including z/zh and in/ing.
                 guard PinyinLexicon.fuzzyCanonical(fixed, mask: mask) != canonical else { return }
                 let score = multiplier * entry.frequency
-                if score > (ranked[fixed]?.score ?? 0) { ranked[fixed] = (score, entry.word, whole) }
-            }
-            for i in chunk.indices {
-                let original = chunk.remove(at: i)
-                consider(i < chunk.count && chunk[i] == original ? 4 : 1)
-                chunk.insert(original, at: i)
-                for key in Self.neighbors[original] ?? [] {
-                    chunk[i] = key
-                    consider(1)
+                guard score > 0 else { return }
+                if let current = best {
+                    if fixed == current.spelling {
+                        // Several segment boundaries can produce the same repair.
+                        guard score > current.score else { return }
+                    } else if score > current.score || (score == current.score && fixed < current.spelling) {
+                        runnerUp = current.score
+                    } else {
+                        runnerUp = max(runnerUp, score)
+                        return
+                    }
                 }
-                chunk[i] = original
-                for j in (i + 1)..<min(chunk.count, i + (valid ? 2 : 4)) where chunk[i] != chunk[j] {
-                    chunk.swapAt(i, j)
-                    consider(j == i + 1 ? 3 : 1)
-                    chunk.swapAt(i, j)
-                }
+                best = (fixed, score, entry.word, whole)
             }
-            for i in 0...chunk.count {
-                chunk.insert(0, at: i)
-                for letter: UInt8 in 97...122 {
-                    chunk[i] = letter
-                    consider(1)
+            guard lookup.probe(original, valid: valid, consume: { bytes, weight in
+                if let compiled {
+                    guard let hit = compiled.entry(for: bytes) else { return }
+                    rank(String(decoding: bytes, as: UTF8.self), weight, hit)
+                } else {
+                    let code = String(decoding: bytes, as: UTF8.self)
+                    if let hit = words[code] { rank(code, weight, hit) }
                 }
-                chunk.remove(at: i)
-            }
+            }) else { return }
+            #if AIME_CORE_CHECK
+            TypoAudit.record()
+            #endif
         }
 
         if end <= 21 { probe(0, end) }
-        if ranked.isEmpty && !valid && end >= 6 {
+        if best == nil && !valid && end >= 6 {
             // Bound work per key even when the text has many possible syllable boundaries.
             var budget = 8
             outer: for start in stride(from: end - 4, through: 0, by: -1) where prefix[start] {
@@ -138,12 +201,9 @@ struct PinyinTypoCorrection: Sendable {
                 }
             }
         }
-        let best = ranked.sorted {
-            $0.value.score == $1.value.score ? $0.key < $1.key : $0.value.score > $1.value.score
-        }
-        guard let first = best.first else { return nil }
-        let confident = !valid && !partial && (best.count == 1 || first.value.score >= best[1].value.score * 3)
-        guard first.value.whole || confident else { return nil }
-        return Match(spelling: first.key, word: first.value.word, wholeWord: first.value.whole, confident: confident)
+        guard let best else { return nil }
+        let confident = !valid && !partial && best.score >= runnerUp * 3
+        guard best.whole || confident else { return nil }
+        return Match(spelling: best.spelling, word: best.word, wholeWord: best.whole, confident: confident)
     }
 }

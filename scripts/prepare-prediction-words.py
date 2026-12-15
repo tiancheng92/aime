@@ -1,7 +1,9 @@
 """Index common Wanxiang words (2-6 Chinese characters) by term for ranking next-word predictions."""
 
 from pathlib import Path
+from hashlib import sha256
 import sqlite3
+import struct
 import sys
 
 MIN_WEIGHT = 300
@@ -34,5 +36,30 @@ def prepare(source: Path, destination: Path) -> None:
     temporary.replace(destination)
 
 
+def pack(root: Path) -> None:
+    """Group by first character. Big-endian suffixes sort in dictionary order."""
+    path = (root / "prediction-words.sqlite3").resolve()
+    offsets = [0] * (0xa000 - 0x4e00 + 1)
+    rows = bytearray()
+    db = sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)
+    try:
+        for term, weight in db.execute("SELECT term,weight FROM words ORDER BY term COLLATE BINARY"):
+            if not chinese(term) or not MIN_WEIGHT <= weight <= 0xffffffff:
+                raise ValueError(f"Invalid prediction entry: {term}")
+            offsets[ord(term[0]) - 0x4e00 + 1] += 1
+            rows += struct.pack("<10sI", term[1:].encode("utf-16-be"), weight)
+    finally:
+        db.close()
+    for i in range(1, len(offsets)):
+        offsets[i] += offsets[i - 1]
+    if offsets[-1] < 10_000:
+        raise ValueError("Incomplete prediction word database")
+    data = b"AIMEPRD1" + struct.pack(f"<{len(offsets)}I", *offsets) + rows
+    (root / "prediction-words.bin").write_bytes(data + sha256(data).digest())
+
+
 if __name__ == "__main__":
-    prepare(Path(sys.argv[1]), Path(sys.argv[2]))
+    if sys.argv[1] == "--pack":
+        pack(Path(sys.argv[2]))
+    else:
+        prepare(Path(sys.argv[1]), Path(sys.argv[2]))

@@ -268,6 +268,19 @@ final class CandidateDepth {
         CATransaction.commit()
     }
 
+    /// Preserve the measured insets and ledge thickness throughout the reveal.
+    /// Clipping full-size glass alone loses the lower highlight until the last frame.
+    func transitionGrid(_ change: CandidateMotion.GridChange, in bounds: CGRect) {
+        for layer in [edge, glass] {
+            let dx = layer.position.x - bounds.midX, dy = layer.position.y - bounds.midY
+            let dw = layer.bounds.width - bounds.width, dh = layer.bounds.height - bounds.height
+            change.animate(layer, "bounds.size", from: CGSize(width: change.from.width + dw, height: change.from.height + dh),
+                           to: CGSize(width: change.to.width + dw, height: change.to.height + dh))
+            change.animate(layer, "position", from: CGPoint(x: change.from.midX + dx, y: change.from.midY + dy),
+                           to: CGPoint(x: change.to.midX + dx, y: change.to.midY + dy))
+        }
+    }
+
     func select(_ pill: CAGradientLayer?) {
         if activePill !== pill {
             if let previous = activePill { (previous === row ? rowLight : gridLight).stop() }

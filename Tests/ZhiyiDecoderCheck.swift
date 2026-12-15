@@ -4,6 +4,20 @@ import Foundation
 enum ZhiyiDecoderCheck {
     static func main() async throws {
         let resources = URL(fileURLWithPath: CommandLine.arguments[1])
+        #if AIME_BEAM_AUDIT
+        let steps = BeamCases.verify()
+        let initialSearch = DecoderSearch.calls
+        precondition(initialSearch == [steps, 0])
+        #endif
+        #if AIME_TOKENIZER_AUDIT
+        let cases = try TokenizerCases.verify(resources: resources)
+        print("M08 知意分词对照通过，共 \(cases) 个序列，Rust 单行、批量及异常次数 \(ZhiyiTokenizer.calls)")
+        #endif
+        #if AIME_NGRAM_AUDIT
+        let elements = try NGramCases.verify(resources: resources)
+        let initialCalls = ZhiyiNGramTable.calls
+        print("M09 N-Gram 对照通过，共 \(elements) 个 Float16，编码器、解码器、按行查表及异常次数 \(initialCalls)")
+        #endif
         let source = try String(contentsOf: resources.appendingPathComponent("syllables.txt"), encoding: .utf8)
         let syllables = Set(source.split(whereSeparator: \.isWhitespace))
         guard let model = ZhiyiDecoder.shared(resources: resources) else { fatalError("知意解码模型加载失败") }
@@ -26,7 +40,7 @@ enum ZhiyiDecoderCheck {
             precondition(model.compose(context: "", spelling: bad, syllables: syllables) == nil, "错误接受了 \(bad)")
         }
         // Longer than the decoder's 20-token history: composed in consecutive pieces, never truncated.
-        for count in [21, 24, 40] {
+        for count in [20, 21, 24, 40] {
             let long = model.compose(context: String(repeating: "输入", count: 300),
                                      spelling: Array(repeating: "ni", count: count).joined(separator: "'"), syllables: syllables)
             precondition(long?.count == count, "\(count) 个音节的长句未完整转换：\(long ?? "无")")
@@ -79,13 +93,12 @@ enum ZhiyiDecoderCheck {
         precondition(OfflineInput.isJunk("留留留留") && OfflineInput.isJunk("公司公司") && OfflineInput.isJunk("哈哈哈")
                      && !OfflineInput.isJunk("看看") && !OfflineInput.isJunk("谢谢您") && !OfflineInput.isJunk("问问题"))
         let ranked = OfflineInput.rank([("我亲妈", -1), ("看看", -1.2), ("什么杂症", -0.5), ("留留留", 0)],
-                                       weight: { ["看看": 90_000, "我亲妈": 179][$0] })
+                                       weights: [179, 90_000, 0, 0])
         precondition(ranked == ["看看", "什么杂症", "我亲妈"], "罕见或未收录的组合应排在常用词之后：\(ranked)")
         // A large count is only a limit: words far below the best one, or unlikely on their own, are dropped.
-        let common: (String) -> Int? = { _ in 2000 }
-        let cut = OfflineInput.rank([("看看", -1), ("可以", -4.9), ("就让", -5.5), ("很弱", -8)], weight: common)
+        let cut = OfflineInput.rank([("看看", -1), ("可以", -4.9), ("就让", -5.5), ("很弱", -8)], weights: nil)
         precondition(cut == ["看看", "可以"], "远低于首项的预测应被舍弃：\(cut)")
-        let weak = OfflineInput.rank([("其次", -6.5), ("然后", -7)], weight: common)
+        let weak = OfflineInput.rank([("其次", -6.5), ("然后", -7)], weights: nil)
         precondition(weak == ["其次"], "都很弱时只保留首项：\(weak)")
         let merged = OfflineInput.merge(ranked: ["什么", "什么样", "什么样子", "可以", "明天", "我们"], habits: ["查收", "明天", "稍等"],
                                         recent: "说好明天", limit: 4)
@@ -99,6 +112,26 @@ enum ZhiyiDecoderCheck {
                          && starts.values.allSatisfy { $0.count <= 2 } && !words.contains { context.suffix(6).contains($0) },
                          "「\(context)」的预测为空、超过 20 个或仍有重复和废词：\(words)")
         }
+        #if AIME_BEAM_AUDIT
+        let beforeCancel = DecoderSearch.calls
+        let searches = beforeCancel[0] - initialSearch[0]
+        precondition(searches > 0 && beforeCancel[1] == 0)
+        let interrupted = await Task.detached {
+            DecoderSearch.$cancelAfterSelection.withValue(true) {
+                let result = model.predict(context: "明天", limit: 20)
+                return Task.isCancelled && result.isEmpty
+            }
+        }.value
+        precondition(interrupted)
+        let cancelledPrediction = await Task.detached {
+            await DecoderSearch.$cancelAfterSelection.withValue(true) {
+                let result = await OfflineInput.shared.predictions(resources: resources, context: "明天", limit: 5,
+                                                                   habits: ["开会"])
+                return Task.isCancelled && result.isEmpty
+            }
+        }.value
+        precondition(cancelledPrediction)
+        #endif
         let cancelled = Task.detached {
             withUnsafeCurrentTask { $0?.cancel() }
             let correction = await OfflineInput.shared.followupCorrection(
@@ -108,6 +141,16 @@ enum ZhiyiDecoderCheck {
         }
         let stopped = await cancelled.value
         precondition(stopped)
+        #if AIME_BEAM_AUDIT
+        precondition(DecoderSearch.calls == [beforeCancel[0] + 2, 0])
+        precondition(model.predict(context: "明天", limit: 20) == pages)
+        print("M10 搜索对照通过，固定输出 \(steps) 步，真实模型 Rust 搜索 \(searches) 步，预取消与首步取消通过")
+        #endif
+        #if AIME_NGRAM_AUDIT
+        let calls = zip(ZhiyiNGramTable.calls, initialCalls).map { $0 - $1 }
+        precondition(calls[0] > 0 && calls[1] > 0 && calls[2] == 0 && calls[3] == 0)
+        print("M09 实际模型调用，编码器、解码器、按行查表及异常次数 \(calls)")
+        #endif
         print("知意整句、简拼与分隔符、后文纠错、下一词、边界及取消检查通过")
     }
 }

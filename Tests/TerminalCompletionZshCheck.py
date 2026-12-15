@@ -263,10 +263,12 @@ def redraws():
     trace = (b'; functions[parse_segment]=$functions[_aime_completion_segment]; '
              b'_aime_completion_segment() { print segment >> "$HOME/trace"; parse_segment "$@" }; '
              b'functions[parse_literal]=$functions[_aime_completion_literal]; '
-             b'_aime_completion_literal() { print literal >> "$HOME/trace"; parse_literal "$@" }')
+             b'_aime_completion_literal() { print literal >> "$HOME/trace"; parse_literal "$@" }; '
+             b'functions[decode_span]=$functions[_aime_completion_decode]; '
+             b'_aime_completion_decode() { print decode >> "$HOME/trace"; decode_span "$@" }')
     with session(mode="TAB", extra=trace) as s:
         s.check("")
-        text = 'echo ok && bat "几个 目录/' + '长路径/' * 10 + '文'
+        text = 'echo ok &&' + ' ' * 16 + 'bat "几个 目录/' + '长路径/' * 10 + '文'
         s.send(paste(text))
         s.check(text)
         trace_file = s.home / "trace"
@@ -461,6 +463,8 @@ def quoted_paths():
         ('"my "', '.txt', 'my example file.txt', r'"my "example\ file.txt'),
         ("'ab", ".txt'", "ab'c.txt", r"'ab'\''c.txt'"),
         ('"ab', '.txt"', 'ab"$test.txt', r'"ab\"\$test.txt"'),
+        (r'"新\"', '.txt"', '新"版.txt', r'"新\"版.txt"'),
+        ("'中文$", ".txt'", '中文$版本.txt', "'中文$版本.txt'"),
     ):
         head, rest = "echo 中文 && bat ", "  -n | sort"
         with at_cursor(head + before, after + rest) as s:

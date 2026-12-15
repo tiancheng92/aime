@@ -886,7 +886,7 @@ private enum AIInteractionCheck {
         try await checkActionMenu(1...4, rows: 1)
         try await Task.sleep(for: .milliseconds(600))
         try await checkActionMenu(1...4, rows: 1)
-        try expect(firstAction === menuButton("1 转换") && menuButton("已复制") == nil,
+        try expect(firstAction === menuButton("1 转换") && menuButton("已复制") == nil && panel?.hasShadow == true,
                    "复制反馈盖住了新菜单，或分行后没有复用原按钮")
         cancel()
         setText("LGTM", NSRange(location: 0, length: 4))
@@ -900,6 +900,7 @@ private enum AIInteractionCheck {
         menuButton("复制解释")?.performClick(nil)
         try expect(clipboard.string(forType: .string) == "表示评审通过。", "复制解释未写入完整结果")
         try expect(menuButton("已复制") != nil, "点击复制解释没有显示成功反馈")
+        try expect(panel?.hasShadow == true, "复制确认停留时应保持阴影")
         try await wait("显示复制成功后未自动关闭") { panel == nil }
         try expect(editor.string == "LGTM" && panel == nil, "关闭解释改写了原文")
         let review = "评审意见：LGTM。"
