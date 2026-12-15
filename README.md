@@ -65,7 +65,7 @@ https://github.com/user-attachments/assets/1c51d2a6-0eee-486c-a1e6-f737c88154fc
 | [拼写纠错和读音提示](#拼写与后文纠错) | 漏键、多键或换位时补充候选，必要时标注正确读音 | 本机 |
 | [后文纠错](#拼写与后文纠错) | 看到「邮箱 → 油箱」时按 `Tab` 或点击，`Esc` 忽略 | 本机 |
 | [整句建议](#整句建议) | `Tab` 接受当前拼音的转换结果，保留已选部分 | 本机或云端 |
-| [上屏预测](#上屏预测) | 确认中文后按数字选下一个词，空格仍输入空格 | 本机 |
+| [上屏预测](#上屏预测) | 确认中文后按数字选词或标点，空格仍输入空格 | 本机 |
 | [反查重新组字](#反查重新组字) | 选中中文后按 <code>⌘&#96;</code>，按原词读音重新选词 | 本机 |
 | [英文模式转换](#2-英文模式无干扰直输一键原地整句转换) | 轻按 `中/英` 转换拼音草稿，再按换词，`⌥Esc` 恢复 | 云端 |
 | [动作菜单](#3-ai-动作菜单转换--润色--解释--翻译) | 双按 `中/英`，选择转换、润色、解释、双向翻译或自定义功能 | 云端 |
@@ -142,7 +142,9 @@ https://github.com/user-attachments/assets/1c51d2a6-0eee-486c-a1e6-f737c88154fc
 
 #### 上屏预测
 
-在「设置 → 拼音 → 上屏预测」中开启后，确认中文时，知意会根据光标前文推荐下一个词。**按词前的数字 `1–9` 或点击选词，按空格照常输入空格。** 开启「连续预测」后，选中预测词会接着提示下一个词。
+在「设置 → 拼音 → 上屏预测」中开启后，确认中文时，知意会根据光标前文推荐词语和标点。例如「你吃饭了吗」后可能出现「？」，「我最近在看《三体」后可能出现「》」。在中文模式下选中英文候选后，如果应用能提供光标前文，也会预测英文标点。英文直通模式和回车原样输入保持原有行为。
+
+**按候选前的数字 `1–9` 或点击上屏，按空格照常输入空格。** 每次最多推荐一个标点，只有选中才会插入。开启「连续预测」后，选中预测词会继续联想，选中标点则结束这一轮，标点不会记入预测习惯。
 
 <div align="center">
   <img src="docs/assets/demo-prediction.gif" alt="上屏明天后按 3 选择早上，再按 1 选择起床，继续预测下一个词" width="734" />
@@ -150,7 +152,7 @@ https://github.com/user-attachments/assets/1c51d2a6-0eee-486c-a1e6-f737c88154fc
   <sub>在这次试打里，按 3 选「早上」，再按 1 选「起床」。实际候选顺序会随上下文和个人习惯变化。</sub>
 </div>
 
-- 默认最多推荐 3 个词，可设为 1 到 20 个。每行数量跟随「设置 → 通用 → 每页候选数」。例如，每页 5 个、共 12 个结果时，展开网格依次显示 5、5、2 个。
+- 默认最多推荐 3 项，可设为 1 到 20 项。每行数量跟随「设置 → 通用 → 每页候选数」。例如，每页 5 个、共 12 个结果时，展开网格依次显示 5、5、2 个。
 - 按 `=` 展开，再按逐行下移。展开后用 `-` 上移，首行再按 `-` 收起，也能用 `↑` `↓` 移动。`=` 与 `-` 跟随「设置 → 快捷键」中的翻页键。`Esc` 关闭预测。未展开时，`-` 和方向键保持原有用途。
 - 只有开启预测时才记录习惯。选过的预测词和在相同上文后输入过两次的词会优先显示。点「预测习惯」旁的「清除…」即可删除这些本机记录，个人词库和词频不受影响。
 
@@ -159,7 +161,7 @@ https://github.com/user-attachments/assets/1c51d2a6-0eee-486c-a1e6-f737c88154fc
 
 知意会先多取一些结果，剔除「留留留」「公司公司」等重复组合，降低万象词库中罕见或未收录词的排名。除首选外，调整后的分数低于 −6 或与首选相差超过 4 分的词会被舍弃。模型候选中，相同首字最多保留 3 个，相同前两个字最多保留 2 个。
 
-合并预测习惯、个人词补全和模型结果时，会去掉重复词和近期已出现的词。数量上限大于 1 且有模型结果时，至少为模型预留一个位置。实际显示的词可能少于设定上限。
+标点和词语分别打分，共用一次上文编码。标点单独成项，分数低于 −4 时不显示。合并预测习惯、个人词补全和模型结果时，会去掉重复词和近期已出现的词。数量上限大于 1 且有模型结果时，至少为模型预留一个位置。实际显示的词可能少于设定上限。
 
 </details>
 
@@ -391,7 +393,7 @@ codex mcp add aime -- "$HOME/Library/Input Methods/AIME.app/Contents/MacOS/AIME"
 
 ## 二、离线中文引擎：本机 AI 精排、全拼与双拼
 
-万象 Base `v18.2.4` 和万象 LTS 生成候选，知意 `zhen-feather-1206` 结合光标前文调整顺序。例如，在「请检查数学」后输入 `gongshi`，首选是「公式」，换成「请核对学校」后，首选是「公示」。这项功能默认开启，可在「设置 → 拼音 → 上下文神经重排」中关闭。
+万象 Base `v18.2.4` 和万象 LTS 生成候选，知意 `zhen-feather-1212` 结合光标前文调整顺序。例如，在「请检查数学」后输入 `gongshi`，首选是「公式」，换成「请核对学校」后，首选是「公示」。这项功能默认开启，可在「设置 → 拼音 → 上下文神经重排」中关闭。
 
 输入法启动后会在后台加载知意模型。模型就绪前，首屏候选沿用词库排序，错拼候选仍可选，暂时不根据上文提升排名。模型加载完成后，已显示的候选及其数字键位置保持不变。展开当前列表仍沿用首屏的重排状态，再输入或退格时才使用已就绪的模型。
 
@@ -459,7 +461,7 @@ flowchart TD
 
     M --> R{"2. 是否启用知意 Core ML 重排<br/>applyNeuralRerank()"}
     R -->|关闭、模型加载中、含大写字母、无上文短拼或候选不足| K["保留原有候选顺序"]
-    R -->|至少 2 个符合条件的候选| N["知意 Feather 1206 · Core ML<br/>32k Unigram 分词 → PQ16 查表<br/>8 层 ModernBERT 为最多 12 个候选打分"]
+    R -->|至少 2 个符合条件的候选| N["知意 Feather 1212 · Core ML<br/>32k Unigram 分词 → PQ16 查表<br/>8 层 ModernBERT 为最多 12 个候选打分"]
     N -->|推理失败或分数无效| K
     N -->|推理成功| F["结合模型分数与万象原始排名<br/>只调整符合条件的 Rime 候选"]
 
@@ -778,7 +780,7 @@ test -r "$HOME/Library/Input Methods/AIME.app/Contents/Resources/aime-focus.fish
 
 `PinyinEngineCheck` 用 20 个词生成 634 条错拼，目标词出现在前五项的次数从 139 次升至 548 次（86.4%）。进一步要求选中后无剩余拼音时，从 60 次升至 469 次（74.0%）。20 个正确拼写的前五项均未改变。这组人工样本只用于回归测试。
 
-### 知意 1127 与 1206 对照
+### 知意 1127 与 1206 对照（历史测试）
 
 两个版本在同一台 M5 Max 上使用相同的万象词库，各用独立的临时用户目录。每版预热后测 3 轮短句重排，每轮 500 次，分别取 3 轮 p50 和 p95 的中位数。另用 32 组人工选取的上下文和拼音检查 AIME 的最终首选。
 
@@ -816,6 +818,10 @@ test -r "$HOME/Library/Input Methods/AIME.app/Contents/Resources/aime-focus.fish
 ./scripts/install.sh
 ```
 
+每次成功构建仓库的 `dist/AIME.app`，脚本都会把应用版本的补丁号和构建号各加 1，并同步更新 [Resources/Info.plist](Resources/Info.plist)。`./scripts/install.sh --build` 只递增一次。失败的构建、指定独立 `AIME_BUILD_ROOT` 的测试构建、检查、单独安装和修复输入源都不会升版。
+
+构建和安装不另存旧版备份。`.build/` 仅保留 Rust、引擎与词库、模糊音和模型转换所需的缓存。检查脚本退出时清理临时文件，[性能测试](Tests/Performance/README.md)的结果写入 macOS 临时目录。
+
 AIME 使用 [Rust 输入引擎和 Swift macOS 宿主](Engine/InputEngine.md)。Rust 保存拼写、光标、分段选词和撤销状态，批量筛选 Rime 候选，合并个人词、专业词、混排、日期与 Emoji。拼音匹配、双拼解码、注音、个人词索引和尾词检索、知意分词与搜索、预测词频和终端补全也使用 Rust。读音与预测词频在构建时预编译。
 
 Swift 处理输入法事件与界面，管理 Rime 会话、词源查询、Core ML 调度、学习和词库写入。普通列表展开时可接着首屏读取。候选重排和可见区注音共用 Rime 余码，选词前再核对当前会话。模型在后台加载，已显示的候选顺序保持不变。终端只在需要显示或补入时解码菜单项。详见[核心回归和性能测试](Tests/Performance/README.md)及[批量调用对照](Tests/Performance/Batch.md)。
@@ -828,7 +834,7 @@ Swift 处理输入法事件与界面，管理 Rime 会话、词源查询、Core 
 # 查看 macOS 是否已启用 AIME
 xcrun swift scripts/install.swift --status
 
-# 查看已安装应用内的模型版本，当前源码使用 zhen-feather-1206
+# 查看已安装应用内的模型版本，当前源码使用 zhen-feather-1212
 grep -m 1 'zhen-feather-' "$HOME/Library/Input Methods/AIME.app/Contents/Resources/Licenses/Sources.txt"
 ```
 
@@ -850,7 +856,7 @@ grep -m 1 'zhen-feather-' "$HOME/Library/Input Methods/AIME.app/Contents/Resourc
 
 如果升级后个别应用无法输入，先切换一次输入法，或重新打开受影响的应用。若多个应用仍无法输入，可注销并重新登录 macOS。
 
-安装后可点「设置」右上角的「试打」，或双击项目根目录下的 [试打.command](试打.command) 打开试打窗口。应用版本显示在输入法菜单「设置…」下方。模型更新时应用版本号可能不变，可用上方命令单独核对。
+安装后可点「设置」右上角的「试打」，或双击项目根目录下的 [试打.command](试打.command) 打开试打窗口。应用版本显示在输入法菜单「设置…」下方。模型版本可用上方命令单独核对。
 
 <details>
 <summary>本机构建签名与权限</summary>
@@ -870,7 +876,7 @@ grep -m 1 'zhen-feather-' "$HOME/Library/Input Methods/AIME.app/Contents/Resourc
 在项目根目录运行下面的命令即可预览分镜或重新生成影片。
 
 ```sh
-# 只输出分镜和封面预览到 .build/showcase/
+# 只输出分镜和封面预览到 dist/showcase/
 ./scripts/showcase.sh --preview
 
 # 合成配乐与画面，更新 docs/assets/aime-showcase.mp4 和封面 PNG
@@ -895,7 +901,7 @@ grep -m 1 'zhen-feather-' "$HOME/Library/Input Methods/AIME.app/Contents/Resourc
 
 - [`librime 1.18.0`](https://github.com/rime/librime)（BSD-3-Clause）与 [`librime-octagram`](https://github.com/lotem/librime-octagram)（GPL-3.0）
 - **万象拼音 Base `v18.2.4` 词库**与 **万象 LTS 简体语法模型**（[`amzxyz/rime-wanxiang`](https://github.com/amzxyz/rime-wanxiang) / [`amzxyz/rime-wanxiang-data`](https://github.com/amzxyz/rime-wanxiang-data)，CC BY 4.0）
-- **知意 `zhen-feather-1206` 候选重排、整句解码和下一词预测模型**（[`zhiyi-ime/zhiyi-zhen-feather-E25M`](https://huggingface.co/zhiyi-ime/zhiyi-zhen-feather-E25M)，Apache-2.0，32k 词表源自 `jhu-clsp/mmBERT-small`，MIT）
+- **知意 `zhen-feather-1212` 候选重排、整句解码、下一词和标点预测模型**（[`zhiyi-ime/zhiyi-zhen-feather-E25M`](https://huggingface.co/zhiyi-ime/zhiyi-zhen-feather-E25M)，Apache-2.0，32k 词表源自 `jhu-clsp/mmBERT-small`，MIT）
 - 小鹤 / 微软 / 搜狗双拼键位规则取自万象 Base 的 `wanxiang_algebra.yaml`（CC BY 4.0）
 - [`rime-ice`](https://github.com/iDvel/rime-ice) 提供的 `melt_eng` 英文词库、`radical_pinyin` 拆字反查与 `opencc/emoji.txt`（GPL-3.0 / Apache-2.0）
 - 清华大学开放中文词库 THUOCL（MIT）与 CC-CEDICT（CC BY-SA 4.0）

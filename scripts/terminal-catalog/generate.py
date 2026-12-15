@@ -21,7 +21,7 @@ from extended import additional_rules
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-CACHE = ROOT / ".build/catalog-lab"
+CACHE = fig.CATALOG_CACHE
 OUTPUT = ROOT / "Resources/TerminalCatalog"
 VERSION = "1.8.6"
 ARCHIVE_SHA = "25e1cb99e6e7474afa768969a4185f2cc16e5a44f8823d7e9ac0559a2fa0d380"

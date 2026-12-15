@@ -70,7 +70,7 @@ enum DecoderSearch {
     }
 }
 
-/// Simplified Chinese decoding for zhen-feather-1206. All mutable beam state belongs to one request.
+/// Feather-1212 decoding. All mutable beam state belongs to one request.
 final class ZhiyiDecoder: @unchecked Sendable {
     private static let instances = Mutex<[String: ZhiyiDecoder]>([:])
     /// Missing or broken resources are retried at most once a minute instead of on every keystroke.
@@ -84,7 +84,21 @@ final class ZhiyiDecoder: @unchecked Sendable {
         let prefix: String
         let texts: [String]
         let zh: [Int]
+        let marks_zh: [Int]
+        let marks_en: [Int]
         let allowed: [String: String]
+    }
+
+    // Indices into ZhiyiStep's start vectors and normalization masks.
+    enum MarkLanguage {
+        case chinese, english
+
+        func stepMode(first: Bool) -> Int32 {
+            switch self {
+            case .chinese: 3
+            case .english: first ? 4 : 5
+            }
+        }
     }
 
     private let encoder: NeuralReranker
@@ -124,10 +138,13 @@ final class ZhiyiDecoder: @unchecked Sendable {
         self.memory = memory
         self.step = step
         self.vocab = vocab
+        let marks = Set(vocab.marks_zh + vocab.marks_en)
+        guard !vocab.marks_zh.isEmpty, !vocab.marks_en.isEmpty, marks.isDisjoint(with: vocab.zh),
+              marks.allSatisfy({ vocab.texts.indices.contains($0) && !vocab.texts[$0].isEmpty }) else { return nil }
         prefixIDs = encoder.tokenizer.encodeContext(vocab.prefix)
         guard prefixIDs.count <= 160, vocab.prefix.isEmpty || !prefixIDs.isEmpty else { return nil }
         var byInitial = [Character: [Int]]()
-        for (id, text) in vocab.texts.enumerated() {
+        for (id, text) in vocab.texts.enumerated() where !marks.contains(id) {
             if let first = text.first { byInitial[first, default: []].append(id) }
         }
         self.byInitial = byInitial
@@ -178,10 +195,10 @@ final class ZhiyiDecoder: @unchecked Sendable {
     }
 
     /// Next words with their summed log-probabilities, best first.
-    func scoredPredictions(context: String, limit: Int) -> [(text: String, score: Float)] {
+    func scoredPredictions(context: String, limit: Int, marks: MarkLanguage? = nil) -> [(text: String, score: Float)] {
         guard limit > 0 else { return [] }
         // Completed words accumulate across steps even though only eight paths stay active.
-        return (try? decode(context: context, limit: limit).map { ($0.text, $0.score) }) ?? []
+        return (try? decode(context: context, marks: marks, limit: limit).map { ($0.text, $0.score) }) ?? []
     }
 
     // Prefer a complete segmentation to a greedy split that leaves dangling consonants.
@@ -227,10 +244,9 @@ final class ZhiyiDecoder: @unchecked Sendable {
     }
 
     private func decode(context: String, units: [Int32] = [], choices: [[Int]] = [],
-                        forced: [[Int32]] = [], limit: Int) throws -> [Hypothesis] {
+                        forced: [[Int32]] = [], marks: MarkLanguage? = nil, limit: Int) throws -> [Hypothesis] {
         try Task.checkCancellation()
         let compose = !units.isEmpty
-        let lm = !forced.isEmpty
         let tokenizer = encoder.tokenizer
         let tail = String(context.suffix(512))
         let prompt = compose ? vocab.prefix + tail : tail
@@ -264,11 +280,32 @@ final class ZhiyiDecoder: @unchecked Sendable {
         let crossMask = try MLMultiArray(zeros: [1, 1, length + 4])
         for i in input.count..<length { crossMask.half[i] = -10000 }
 
+        // Reuse the context encoding for both starts. The general start scores punctuation,
+        // while the word start keeps short, common words from losing their beam slots.
+        let state = DecoderState(cross: cross, mask: crossMask, slots: slotStates, prefix: prefix)
+        var results = marks == .english ? [] : try search(state, units: units, choices: choices, forced: forced, limit: limit)
+        if let marks, let mark = try search(state, marks: marks, limit: 1).first {
+            let index = results.firstIndex { $0.score < mark.score } ?? results.endIndex
+            results.insert(mark, at: index)
+            if results.count > limit { results.removeLast() }
+        }
+        return results
+    }
+
+    private struct DecoderState {
+        let cross, mask, slots: MLMultiArray
+        let prefix: Int
+    }
+
+    private func search(_ state: DecoderState, units: [Int32] = [], choices: [[Int]] = [],
+                        forced: [[Int32]] = [], marks: MarkLanguage? = nil, limit: Int) throws -> [Hypothesis] {
+        try Task.checkCancellation()
+        let compose = !units.isEmpty
+        let lm = !forced.isEmpty
         let width = Self.beam
         let prev = try MLMultiArray(zeros: [width], .int32)
         let position = try MLMultiArray(zeros: [1], .int32)
         let mode = try MLMultiArray(zeros: [1], .int32)
-        mode.ints[0] = compose ? 2 : (lm ? 0 : 1)
         let first = try MLMultiArray(zeros: [1])
         let slots = try MLMultiArray(zeros: [width, 384])
         let pastMask = try MLMultiArray(zeros: [1, 1, 1, Self.past + 1])
@@ -277,7 +314,7 @@ final class ZhiyiDecoder: @unchecked Sendable {
         var scratch = try MLMultiArray(zeros: [4, 2, width, Self.past, 384])
         var beams = [Hypothesis](repeating: Hypothesis(), count: lm ? forced.count : 1)
         var done = [String: Float]()
-        let last = lm ? (forced.map(\.count).max() ?? 1) - 1 : (compose ? Self.past : 6)
+        let last = marks != nil ? 1 : lm ? (forced.map(\.count).max() ?? 1) - 1 : (compose ? Self.past : 6)
         // Copy only the active prefix of each parent's KV cache, then append this step's two rows per layer.
         func commit(_ t: Int, _ beams: [Hypothesis], _ present: MLMultiArray) {
             // Core ML bridges strides to an NSNumber array. Resolve it and the
@@ -314,25 +351,26 @@ final class ZhiyiDecoder: @unchecked Sendable {
         // Next-word search keeps only eight paths, which crowd onto a few starts (什么样, 什么样子…). Expand the
         // best first tokens in groups of eight instead, sharing the first step.
         // Short lists already fill from the best starts; only longer ones pay for the extra groups.
-        let groups = compose || lm ? 1 : min(Self.firstTokenGroups, limit / 16 + 1)
+        let groups = compose || lm || marks != nil ? 1 : min(Self.firstTokenGroups, limit / 16 + 1)
         var firstTokens = [Hypothesis]()
         var firstPresent: MLMultiArray?
         var group = 0
         var t = 0
         while true {
             try Task.checkCancellation()
+            mode.ints[0] = compose ? 2 : (lm ? 0 : (marks?.stepMode(first: t == 0) ?? 1))
             first.half[0] = t == 0 ? 1 : 0
             position.ints[0] = Int32(t)
             for (j, beam) in beams.enumerated() {
                 prev.ints[j] = beam.previous
                 if compose {
-                    let offset = (prefix + beam.text.count) * slotStates.strides[1].intValue
-                    (slots.half + j * 384).update(from: slotStates.half + offset, count: 384)
+                    let offset = (state.prefix + beam.text.count) * state.slots.strides[1].intValue
+                    (slots.half + j * 384).update(from: state.slots.half + offset, count: 384)
                 }
             }
             let feed = try MLDictionaryFeatureProvider(dictionary: [
                 "prev": prev, "position": position, "mode": mode, "first": first, "slots": slots,
-                "past": past, "past_mask": pastMask, "cross": cross, "cross_mask": crossMask
+                "past": past, "past_mask": pastMask, "cross": state.cross, "cross_mask": state.mask
             ])
             let result = try step.prediction(from: feed)
             try Task.checkCancellation()
@@ -361,13 +399,22 @@ final class ZhiyiDecoder: @unchecked Sendable {
                 beams = next
                 if t == last { return beams }
             } else {
-                let eos = Int(tokenizer.eosID)
+                let eos = Int(encoder.tokenizer.eosID)
                 let picks = withExtendedLifetime(logp) {
                     let scores = UnsafePointer(logp.half)
                     let rows = beams.enumerated().map { j, beam in
                         let offset = beam.text.count
-                        let ids = compose ? (offset == units.count ? [eos] : choices[offset])
-                                          : (t == last ? [eos] : vocab.zh)
+                        let ids: [Int]
+                        if compose {
+                            ids = offset == units.count ? [eos] : choices[offset]
+                        } else if t == last {
+                            // A mark is a complete unit. Score its EOS under the original distribution.
+                            ids = [eos]
+                        } else if let marks {
+                            ids = marks == .chinese ? vocab.marks_zh : vocab.marks_en
+                        } else {
+                            ids = vocab.zh
+                        }
                         return DecoderSearch.Row(scores: scores + j * stride, ids: ids, score: beam.score)
                     }
                     return DecoderSearch.select(rows, keep: keep, eos: eos, first: t == 0)
@@ -379,7 +426,7 @@ final class ZhiyiDecoder: @unchecked Sendable {
                 for pick in picks {
                     let beam = beams[pick.parent]
                     if pick.token == eos {
-                        if !compose && beam.text.count < 2 { continue }
+                        if !compose && marks == nil && beam.text.count < 2 { continue }
                         if let old = done[beam.text] {
                             done[beam.text] = max(old, pick.score) + log1p(exp(-abs(old - pick.score)))
                         } else { done[beam.text] = pick.score }

@@ -11,7 +11,7 @@ if root.exists() and root.samefile(repo):
     root = repo
 if root == repo and sys.argv[2]:
     sys.exit("引擎复用需要独立的 AIME_BUILD_ROOT。")
-for suffix in ("", "dist", ".build", ".build/cargo", ".build/checks"):
+for suffix in ("", "dist", ".build", ".build/cargo"):
     path = (root / suffix).resolve()
     if any(p.lower().endswith(".app") for p in path.parts) or (
             root != repo and (path == dist or dist in path.parents or
@@ -19,6 +19,15 @@ for suffix in ("", "dist", ".build", ".build/cargo", ".build/checks"):
         sys.exit(f"构建路径不能位于应用包或默认发布目录中，当前为 {path}")
 print(root)
 PY
+}
+
+# Keep --build-only and --run-only paired within a single checkout.
+aime_benchmark_root() {
+    local temp project
+    temp=$(getconf DARWIN_USER_TEMP_DIR) || return 1
+    [[ "$temp" == /* ]] || return 1
+    project=$(pwd -P | shasum -a 256 | cut -c1-16) || return 1
+    printf '%s/aime-bench-%s\n' "${temp%/}" "$project"
 }
 
 aime_prepare_core() {

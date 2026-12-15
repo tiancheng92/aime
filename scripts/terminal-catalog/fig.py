@@ -8,6 +8,7 @@ from urllib.request import urlopen
 
 
 REVISION = "aef52acff84c45edde61ae610cc2c964802b9a38"
+CATALOG_CACHE = Path.home() / "Library/Caches/AIME/terminal-catalog" / REVISION
 SHA256 = {
     "cargo": "141f574fd1613a8608d2c841672d0c281badc3681a2568953e1a1b554b8405b8",
     "curl": "2d8541c325dcaccce3e466bad07f62137750eae994698a28d5d18737b9bda069",
@@ -87,5 +88,4 @@ def load_fig(cache: Path) -> dict[str, dict[str, list[str]]]:
 
 
 if __name__ == "__main__":
-    root = Path(__file__).resolve().parents[2]
-    print(json.dumps(load_fig(root / ".build/catalog-lab/fig"), indent=2))
+    print(json.dumps(load_fig(CATALOG_CACHE / "fig"), indent=2))

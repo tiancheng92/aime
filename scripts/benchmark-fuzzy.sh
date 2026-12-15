@@ -20,7 +20,7 @@ if [[ ! -s "$old/fuzzy-version-wanxiang" || ! -d "$new/Fuzzy" ]]; then
     exit 2
 fi
 source scripts/core-build.sh
-AIME_BUILD_ROOT="$PWD/.build/core-bench/compare-fuzzy"
+AIME_BUILD_ROOT="$(aime_benchmark_root)/compare-fuzzy"
 aime_prepare_core
 driver="$AIME_BUILD_ROOT/startup"
 fw="$after/Contents/Frameworks"

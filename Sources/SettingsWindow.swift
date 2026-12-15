@@ -869,7 +869,7 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSSea
             })
         }
         SettingsLayout.group("按数字选词", symbol: "number", tint: .systemTeal, in: right, rows: [
-            SettingsLayout.caption("以下按键用于普通拼音候选。按预测词前的数字 1–9 上屏。"), grid
+            SettingsLayout.caption("以下按键用于普通拼音候选。按预测词或标点前的数字 1–9 上屏。"), grid
         ], separated: false, rowSpacing: 11)
         return page
     }

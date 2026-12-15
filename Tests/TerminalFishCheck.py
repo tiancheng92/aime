@@ -14,7 +14,7 @@ from pathlib import Path
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "Resources/aime-focus.fish"
-HELPER = Path(os.getenv("AIME_FOCUS_HELPER", SCRIPT.parents[1] / ".build/checks/aime-focus"))
+HELPER = Path(os.getenv("AIME_FOCUS_HELPER", SCRIPT.parents[1] / "dist/AIME.app/Contents/Helpers/aime-focus"))
 SOCKET = "Library/Caches/io.github.tiancheng92.inputmethod.aime/Shell/focus.sock"
 START, STOP = b"\x1b[?1004h", b"\x1b[?1004l"
 IN, OUT = b"\x1b[I", b"\x1b[O"

@@ -26,7 +26,7 @@
 
 ## 更新与检查
 
-在 Apple 芯片 Mac 的仓库根目录运行。uv 根据生成脚本中的版本安装 PyYAML 和 tree-sitter 依赖。首次更新需要网络，下载缓存在 `.build/catalog-lab`。
+在 Apple 芯片 Mac 的仓库根目录运行。uv 根据生成脚本中的版本安装 PyYAML 和 tree-sitter 依赖。首次更新需要网络，下载缓存在 `~/Library/Caches/AIME/terminal-catalog/`。
 
 ```sh
 uv run --python 3.12 scripts/terminal-catalog/generate.py

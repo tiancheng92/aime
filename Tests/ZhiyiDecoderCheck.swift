@@ -24,7 +24,7 @@ enum ZhiyiDecoderCheck {
         precondition(model === ZhiyiDecoder.shared(resources: resources))
         precondition(ZhiyiDecoder.shared(resources: resources.appendingPathComponent("missing")) == nil)
 
-        // Feather 1206 upstream test_vectors.safetensors, Simplified cases comp0–2.
+        // Feather 1212 upstream test_vectors.safetensors, Simplified cases comp0–2.
         for (context, input, expected) in [
             ("今天天气很好，我们", "qugongyuansanbu", "去公园散步"),
             ("", "womenmingtianjian", "我们明天见"),
@@ -64,6 +64,26 @@ enum ZhiyiDecoderCheck {
         precondition(pages.count == 20 && Set(pages).count == 20, "多页预测被单步束宽截断")
         precondition(model.predict(context: "他说下班以后", limit: 1) == ["我们"])
         precondition(model.predict(context: "他说下班以后", limit: 0).isEmpty)
+
+        // A mark occupies one candidate, never a prefix/suffix of a word. Both paths
+        // share the encoded context, but punctuation must not change the word beam.
+        for (context, expected) in [("你吃饭了吗", "？"), ("我最近在看《三体", "》"), ("苹果、香蕉", "、")] {
+            let raw = model.scoredPredictions(context: context, limit: 20, marks: .chinese)
+            let words = raw.filter { !OfflineInput.isPredictionMark($0.text) }.map(\.text)
+            precondition(words == Array(model.predict(context: context, limit: 20).prefix(words.count)))
+            precondition(!words.isEmpty && words.allSatisfy { $0.unicodeScalars.allSatisfy(\.properties.isIdeographic) })
+            let results = await OfflineInput.shared.predictions(resources: resources, context: context, limit: 3)
+            precondition(results.filter(OfflineInput.isPredictionMark) == [expected],
+                         "中文标点预测异常：\(context) → \(results)")
+        }
+        for (context, expected) in [("Are you sure", "?"), ("Thank you so much", "!")] {
+            let results = await OfflineInput.shared.predictions(resources: resources, context: context, limit: 5)
+            precondition(results == [expected], "英文标点预测异常：\(context) → \(results)")
+        }
+        precondition(OfflineInput.isPredictionMark("……") && OfflineInput.isPredictionMark("——"))
+        let punctuation = OfflineInput.rank([("。", -1), ("，", -1.1), ("可以", -2)], weights: [0, 0, 2500])
+        precondition(punctuation == ["。", "可以"])
+        precondition(OfflineInput.rank([("。", -9)], weights: nil).isEmpty)
 
         let mail = ["又想", "油箱", "幽香", "有想", "优享"]
         let formula = ["共识", "公示", "攻势", "公事", "工时"]

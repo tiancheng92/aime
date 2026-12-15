@@ -4,7 +4,7 @@ import os
 import Synchronization
 import CAimeCore
 
-/// 32k Unigram Viterbi tokenizer matching Zhiyi zhen-feather-1206's
+/// 32k Unigram Viterbi tokenizer matching Zhiyi zhen-feather-1212's
 /// `tokenizer.json` (`prepend_scheme: always`) and `tokenizer.candidates.json` (`never`).
 final class ZhiyiTokenizer {
     let bosID: Int32
@@ -319,7 +319,7 @@ final class ZhiyiNGramTable {
     }
 }
 
-/// CoreML runner for Zhiyi zhen-feather-1206 context-aware word-choice reranker.
+/// CoreML runner for Zhiyi zhen-feather-1212 context-aware word-choice reranker.
 final class NeuralReranker: @unchecked Sendable {
     static let maxCandidates = 12
     static let maxSequenceLength = 256

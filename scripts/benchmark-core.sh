@@ -17,9 +17,8 @@ fw="$app/Contents/Frameworks"
 res="$app/Contents/Resources/Rime"
 codesign --verify --deep --strict -R='identifier "io.github.tiancheng92.inputmethod.aime"' "$app"
 test -s "$res/typo-words.tsv"
-AIME_BUILD_ROOT="$PWD/.build/core-bench/modules"
+AIME_BUILD_ROOT="$(aime_benchmark_root)/modules"
 out=$(aime_build_root "$AIME_BUILD_ROOT")/$suite
-mkdir -p "$out"
 inputs() {
     printf '%s\n' "$app" "$suite"
     codesign -dvvv "$app" 2>&1 | grep '^CDHash='

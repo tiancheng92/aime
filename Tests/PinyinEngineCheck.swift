@@ -948,7 +948,7 @@ struct PinyinEngineCheck {
 
     private static func checkNeuralReranker(resources: URL, syllables: Set<Substring>) {
         guard let reranker = NeuralReranker.shared(resources: resources) else { fatalError("知意模型加载失败") }
-        // Feather 1206 test_vectors.safetensors cases 0, 2 and 4, before applying Rime's rank prior.
+        // Feather 1212 test_vectors.safetensors cases 0, 2 and 4, before applying Rime's rank prior.
         let cases: [(String, String, [String], [Float])] = [
             ("今天天气很好，我们去公园", "sanbu", ["散步", "散布", "三部"], [1.975, -5.452, -6.358]),
             ("", "nihao", ["你好", "拟好", "泥好"], [2.242, -6.162, -5.883]),
@@ -1020,7 +1020,7 @@ struct PinyinEngineCheck {
         precondition(otherEngine.candidates(for: personal, limit: 9).first == "星桥计划", "未共享个人词频")
         precondition(engine.candidates(for: "ceshi", limit: 9).first == "侧视", "丢失了 Rime 调频")
 
-        // Neural context reranker (Zhiyi zhen-feather-1206 CoreML): disambiguates homophones using preceding context,
+        // Neural context reranker (Zhiyi zhen-feather-1212 CoreML): disambiguates homophones using preceding context,
         // keeps personal words pinned, and respects its settings toggle.
         for (ctx, input, expected) in [
             ("请检查数学", "gongshi", "公式"),

@@ -4,11 +4,11 @@ cd "$(dirname "$0")/.."
 source scripts/core-build.sh
 aime_prepare_core
 app="$AIME_BUILD_ROOT/dist/AIME.app"
-checks="$AIME_BUILD_ROOT/.build/checks"
 resources="$app/Contents/Resources/Rime"
 frameworks="$app/Contents/Frameworks"
 [[ -f "$resources/syllables.txt" ]] || { echo "未找到 $app 的资源，请先用相同配置运行 scripts/build.sh。" >&2; exit 1; }
-mkdir -p "$checks"
+checks=$(mktemp -d)
+trap 'rm -rf "$checks"' EXIT
 # App-level checks must use a bundle linked with the current header, even if
 # Swift test processes would link successfully against a freshly built library.
 python3 -B - "$app/Contents/MacOS/AIME" <<'PYCORE'
@@ -29,7 +29,7 @@ print(f"Rust 静态链接检查通过，共 {len(linked)} 个接口。")
 PYCORE
 # A failed precondition should end the check at once; the runtime backtracer can take minutes to symbolicate.
 export SWIFT_BACKTRACE=enable=no
-cargo test --locked --manifest-path Engine/AimeCore/Cargo.toml --target-dir "$AIME_BUILD_ROOT/.build/cargo"
+cargo test --locked --manifest-path Engine/AimeCore/Cargo.toml --target-dir "$checks/cargo"
 bash Tests/ModelDependenciesCheck.sh
 bash Tests/BuildInstallCheck.sh
 xcrun swiftc -typecheck scripts/install.swift

@@ -6,9 +6,8 @@ source scripts/core-build.sh
 mode=${2:-both}
 case "$mode" in --build-only|--run-only|--soak|both) ;; *) echo 'Usage: scripts/benchmark-integration.sh [AIME.app [--build-only|--run-only|--soak]]' >&2; exit 2 ;; esac
 app=$(cd "${1:-dist/AIME.app}" && pwd -P)
-AIME_BUILD_ROOT="$PWD/.build/core-bench/integration/rust"
+AIME_BUILD_ROOT="$(aime_benchmark_root)/integration/rust"
 out=$(aime_build_root "$AIME_BUILD_ROOT")
-mkdir -p "$out"
 codesign --verify --deep --strict -R='identifier "io.github.tiancheng92.inputmethod.aime"' "$app"
 test -f "$app/Contents/Resources/Rime/typo-words.tsv"
 test -s "$app/Contents/Resources/TerminalCatalog/terminal.bin"

@@ -20,11 +20,22 @@ cargo test --locked --manifest-path Engine/AimeCore/Cargo.toml
 cargo clippy --locked --manifest-path Engine/AimeCore/Cargo.toml --all-targets -- -D warnings
 ```
 
-指定 `AIME_BUILD_ROOT` 可隔离输出。已有同版本、同签名的应用时，下列命令复用它的 Rime、模型与框架，重新打包核心和静态索引。常规词库更新请运行正常构建。
+指定 `AIME_BUILD_ROOT` 可隔离输出。已有同版本、同签名的应用时，下列命令复用它的 Rime、模型与框架，重新打包核心和静态索引，退出后清理临时目录。常规词库更新请运行正常构建。
 
 ```sh
-AIME_BUILD_ROOT="$PWD/.build/isolated" AIME_ENGINE_FROM="$PWD/dist/AIME.app" ./scripts/build.sh
-AIME_BUILD_ROOT="$PWD/.build/isolated" ./scripts/check.sh
+(
+    set -e
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    AIME_BUILD_ROOT="$work" AIME_ENGINE_FROM="$PWD/dist/AIME.app" ./scripts/build.sh
+    AIME_BUILD_ROOT="$work" ./scripts/check.sh
+)
+```
+
+`check.sh` 在退出时清理测试程序和 Rust 测试产物。基准脚本将驱动和测量结果保留在 macOS 当前用户的临时目录，每份仓库按路径独立存放。可在仓库根目录运行以下命令查看位置。系统清理该目录后，需重新构建驱动才能使用 `--run-only`。
+
+```sh
+bash -c 'source scripts/core-build.sh && aime_benchmark_root'
 ```
 
 ## 集成测试
@@ -35,7 +46,7 @@ AIME_BENCH_ROUNDS=3 ./scripts/benchmark-integration.sh dist/AIME.app --run-only
 AIME_SOAK_SECONDS=1800 AIME_IDLE_SECONDS=600 ./scripts/benchmark-integration.sh dist/AIME.app --soak
 ```
 
-不带参数时使用 `dist/AIME.app`，构建驱动并运行 10 轮。输出在 `.build/core-bench/integration/run-*`。每一轮都核对逐键候选、注音、剩余输入、模拟宿主选区、上下文重排、模型解码和 MCP 握手。首屏在模型加载期间保持当前顺序，后台就绪时间单独记录。模拟宿主使用透明候选窗，不测量显示器出帧。
+不带参数时使用 `dist/AIME.app`，构建驱动并运行 10 轮。输出在基准目录的 `integration/run-*` 下。每一轮都核对逐键候选、注音、剩余输入、模拟宿主选区、上下文重排、模型解码和 MCP 握手。首屏在模型加载期间保持当前顺序，后台就绪时间单独记录。模拟宿主使用透明候选窗，不测量显示器出帧。
 
 可将 `AIME_BENCH_REFERENCE` 指向一次已验收运行的结果目录，逐项对照其中的 `*-reference.json`。旧版基准不需要重新编译。对照时应保持词库和模型版本相同。更换模型前也需核对 [知意分词](../CoreParity/TokenizerCases.swift) 中与词表相关的固定摘要。单轮计时只用于定位明显异常。
 
@@ -48,7 +59,7 @@ AIME_SOAK_SECONDS=1800 AIME_IDLE_SECONDS=600 ./scripts/benchmark-integration.sh 
 AIME_BENCH_ROUNDS=3 ./scripts/benchmark-core.sh --terminal --run-only
 ```
 
-默认执行一次，使用 `AIME_BENCH_APP` 指定其他包。结果写入 `.build/core-bench/modules/<模块>/run-*`，包含驱动校验值、输入输出对照和各项耗时。模块测试与集成测试都校验复用的驱动是否对应当前代码和应用。
+默认执行一次，使用 `AIME_BENCH_APP` 指定其他包。结果写入基准目录的 `modules/<模块>/run-*`，包含驱动校验值、输入输出对照和各项耗时。模块测试与集成测试都校验复用的驱动是否对应当前代码和应用。
 
 | 模块 | 参数 | 覆盖范围 |
 | --- | --- | --- |

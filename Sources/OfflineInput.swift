@@ -84,8 +84,11 @@ actor OfflineInput {
         guard !Task.isCancelled, (1...((Int.max - 8) / 2)).contains(limit),
               let model = ZhiyiDecoder.shared(resources: resources) else { return [] }
         // Over-generate: junk, near-duplicates and words already on screen are removed below.
-        let scored = model.scoredPredictions(context: context, limit: limit * 2 + 8)
+        let english = context.last.map { $0.isASCII && $0.isLetter } == true
+        let scored = model.scoredPredictions(context: context, limit: limit * 2 + 8,
+                                             marks: english ? .english : .chinese)
         guard !Task.isCancelled else { return [] }
+        if english { return Self.rank(scored, weights: nil) }
         let weights = table(in: resources)?.lookup(scored.map(\.text))
         let ranked = Self.rank(scored, weights: weights)
         guard !Task.isCancelled else { return [] }
@@ -99,13 +102,27 @@ actor OfflineInput {
     /// Below this score (about 0.25% likely) a word is left out even when the best one is weak too.
     static let predictionFloor: Float = -6
 
+    /// Feather also uses two-character marks (…… and ——) and symbols such as ＋.
+    static func isPredictionMark(_ text: String) -> Bool {
+        !text.isEmpty && text.allSatisfy { $0.isPunctuation || $0.isSymbol }
+    }
+
     /// Dictionary words keep the model's order; rare (weight under 2000) and unknown words lose up to a few nats.
     /// Common words get no bonus, so generic words such as 可以 or 我们 are not pushed further up.
     /// Weak words are dropped, so a large prediction count is a limit and the list is not padded to reach it.
     static func rank(_ scored: [(text: String, score: Float)], weights: [UInt32]?) -> [String] {
         precondition(weights == nil || weights?.count == scored.count)
         var ranked = [(text: String, score: Float)]()
+        var hasMark = false
         for (i, item) in scored.enumerated() where !isJunk(item.text) {
+            // The decoder already orders complete units by probability. Keep the best mark
+            // without applying a dictionary penalty or crowding out the words with punctuation.
+            if isPredictionMark(item.text) {
+                guard !hasMark, item.score >= -4 else { continue }
+                hasMark = true
+                ranked.append(item)
+                continue
+            }
             // An unavailable table leaves model scores intact. Zero is an unknown word.
             let weight = weights?[i] ?? 2000
             ranked.append((item.text, item.score + 1.5 * quality(weight == 0 ? nil : Int(weight), length: item.text.count)))
@@ -138,7 +155,8 @@ actor OfflineInput {
     static func merge(ranked: [String], habits: [String], recent: Substring, limit: Int) -> [String] {
         guard limit > 0 else { return [] }
         var result = [String](), seen = Set<String>()
-        let fresh = { (word: String) in !recent.contains(word) && seen.insert(word).inserted }
+        // List separators can recur within the same short context (苹果、香蕉、).
+        let fresh = { (word: String) in (isPredictionMark(word) || !recent.contains(word)) && seen.insert(word).inserted }
         let habitSlots = ranked.isEmpty || limit == 1 ? limit : limit - 1
         for word in habits where result.count < habitSlots && fresh(word) { result.append(word) }
         var byPrefix = [String: Int](), byFirst = [Character: Int]()

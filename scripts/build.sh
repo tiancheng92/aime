@@ -26,22 +26,10 @@ if [[ -n "${AIME_ENGINE_FROM:-}" ]]; then
         [[ "$actual" == "$expected" ]] || { echo "引擎来源的 $key 与当前项目不符。" >&2; exit 1; }
     done
 fi
-stage=$(mktemp -d "$AIME_BUILD_ROOT/.build/bundle.XXXXXX")
+stage=$(mktemp -d "$AIME_BUILD_ROOT/dist/.bundle.XXXXXX")
 app="$stage/AIME.app"
-cleanup_bundle() {
-    # An interruption between the two renames must not discard the last
-    # signed app. Leave the staging directory intact if recovery fails.
-    if [[ -d "$stage/previous.app" && ! -e "$output" ]]; then
-        if [[ -L "$output" ]] || ! mv "$stage/previous.app" "$output"; then
-            echo "无法恢复上一次构建，已保留在 $stage/previous.app" >&2
-            return
-        fi
-    fi
-    rm -rf "$stage"
-}
-trap cleanup_bundle EXIT
+trap 'rm -rf "$stage"' EXIT
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Helpers" "$app/Contents/Library/LaunchAgents"
-cp Resources/Info.plist "$app/Contents/"
 cp Resources/io.github.tiancheng92.inputmethod.aime.select-at-login.plist "$app/Contents/Library/LaunchAgents/"
 cp -R Resources/{en.lproj,zh-Hans.lproj,AIMEInput.tiff,AIME.icns,aime-focus.zsh,aime-focus.bash,aime-focus.fish,aime-completion.zsh,aime-terminal.zsh} "$app/Contents/Resources/"
 catalog="$app/Contents/Resources/TerminalCatalog"
@@ -80,18 +68,4 @@ xcrun swiftc -O -whole-module-optimization "${AIME_CORE_FLAGS[@]}" \
     -I Engine/CRime -L "$app/Contents/Frameworks" -lrime -lsqlite3 \
     -Xlinker -rpath -Xlinker '@executable_path/../Frameworks' \
     Sources/*.swift -o "$app/Contents/MacOS/AIME"
-scripts/sign.sh "$app"
-if [[ -L "$output" ]]; then
-    echo "构建目标是符号链接：$output" >&2
-    exit 1
-fi
-if [[ -e "$output" ]]; then
-    previousID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$output/Contents/Info.plist")
-    if [[ "$previousID" != io.github.tiancheng92.inputmethod.aime ]]; then
-        echo "输出位置已有其他应用：$output" >&2
-        exit 1
-    fi
-    mv "$output" "$stage/previous.app"
-fi
-mv "$app" "$output"
-echo "已构建 $output"
+xcrun swift scripts/publish-build.swift "$app" "$output"

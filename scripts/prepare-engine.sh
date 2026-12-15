@@ -119,20 +119,20 @@ cp "$word_index" "$data/system-words.sqlite3"
     cn_dicts/*.dict.yaml build/ai_pinyin_wanxiang.table.bin wanxiang-lts-zh-hans.gram \
     default.yaml default.custom.yaml key_bindings.yaml punctuation.yaml symbols.yaml ../../Frameworks/librime.1.dylib) \
     | shasum -a 256 | cut -c1-20 >"$data/fuzzy-version-wanxiang"
-# Bundle Zhiyi zhen-feather-1206 CoreML reranker and decoder (Apache-2.0, runs on Apple Silicon ANE/GPU).
-zhiyi_commit=0a1b1200a56e4ebc59923966e697fe14b5658725
-zhiyi_src="$cache/zhiyi-feather-1206"
+# Bundle Zhiyi zhen-feather-1212 CoreML reranker and decoder (Apache-2.0, runs on Apple Silicon ANE/GPU).
+zhiyi_commit=1af7d6f75e24fbde05e37f1b145715e9c7d86b5e
+zhiyi_src="$cache/zhiyi-feather-1212"
 mkdir -p "$zhiyi_src"
 zhiyi_file() {
     local name=$1 digest=$2
-    fetch "zhiyi-feather-1206/$name" "https://huggingface.co/zhiyi-ime/zhiyi-zhen-feather-E25M/resolve/$zhiyi_commit/$name" "$digest"
+    fetch "${zhiyi_src##*/}/$name" "https://huggingface.co/zhiyi-ime/zhiyi-zhen-feather-E25M/resolve/$zhiyi_commit/$name" "$digest"
 }
-zhiyi_file model.safetensors ea6678ff0efb93b0aafd5210037b1acf691266c1b1b523a8c180b80582f89598
-zhiyi_file config.json 8434291bcc164820854d298387e27fb0bbcf917840bf66da5b67ec6b1adc95ae
+zhiyi_file model.safetensors e9648071d1004182b78c78581cd571127d86a7968b5a0e0cd4f286c43644be41
+zhiyi_file config.json c67a846721ebb73d3663b37fb6567badfffb014d0c0cd53a91cd88d4a1612c1c
 zhiyi_file tokenizer.json c15b29233af2d53707b61d999037bef16433b48a652651521f038220eb4cf814
 zhiyi_file unified_vocab.json 196812c096c7d2a54e5d1be020ca0850601ad21dca849f92dc53a766643cfb53
-zhiyi_file test_vectors.safetensors bef72bf5810cef07ad8330749e776c00833f9579fc226d47b4f71c0d59f026e8
-zhiyi_file next_rows.json 40eba16abd5ac187db8b744ec8c35ef7ba64760c950444de49f5cfd18e95cfac
+zhiyi_file test_vectors.safetensors 2d7e2aec4fde55c875a3e91cb930fbf04af5f8a88442717bb19468699b22c6c7
+zhiyi_file next_rows.json bb0bd3c29fb60d7306e2a93e4583764e9ce5fc3385f869b9d49b80d66a450416
 zhiyi_key=$(shasum -a 256 "$zhiyi_src/model.safetensors" "$zhiyi_src/tokenizer.json" "$zhiyi_src/unified_vocab.json" \
     "$zhiyi_src/config.json" "$zhiyi_src/next_rows.json" "$zhiyi_src/test_vectors.safetensors" "$root/scripts/convert-zhiyi-coreml.py" \
     "$root/scripts/prepare-model-dependencies.sh" | shasum -a 256 | cut -d' ' -f1)

@@ -707,7 +707,7 @@ final class PinyinComposition {
                 && reconverting == nil && learn && target.allowsAssistance
             let alternatives = reconsider ? engine.homophones(for: spelling, in: words) : []
             let confirmed = converted + value
-            finish(confirmed, target, learning: learn ? confirmed : nil, alternatives: alternatives)
+            finish(confirmed, target, learning: learn ? confirmed : nil, alternatives: alternatives, candidateSelected: true)
         case .edit: update(target)
         default: break
         }
@@ -830,7 +830,7 @@ final class PinyinComposition {
     }
 
     private func finish(_ text: String, _ target: CompositionTarget, learning word: String? = nil,
-                        alternatives: [String] = [], animateDismissal: Bool = true) {
+                        alternatives: [String] = [], candidateSelected: Bool = false, animateDismissal: Bool = true) {
         // Cancelling a reconversion (Esc, deleting every key, losing focus) restores the text it replaced.
         if text.isEmpty, let original = reconverting {
             reset(keepingEdits: true, animateDismissal: animateDismissal)
@@ -859,7 +859,9 @@ final class PinyinComposition {
             }
             if let word {
                 engine.recordConfirmedWord(spelling: originalSpelling, text: word)
-                if word == inserted { schedulePostCommit(after: inserted, origin: origin, in: target) }
+                if word == inserted {
+                    schedulePostCommit(after: inserted, origin: origin, in: target, allowEnglish: candidateSelected)
+                }
             }
         }
     }
@@ -1091,11 +1093,13 @@ private extension PinyinComposition {
         return nil
     }
 
-    func schedulePostCommit(after text: String, origin: Int, in target: CompositionTarget) {
+    func schedulePostCommit(after text: String, origin: Int, in target: CompositionTarget, allowEnglish: Bool = false) {
         let options = engine.candidateSettings
-        let checkEarlier = options.followupCorrectionEnabled && recentWords.dropLast().contains { !$0.alternatives.isEmpty }
+        let chinese = text.unicodeScalars.last?.properties.isIdeographic == true
+        let checkEarlier = chinese && options.followupCorrectionEnabled && recentWords.dropLast().contains { !$0.alternatives.isEmpty }
         guard options.predictionEnabled || checkEarlier, spelling.isEmpty, !english, !recording, !actionMenu.isVisible,
-              origin >= 0, origin < NSNotFound - text.utf16.count, text.unicodeScalars.last?.properties.isIdeographic == true,
+              origin >= 0, origin < NSNotFound - text.utf16.count,
+              chinese || (allowEnglish && !text.isEmpty && text.allSatisfy { $0.isASCII && $0.isLetter }),
               let resources = engine.offlineResources else { return }
         let ticket = version
         predicting = true
@@ -1107,8 +1111,10 @@ private extension PinyinComposition {
             }
             guard !Task.isCancelled, let self, self.version == ticket, self.predicting else { return }
             if case .unavailable = focus { self.clearAssistance(); return }
+            // Only predict an English mark after a confirmed candidate in readable text.
+            // Raw input, English pass-through and screen-only terminals keep their key handling.
             let observed = await self.committedAnchor(for: text, origin: origin, in: target,
-                                                      allowScreenCaret: options.predictionEnabled)
+                                                      allowScreenCaret: chinese && options.predictionEnabled)
             // Even synchronous IMK reads can reenter handle(_:client:) and start a new composition.
             guard !Task.isCancelled, self.version == ticket, self.predicting else { return }
             guard let (snapshot, caret) = observed else { self.clearAssistance(); return }
@@ -1118,13 +1124,15 @@ private extension PinyinComposition {
             let context = caret == nil ? snapshot.before : text
             if options.predictionEnabled {
                 // Learned habits first, then the rest of a personal word the text begins (乔丹 → 之石).
-                let lexicon = self.engine.lexicon
+                let lexicon = chinese ? self.engine.lexicon : nil
                 let habits = ((try? lexicon?.predictionHabits(after: text, limit: options.predictionCount)) ?? [])
                     + ((try? lexicon?.personalContinuations(after: context, limit: 2)) ?? [])
                 let result = await OfflineInput.shared.predictions(resources: resources, context: context,
                                                                    limit: options.predictionCount, habits: habits)
                 guard !Task.isCancelled, self.version == ticket else { return }
-                self.menu = PinyinEngine.Menu(result)
+                self.menu = PinyinEngine.Menu(result.filter {
+                    !OfflineInput.isPredictionMark($0) || !snapshot.after.hasPrefix($0)
+                })
             }
             if checkEarlier, self.predictionCaret == nil, self.settings.key(for: .acceptSuggestion)?.chord.isEmpty == false {
                 let correction = await self.checkRecentWords(self.recentWords, at: snapshot, in: target, resources: resources)
@@ -1316,6 +1324,10 @@ private extension PinyinComposition {
         // prediction on top of its preedit, or replace the new client's state.
         guard version == insertionTicket, spelling.isEmpty else { return true }
         actionMenu.noteInsertion(word, at: origin, in: target)
+        if OfflineInput.isPredictionMark(word) {
+            lastCommit = nil
+            return true
+        }
         notePredictionHabit(word, at: origin, weight: 2, in: target)
         if continuePredicting && engine.candidateSettings.continuousPredictionEnabled {
             schedulePostCommit(after: word, origin: origin, in: target)

@@ -1,4 +1,4 @@
-"""Convert Zhiyi zhen-feather-1206 word choice and sentence / next-word decoder into CoreML + compact runtime tables."""
+"""Convert Zhiyi zhen-feather-1212 word choice and sentence / next-word decoder into CoreML + compact runtime tables."""
 
 from pathlib import Path
 import json
@@ -361,14 +361,23 @@ class ZhiyiMemory(nn.Module):
 class ZhiyiStep(nn.Module):
     def __init__(self, w, token_embedding, rows):
         super().__init__()
-        self.register_buffer("starts", torch.stack([w["start"], w["start_word"], w["start_comp"]]))
+        # Mode indices are shared with ZhiyiDecoder.swift. Mark prediction uses
+        # the unrestricted next-unit start, not the multi-character word start.
+        starts = [w["start"], w["start_word"], w["start_comp"]] + [w["start"]] * 3
+        self.register_buffer("starts", torch.stack(starts))
         self.register_buffer("pos", w["pos.weight"])
         self.register_buffer("bias", w["bias"])
         # Language-model rescoring uses every row; word and compose modes have distinct vocabularies.
-        mask = torch.zeros(3, 32000)
+        mask = torch.zeros(len(starts), 32000)
         mask[1:] = MASK_FILL
         mask[1, rows["zh"]] = 0
         mask[2, rows["han"]] = 0
+        # Chinese normalizes over marks at every step. English does so only
+        # at step 0. The beam restricts marks to standalone units afterwards.
+        mask[3, rows["zh"] + rows["marks_zh"]] = 0
+        mask[4, rows["en_start"] + rows["marks_en"]] = 0
+        mask[5, rows["en_cont"] + [rows["end"]]] = 0
+        mask[5, rows["marks_en"]] = MASK_FILL
         self.register_buffer("mask", mask)
         self.tok_in = layer(nn.Linear(256, 384), w, "tok_in")
         self.emb = token_embedding
@@ -419,7 +428,7 @@ def quantize(model):
 
 
 def convert_decoder(src_dir, out_dir, token_embedding):
-    torch.manual_seed(1206)
+    torch.manual_seed(1212)
     weights = decoder_weights(src_dir)
     memory = ZhiyiMemory(weights).eval()
     rows = json.loads((src_dir / "next_rows.json").read_text())
@@ -438,9 +447,22 @@ def convert_decoder(src_dir, out_dir, token_embedding):
             for j in range(1, len(reading) + 1):
                 allowed.setdefault("p:" + reading[:j], set()).add(char)
     han = set(rows["han"][1:])
+    display = [s if i in han else "" for i, s in enumerate(texts)]
+    for lang, count in (("zh", 41), ("en", 50)):
+        marks = rows["marks_" + lang]
+        if (len(marks) != count or len(set(marks)) != count or
+                not set(marks).isdisjoint(han.union(rows["zh"]))):
+            raise ValueError(f"Unexpected {lang} punctuation rows")
+        for i in marks:
+            # English has distinct token IDs for marks after a space. Both
+            # variants commit the same mark and leave preceding text alone.
+            mark = rows["text_" + lang][i].strip()
+            if not mark or not mark.isprintable() or (display[i] and display[i] != mark):
+                raise ValueError(f"Invalid {lang} punctuation token {i}")
+            display[i] = mark
     data = {
         "prefix": decoder["context_prefix"], "zh": rows["zh"],
-        "texts": [s if i in han else "" for i, s in enumerate(texts)],
+        "marks_zh": rows["marks_zh"], "marks_en": rows["marks_en"], "texts": display,
         "allowed": {u: "".join(sorted(chars)) for u, chars in allowed.items()},
     }
     (out_dir / "zhiyi_decoder.json").write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
@@ -484,6 +506,14 @@ def convert_decoder(src_dir, out_dir, token_embedding):
             print(f"{name} {key} relative L2 error {relative:.4f}")
             if relative > 0.12:
                 raise ValueError(f"{name} {key} differs from PyTorch")
+        if name == "ZhiyiStep":
+            for mode in (3, 4, 5):
+                feed["mode"][:] = mode
+                feed["first"][:] = mode != 5
+                scores = converted.predict(feed)["logp"].astype(np.float32)
+                if (not np.isfinite(scores).all() or
+                        not np.all((scores < MASK_FILL / 2) == (step.mask[mode].numpy() != 0))):
+                    raise ValueError(f"Invalid next-unit mask in mode {mode}")
         compile_model(pkg_path, out_dir)
 
 
@@ -580,7 +610,7 @@ def verify_and_convert(src_dir: Path, out_dir: Path) -> None:
     print("=== 1. Verifying PyTorch forward pass against upstream test_vectors.safetensors ===")
     with safe_open(str(tv_path), framework="numpy") as tv:
         cases = []
-        # 1206 has 13 word-choice cases. next* and comp* exercise the separate decoder.
+        # The 13 word-choice cases exclude the separate next*, punct* and comp* decoder cases.
         for cid in range(13):
             ids = tv.get_tensor(f"{cid}.input_ids").tolist()
             units = tv.get_tensor(f"{cid}.unit_ids").tolist()

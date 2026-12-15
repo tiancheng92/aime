@@ -1782,6 +1782,48 @@ enum TrialCheck {
         func pageWords() -> [String] {
             panelViews().compactMap { $0 as? NSButton }.filter { !$0.title.hasPrefix("后文纠错　") }.compactMap(\.toolTip)
         }
+        func commitCandidate(_ input: String, word: String, prefix: String, suffix: String = "") {
+            composition.reset()
+            first.reset(prefix + suffix, caret: prefix.utf16.count)
+            for character in input {
+                precondition(send(first, letterKeys[Int(character.asciiValue! - 97)], String(character)))
+            }
+            guard let button = panelViews().compactMap({ $0 as? NSButton }).first(where: { $0.toolTip == word })
+            else { preconditionFailure("找不到候选 \(word)：\(pageWords())") }
+            button.performClick(nil)
+            precondition(first.text == prefix + word + suffix && first.marked.length == 0)
+        }
+        func showQuestion() async throws {
+            commitCandidate("ma", word: "吗", prefix: "你吃饭了")
+            try await waitFor("未预测中文问号") { pageWords().contains("？") }
+            precondition(first.text == "你吃饭了吗" && pageWords().filter(OfflineInput.isPredictionMark).count == 1,
+                         "预测标点不可自动插入或占据多个候选")
+        }
+        try await showQuestion()
+        precondition(!send(first, kVK_Space, " ") && first.text == "你吃饭了吗" && panelViews().isEmpty)
+        try await showQuestion()
+        let questionSlot = pageWords().firstIndex(of: "？")!
+        let questionKey = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3][questionSlot]
+        precondition(send(first, questionKey, String(questionSlot + 1)))
+        try await waitFor("数字未选择预测标点") { first.text == "你吃饭了吗？" }
+        try await Task.sleep(for: .milliseconds(100))
+        let learnedMarks = try store.predictionHabits(after: "吗", limit: 3)
+        precondition(panelViews().isEmpty && learnedMarks.isEmpty, "选择标点后应结束联想且不记为预测习惯")
+        commitCandidate("ma", word: "吗", prefix: "你吃饭了", suffix: "？")
+        try await Task.sleep(for: .milliseconds(120))
+        precondition(!pageWords().contains("？"), "光标后已有相同标点时不应再推荐")
+        commitCandidate("much", word: "much", prefix: "Thank you so ")
+        try await waitFor("英文候选上屏后未提供英文标点") { !pageWords().isEmpty }
+        guard let mark = pageWords().first, pageWords().count == 1, mark.allSatisfy({ $0.isASCII }),
+              OfflineInput.isPredictionMark(mark),
+              let markButton = panelViews().compactMap({ $0 as? NSButton }).first(where: { $0.toolTip == mark })
+        else { preconditionFailure("英文预测应仅提供一项英文标点：\(pageWords())") }
+        markButton.performClick(nil)
+        precondition(first.text == "Thank you so much" + mark && panelViews().isEmpty)
+        compose("much")
+        precondition(send(first, kVK_Return, "\r"))
+        try await Task.sleep(for: .milliseconds(100))
+        precondition(first.text == "much" && panelViews().isEmpty, "回车原样输入不应触发标点预测")
         enum Reentry { case selectionRead, placementRead, afterInsertion }
         func checkReentry(_ point: Reentry) async throws {
             try await showPrediction()

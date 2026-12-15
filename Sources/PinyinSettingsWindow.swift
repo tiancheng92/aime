@@ -305,9 +305,9 @@ final class PinyinSettingsPane: NSObject {
         }
         predictionCountMenu.target = self
         predictionCountMenu.action = #selector(changePredictionSetting(_:))
-        let predictionRow = SettingsLayout.toggleRow(predictionToggle, detail: "所有应用的中文模式都可使用。选词上屏后，本机会预测下一个词。")
+        let predictionRow = SettingsLayout.toggleRow(predictionToggle, detail: "中文模式下选词上屏后，本机可预测下一个词或标点。")
         let countRow = SettingsLayout.row(title: "预测数量", subtitle: "最多显示几个，默认 3 个。没把握的词不会凑数。", control: predictionCountMenu)
-        let continuationRow = SettingsLayout.toggleRow(continuationToggle, detail: "接受预测词后，继续提示下一个词。")
+        let continuationRow = SettingsLayout.toggleRow(continuationToggle, detail: "选择预测词后继续联想，选择标点后停止。")
         clearHabitsButton.setAccessibilityLabel("清除预测习惯")
         let habitsRow = SettingsLayout.row(title: "预测习惯",
                                            subtitle: "记住你选过的预测和常接着打的词，下次优先显示。只保存在本机。",
