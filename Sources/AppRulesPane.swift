@@ -195,7 +195,21 @@ final class AppRulesPane: NSView {
             remove.setAccessibilityLabel("移除 \(rule.name)")
             let spacer = NSView()
             spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            let row = NSStackView(views: [iconView, labels, spacer, mode, remove])
+            let domains = DomainRuleButton(choices: store?.availableDomains ?? [], inherit: "跟随全局")
+            domains.setAccessibilityLabel("\(rule.name) 专业词库")
+            domains.identifier = .init("app-domains." + rule.bundleID)
+            domains.selection = try? store?.appDomainIDs(for: rule.bundleID)
+            domains.onChange = { [weak self] ids in
+                guard let self, let store else { return }
+                do {
+                    try store.setAppDomainIDs(ids, for: rule.bundleID)
+                    status.stringValue = "已保存专业词库，下次组字时生效。"
+                } catch {
+                    refresh()
+                    status.stringValue = error.localizedDescription
+                }
+            }
+            let row = NSStackView(views: [iconView, labels, spacer, mode, domains, remove])
             row.alignment = .centerY
             row.spacing = 10
             list.addArrangedSubview(row)
@@ -261,5 +275,72 @@ final class AppRulesPane: NSView {
             try store.removeAppRule(bundleID: id)
             refresh()
         } catch { status.stringValue = error.localizedDescription }
+    }
+}
+
+/// Shared by app and browser rows. A pull-down menu keeps all installed
+/// dictionaries selectable without expanding the settings window.
+@MainActor
+final class DomainRuleButton: NSPopUpButton {
+    private let choices: [PinyinDomain]
+    private let inherit: String
+    var selection: Set<String>? { didSet { updateTitle() } }
+    var onChange: ((Set<String>?) -> Void)?
+
+    init(choices: [PinyinDomain], inherit: String) {
+        self.choices = choices
+        self.inherit = inherit
+        super.init(frame: .zero, pullsDown: true)
+        widthAnchor.constraint(equalToConstant: 148).isActive = true
+        addItem(withTitle: "专业词库")
+        func add(_ title: String, tag: Int) {
+            let item = NSMenuItem(title: title, action: #selector(change(_:)), keyEquivalent: "")
+            item.tag = tag
+            item.target = self
+            menu?.addItem(item)
+        }
+        add(inherit, tag: -2)
+        add("停用专业词库", tag: -1)
+        menu?.addItem(.separator())
+        for (i, domain) in choices.enumerated() { add(domain.title, tag: i + 1) }
+        isEnabled = !choices.isEmpty
+        updateTitle()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func summary(for ids: Set<String>?) -> String {
+        guard let ids else { return inherit }
+        guard !ids.isEmpty else { return "停用" }
+        let selected = choices.filter { ids.contains($0.rawValue) }
+        if selected.isEmpty { return inherit }
+        return selected.count == 1 ? selected[0].title : "已选 \(selected.count) 个"
+    }
+
+    private func updateTitle() {
+        item(at: 0)?.title = "词库 · " + summary(for: selection)
+        for item in itemArray {
+            let checked: Bool
+            if item.tag == -2 { checked = selection == nil }
+            else if item.tag == -1 { checked = selection?.isEmpty == true }
+            else if item.tag > 0 { checked = selection?.contains(choices[item.tag-1].rawValue) == true }
+            else { continue }
+            item.state = checked ? .on : .off
+        }
+        let names = choices.filter { selection?.contains($0.rawValue) == true }.map(\.title)
+        toolTip = names.isEmpty ? summary(for: selection) : "仅启用 " + names.joined(separator: "、")
+        synchronizeTitleAndSelectedItem()
+    }
+
+    @objc private func change(_ item: NSMenuItem) {
+        if item.tag == -2 { selection = nil }
+        else if item.tag == -1 { selection = [] }
+        else if choices.indices.contains(item.tag - 1) {
+            var ids = selection ?? []
+            let id = choices[item.tag - 1].rawValue
+            if ids.remove(id) == nil { ids.insert(id) }
+            selection = ids
+        }
+        onChange?(selection)
     }
 }

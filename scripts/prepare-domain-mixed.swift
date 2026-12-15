@@ -40,6 +40,12 @@ enum DomainMixedCompiler {
         var committed = false
         defer { if !committed { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) } }
         try check(sqlite3_exec(db, """
+            CREATE INDEX IF NOT EXISTS aime_domain_weight_v1 ON terms(domain,weight DESC,term);
+            DROP TABLE IF EXISTS aime_names_v1;
+            CREATE TABLE aime_names_v1(
+              domain TEXT NOT NULL, name TEXT NOT NULL, ordinal INTEGER NOT NULL,
+              PRIMARY KEY(domain,name)
+            ) WITHOUT ROWID;
             DROP TABLE IF EXISTS aime_mixed_v1;
             CREATE TABLE aime_mixed_v1(
               prefix TEXT NOT NULL, ordinal INTEGER NOT NULL, domain TEXT NOT NULL, code TEXT NOT NULL,
@@ -50,6 +56,24 @@ enum DomainMixedCompiler {
         let rows = try statement(PinyinLexicon.mixedSourceSQL)
         defer { sqlite3_finalize(rows) }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        // Include standalone Latin names, even if there is no mixed-word layout.
+        let names = try statement("SELECT domain,term FROM terms WHERE term GLOB '*[A-Za-z]*' ORDER BY code,domain,term,reading")
+        let writeName = try statement("INSERT OR IGNORE INTO aime_names_v1 VALUES(?,?,?)")
+        defer { sqlite3_finalize(names); sqlite3_finalize(writeName) }
+        var ordinal = 0
+        while true {
+            let rc = sqlite3_step(names)
+            if rc == SQLITE_DONE { break }
+            try check(rc, expected: SQLITE_ROW)
+            for name in PinyinLexicon.latinParts(of: String(cString: sqlite3_column_text(names, 1))) {
+                try check(sqlite3_reset(writeName))
+                try check(sqlite3_bind_value(writeName, 1, sqlite3_column_value(names, 0)))
+                try check(sqlite3_bind_text(writeName, 2, name, -1, transient))
+                try check(sqlite3_bind_int64(writeName, 3, Int64(ordinal)))
+                try check(sqlite3_step(writeName), expected: SQLITE_DONE)
+                ordinal += 1
+            }
+        }
         try check(sqlite3_bind_text(rows, 1, "a", -1, transient))
         try check(sqlite3_bind_text(rows, 2, "{", -1, transient))
         let insert = try statement("INSERT INTO aime_mixed_v1 VALUES(substr(?2,1,3), ?5, ?1, ?2, ?3, ?4, ?6)")

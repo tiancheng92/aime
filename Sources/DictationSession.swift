@@ -153,6 +153,8 @@ final class DictationSession: Dictating {
     private let useModern: @MainActor () -> Bool
     /// Personal phrases offered to the recognizer as likely words.
     var vocabulary: @MainActor () -> [String] = { [] }
+    /// Snapshot the per-session override before awaiting microphone access.
+    var localOnly: @MainActor () -> Bool = { false }
 
     init(settings: AISettings = .shared, requestMicrophone: @escaping PermissionRequest = { AVCaptureDevice.requestAccess(for: .audio, completionHandler: $0) },
          requestRecognition: @escaping PermissionRequest = { reply in
@@ -182,7 +184,8 @@ final class DictationSession: Dictating {
         let id = UUID()
         self.id = id
         self.receive = receive
-        let config = try? settings.configuration()
+        let local = localOnly()
+        let config = local ? nil : try? settings.configuration()
         let route = config?.dictationRoute ?? .apple
         if route != .apple {
             capturedConfig = config
@@ -209,7 +212,8 @@ final class DictationSession: Dictating {
                     DispatchQueue.main.async {
                         guard let self, self.id == id else { return }
                         if allowed {
-                            if self.useModern() { self.recordModern(id: id) } else { self.record(id: id) }
+                            let modern = local ? ModernTranscription.isReady : self.useModern()
+                            if modern { self.recordModern(id: id) } else { self.record(id: id) }
                         } else {
                             self.finish(.failure("请在系统设置 → 隐私与安全性 → 语音识别中允许 AIME 听写。"))
                         }

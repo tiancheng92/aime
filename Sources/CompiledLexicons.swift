@@ -55,7 +55,8 @@ enum CompiledLexicons {
     }
 
     static func payload(_ name: String, in root: URL) -> Data? {
-        guard let data = try? Data(contentsOf: root.appendingPathComponent(name + ".bin")), data.count > 32 else { return nil }
+        guard let data = try? Data(contentsOf: root.appendingPathComponent(name + ".bin"),
+                                   options: .mappedIfSafe), data.count > 32 else { return nil }
         let bytes = data.dropFirst(32)
         guard SHA256.hash(data: bytes).elementsEqual(data.prefix(32)) else { return nil }
         return bytes

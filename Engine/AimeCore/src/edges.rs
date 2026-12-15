@@ -11,7 +11,7 @@ struct Node {
     terminal: u32,
 }
 
-struct Index(Box<[Node]>);
+pub(crate) struct Index(Box<[Node]>);
 
 impl Index {
     fn parse(bytes: &[u8]) -> Option<Self> {
@@ -40,9 +40,12 @@ impl Index {
     }
 
     #[inline]
-    fn visit(&self, input: &[u8], mut hit: impl FnMut(usize) -> bool) {
+    pub(crate) fn visit(&self, input: &[u8], mut hit: impl FnMut(usize) -> bool) {
         let mut at = 0;
         for (i, &b) in input.iter().take(6).enumerate() {
+            if !b.is_ascii_lowercase() {
+                break;
+            }
             let letter = usize::from(b - b'a');
             let node = &self.0[at];
             if node.terminal & (1 << letter) != 0 && hit(i + 1) {

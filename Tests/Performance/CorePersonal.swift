@@ -287,6 +287,37 @@ private extension Results {
         memory["deleted"] = MemoryReading()
         try replace(store)
         memory["reloaded"] = MemoryReading()
+        if count > 0 { try foregroundAfterEdit(store) }
+    }
+
+    /// A second connection changes a live dictionary. Time the first IMK-side
+    /// exact query separately from the time until the full index is published.
+    private func foregroundAfterEdit(_ writer: PinyinLexicon) throws {
+        let reader = try PinyinLexicon(url: writer.databaseURL, domainDatabaseURL: nil)
+        reader.enableBackgroundLearning(domainDatabaseURL: nil)
+        PinyinLexicon.waitForBackgroundWork()
+        let code = PersonalCorpus.code
+        func read() throws -> [String] {
+            let index = try reader.personalWordIndex(lookup: code)
+            return PinyinLexicon.matchingPersonalWords(for: code, fuzzyMask: 0, limit: 9, in: index).map(\.text)
+        }
+        let original = try read()
+        precondition(original.first == "重星鹊轩")
+        try writer.deletePersonalWord(code: code, term: "重星鹊轩")
+        try writer.upsertPersonalWord(code: code, term: "星阙宣", uses: 100)
+        let expected = ["星阙宣", "重星阙轩", "重星雀轩"]
+        try measure("external_edit_first_key") { _ in
+            let actual = try read()
+            precondition(actual == expected)
+            return actual.count
+        }
+        try measure("external_edit_finish") { _ in
+            PinyinLexicon.waitForBackgroundWork()
+            let actual = try read()
+            precondition(actual == expected)
+            return actual.count
+        }
+        check("foreground", try reader.personalWordIndex(), expected: expected)
     }
 }
 
@@ -294,8 +325,8 @@ private extension Results {
 private enum CorePersonal {
     static func main() throws {
         guard CommandLine.arguments.count == 2, let count = Int(CommandLine.arguments[1]),
-              [0, 1_000, 10_000, 50_001, 100_000].contains(count) else {
-            preconditionFailure("Usage: CorePersonal <0|1000|10000|50001|100000>")
+              [0, 1_000, 10_000, 50_001, 100_000, 500_000].contains(count) else {
+            preconditionFailure("Usage: CorePersonal <0|1000|10000|50001|100000|500000>")
         }
         let files = FileManager.default
         let home = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

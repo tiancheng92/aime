@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import OSLog
 
 /// One prompt per socket. ZLE offsets count Unicode scalars, not UTF-16 units.
 enum TerminalCompletionFrame: Equatable, Sendable {
@@ -145,6 +146,18 @@ final class TerminalCompletion {
     private var otherIndex = 0
     private var choices = Rules.Menu(items: [])
     private var local = Rules.LocalValues()
+    private var localSnapshot: TerminalLocalValues.Snapshot?
+
+    // Measure explicit Tab only, starting on the socket queue. The log never
+    // contains a command, directory, candidate, host name or typed character.
+    private static let timing = Logger(subsystem: "io.github.tiancheng92.inputmethod.aime", category: "terminal-tab")
+    private var opened: TimeInterval?
+    private func trace(_ stage: String, finished: Bool = false) {
+        guard let start = opened else { return }
+        let elapsed = Int((now - start) * 1_000_000)
+        Self.timing.debug("Tab \(stage, privacy: .public) \(elapsed, privacy: .public) us")
+        if finished { opened = nil }
+    }
     private var index = 0
     private var generation: UInt64 = 0
     private var started: TimeInterval = 0
@@ -186,6 +199,8 @@ final class TerminalCompletion {
         if let peer, let edit, edit.kind != .legacy {
             service?.reply("CLOSE\t\(edit.revision)", to: peer)
         }
+        trace("closed", finished: true)
+        localSnapshot = nil
         generation &+= 1
         pending?.cancel()
         pending = nil
@@ -310,6 +325,12 @@ final class TerminalCompletion {
                 if line.kind == .filter || explicit { close(line.revision) }
                 return
             }
+            trace("superseded", finished: true)
+            if !filtering { localSnapshot = nil }
+            if explicit {
+                opened = time
+                trace("received")
+            }
             peer = sender
             edit = line
             menuAnchor = nil
@@ -340,6 +361,7 @@ final class TerminalCompletion {
             guard peer == sender, let edit, edit.revision == revision, let request = awaitingArguments else { return }
             guard !IsSecureEventInputEnabled() else { cancel(); return }
             awaitingArguments = nil
+            trace("arguments")
             arguments = rows
             switch request {
             case .open(let parsed): complete(edit, from: sender, request: parsed)
@@ -348,6 +370,7 @@ final class TerminalCompletion {
         case .files(let revision, let names):
             guard peer == sender, let edit, edit.revision == revision, pathMenu == .requested else { return }
             guard !IsSecureEventInputEnabled() else { cancel(); return }
+            trace("files")
             pathMenu = .visible
             choices = Rules.Menu(items: names.map { Rules.Item(value: $0, detail: $0.hasSuffix("/") ? "目录" : "文件") })
             otherChoices = Rules.optionMenu(beforeCursor: edit.before, arguments: arguments)
@@ -428,6 +451,7 @@ final class TerminalCompletion {
     }
 
     private func queryOrComplete(_ line: TerminalCompletionFrame.Edit, from sender: TerminalShell.Peer, request: Rules.Request) {
+        trace("parsed")
         if line.kind == .open && line.offersArguments {
             guard placement?.isCurrent() == true else { cancel(); return }
             awaitingArguments = .open(request)
@@ -442,6 +466,7 @@ final class TerminalCompletion {
         if let kind = request.pathKind {
             guard placement?.isCurrent() == true else { cancel(); return }
             pathMenu = .requested
+            trace("list")
             service?.reply("LIST\t\(line.revision)\t\(kind)", to: sender)
             return
         }
@@ -452,18 +477,20 @@ final class TerminalCompletion {
             return
         }
         let ticket = generation
-        pending = Task { [weak self, arguments] in
+        pending = Task { [weak self, arguments, localSnapshot] in
             if line.kind != .open {
                 // Ordinary edits already waited 24 ms before parsing.
                 do { try await Task.sleep(for: .milliseconds(line.kind == .filter ? 75 : 51)) } catch { return }
             }
             guard let self, generation == ticket, edit == line, !Task.isCancelled else { return }
             guard placement?.isCurrent() == true else { cancel(); return }
-            let (values, menu) = await Task.detached(priority: .userInitiated) {
-                let values = TerminalLocalValues.load(source, directory: line.directory, pid: sender.pid)
-                return (values, request.menu(local: values, arguments: arguments))
+            let (values, menu, snapshot) = await Task.detached(priority: .userInitiated) {
+                var reuse = localSnapshot
+                let values = TerminalLocalValues.load(source, directory: line.directory, pid: sender.pid, snapshot: &reuse)
+                return (values, request.menu(local: values, arguments: arguments), reuse)
             }.value
             guard generation == ticket, edit == line, peer == sender, !Task.isCancelled else { return }
+            self.localSnapshot = snapshot
             local = values
             choices = menu
             show(line, to: sender)
@@ -473,6 +500,7 @@ final class TerminalCompletion {
     // ZLE can send the next revision before the host redraws its cursor.
     // Keep navigation on the same anchor and correct it once after redraw.
     private func show(_ line: TerminalCompletionFrame.Edit, to sender: TerminalShell.Peer) {
+        trace(choices.isEmpty ? "empty" : "ready")
         guard !choices.isEmpty, let host else { cancel(animated: line.kind == .filter); return }
         pending = Task { [weak self] in
             for pass in 0...1 {
@@ -506,6 +534,7 @@ final class TerminalCompletion {
                 if present(at: caret, level: level) {
                     menuAnchor = (caret, level)
                     if first, line.kind != .legacy, line.selectable {
+                        trace("shown", finished: true)
                         service?.reply("SHOW\t\(line.revision)", to: sender)
                     }
                 } else if pass == 1 && first {

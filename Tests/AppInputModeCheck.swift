@@ -13,6 +13,7 @@ struct AppInputModeCheck {
         let app = AppInputHost.application("local.fixture.app")
         let other = AppInputHost.application("local.fixture.other")
         precondition(session.enter(app, refresh: false) == .chinese)
+        precondition(session.decision?.reason == .global)
         try store.setDefaultInputMode(.english)
         // The input controller uses a different connection from the settings writer.
         let deadline = Date().addingTimeInterval(2)
@@ -21,6 +22,7 @@ struct AppInputModeCheck {
         }
         precondition(session.enter(app, refresh: false) == .english)
         session.toggled(to: .chinese, in: app)
+        precondition(session.decision?.reason == .manual)
         precondition(session.enter(app, refresh: true) == .chinese)
         session.foregroundChanged(to: other)
         precondition(session.enter(app, refresh: true) == .english)
@@ -28,6 +30,7 @@ struct AppInputModeCheck {
         let id = "local.fixture.app"
         try store.setAppRule(.init(bundleID: id, name: "Fixture", mode: .chinese))
         precondition(session.enter(app, refresh: true) == .chinese)
+        precondition(session.decision?.reason == .application && session.diagnostic(for: other, actual: .chinese) == nil)
         session.toggled(to: .english, in: app)
         try store.setDefaultInputMode(.chinese)
         precondition(session.enter(app, refresh: true) == .english)
@@ -91,19 +94,28 @@ struct AppInputModeCheck {
         let id = "test.fixture.browser"
         let browser = AppInputHost.application(id)
         try store.setAppRule(.init(bundleID: id, name: "Browser", mode: .chinese))
+        try store.setAppDomainIDs(["finance"], for: id.uppercased())
         try store.setBrowserAddressMode(.english)
-        try store.setBrowserSites([.init(kind: .regex, pattern: #"(^|\.)example\.com$"#, mode: .english)])
+        try store.setBrowserSites([.init(kind: .regex, pattern: #"(^|\.)example\.com$"#, mode: .english,
+                                        domainIDs: ["ai", "data_engineering"])])
         var context = BrowserInputContext.page("docs.example.com")
         var ready = false
         let session = AppInputModeSession(store: reader, readFocus: { _, _, _ in .init(browser: context) },
                                           supportsBrowser: { ready && $0 == id })
         precondition(session.enter(browser, refresh: true) == .chinese)
+        let appOnly = DomainOverrides(app: ["finance"])
+        let matching = DomainOverrides(app: ["finance"], site: ["ai", "data_engineering"])
+        precondition(session.domainOverrides == appOnly)
         ready = true
         session.browserSupportChanged(in: id)
         precondition(session.enter(browser, refresh: false) == .english)
+        precondition(session.decision?.reason == .site(1))
+        precondition(session.domainOverrides == matching)
+        precondition(session.diagnostic(for: browser, actual: .english)?.contains("docs.example.com") == false)
         ready = false
         session.browserSupportChanged(in: id)
         precondition(session.enter(browser, refresh: false) == .chinese)
+        precondition(session.domainOverrides == appOnly)
         ready = true
         session.browserSupportChanged(in: id)
         precondition(session.enter(browser, refresh: false) == .english)
@@ -111,8 +123,17 @@ struct AppInputModeCheck {
         precondition(session.enter(browser, refresh: true) == .chinese)
         context = .pending
         precondition(session.enter(browser, refresh: false) == .chinese)
+        precondition(session.decision?.reason == .pendingApp)
+        precondition(session.domainOverrides == appOnly)
         context = .page("docs.example.com")
         precondition(session.enter(browser, refresh: false) == .chinese)
+        precondition(session.domainOverrides == matching)
+        context = .pending
+        try store.setBrowserSites([.init(kind: .regex, pattern: #"(^|\.)example\.com$"#, mode: .english, domainIDs: [])])
+        precondition(session.enter(browser, refresh: true) == .chinese && session.domainOverrides == appOnly)
+        context = .page("docs.example.com")
+        precondition(session.enter(browser, refresh: false) == .chinese)
+        precondition(session.domainOverrides == DomainOverrides(app: ["finance"], site: []))
         session.focusChanged(in: id, to: .init(browser: .addressBar))
         session.focusChanged(in: id, to: .init(browser: context))
         precondition(session.enter(browser, refresh: false) == .english)
@@ -121,18 +142,27 @@ struct AppInputModeCheck {
         precondition(session.enter(browser, refresh: false) == .english)
         context = .addressBar
         precondition(session.enter(browser, refresh: false) == .english)
+        precondition(session.decision?.reason == .addressBar)
+        precondition(session.domainOverrides == appOnly)
         session.toggled(to: .chinese, in: browser)
         context = .page("chat.example.com")
         precondition(session.enter(browser, refresh: false) == .english)
         context = .unknown
         precondition(session.enter(browser, refresh: false) == .chinese)
+        precondition(session.domainOverrides == appOnly)
         context = .page("unlisted.test")
         precondition(session.enter(browser, refresh: false) == .chinese)
+        precondition(session.domainOverrides == appOnly)
         try store.setBrowserAddressMode(nil)
         context = .addressBar
         precondition(session.enter(browser, refresh: true) == .chinese)
         try store.removeAppRule(bundleID: id)
         precondition(session.enter(browser, refresh: true) == .english)
+        precondition(session.domainOverrides == DomainOverrides())
+        do {
+            try store.setAppDomainIDs([], for: id)
+            fatalError("不应允许给已删除的应用保存词库")
+        } catch is PinyinDataError {}
         print("浏览器地址栏、站点正则、跨站与临时切换、无网址或无权限时回退通过。")
     }
 
@@ -173,8 +203,10 @@ struct AppInputModeCheck {
         precondition(session.enter(app, refresh: true) == .chinese && !request.terminal)
         try store.setTerminalInputMode(.english)
         precondition(session.enter(app, refresh: true) == .english)
+        precondition(session.decision?.reason == .terminal)
         precondition(request.terminal && !request.browser)
         session.toggled(to: .chinese, in: app)
+        precondition(session.decision?.reason == .terminalManual)
         precondition(session.enter(app, refresh: true) == .chinese)
         session.focusChanged(in: "other.app", to: .init(terminal: .ordinary))
         precondition(session.enter(app, refresh: false) == .chinese)
@@ -203,6 +235,9 @@ struct AppInputModeCheck {
         session.focusChanged(in: id, to: snapshot)
         precondition(session.enter(app, refresh: false) == .english)
         precondition(enter(nil) == .english)
+        let inspected = probes
+        precondition(session.diagnostic(for: app, actual: .english)?.contains("沿用上次终端判断") == true)
+        precondition(probes == inspected)
         session.toggled(to: .chinese, in: app)
         precondition(enter(nil) == .chinese)
         // Neither an AX poll without an IMK client nor a missed PTY scan is an exit.

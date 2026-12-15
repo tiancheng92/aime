@@ -138,7 +138,7 @@ final class EditorActionMenu {
         if correction?.editing == true { scheduleCorrectionCheck() }
     }
 
-    private func recentSource(in client: CompositionTarget) -> PolishSource? {
+    func recentSource(in client: CompositionTarget) -> PolishSource? {
         guard let run = recent, run.client.isSameClient(as: client), client.selection.length == 0 else { return nil }
         switch client {
         case .trial(let view): guard view.textStorage === run.storage else { return nil }
@@ -318,7 +318,8 @@ final class EditorActionMenu {
         }
     }
 
-    func polishDictation(_ text: String, at location: Int, in client: CompositionTarget) {
+    func polishDictation(_ text: String, at location: Int, in client: CompositionTarget,
+                         id: UUID, domains: Set<PinyinDomain>) {
         let length = text.utf16.count
         guard length > 0, location >= 0, location < NSNotFound - length, client.allowsAssistance else { return }
         let range = NSRange(location: location, length: length)
@@ -327,14 +328,14 @@ final class EditorActionMenu {
         afterHostKey(in: client) { menu in
             if case .system = client, NSWorkspace.shared.frontmostApplication?.processIdentifier != front { return }
             guard client.selection == caret, client.matchesText(text, in: range), menu.prepare(in: client) else { return }
-            menu.run(.polish, in: client, dictation: PolishSource(selection: caret, range: range, original: text))
+            menu.run(.polish, in: client, dictation: (PolishSource(selection: caret, range: range, original: text), id, domains))
         }
     }
 
     /// Polishes dictation whose input position is gone. There is no editor context to send, only the text and
     /// hint terms; any failure keeps the text as recognized.
-    func polishOrphanedDictation(_ text: String) async -> String {
-        let terms = DictationTerms.hints(for: text, engine: engine)
+    func polishOrphanedDictation(_ text: String, domains: Set<PinyinDomain>) async -> String {
+        let terms = DictationTerms.hints(for: text, engine: engine, domains: domains)
         guard let value = try? await service.polish(text, dictation: true, terms: terms) else { return text }
         let polished = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return polished.isEmpty ? text : polished
@@ -618,7 +619,7 @@ final class EditorActionMenu {
         close()
     }
 
-    private func replace(_ input: PolishSource, with value: String, in client: CompositionTarget) {
+    private func replace(_ input: PolishSource, with value: String, in client: CompositionTarget, dictationID: UUID? = nil) {
         display = .verifyingWrite
         draw()
         work = Task { @MainActor [weak self] in
@@ -626,6 +627,9 @@ final class EditorActionMenu {
             guard stillCurrent(checkFocus: true) else { close(); return }
             do {
                 try await client.replace(input, with: value)
+                if let dictationID, !Task.isCancelled {
+                    DictationHistory.shared.allowRestore(dictationID, at: input.range.location, in: client)
+                }
                 if !Task.isCancelled { close() }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -639,7 +643,8 @@ final class EditorActionMenu {
         }
     }
 
-    private func run(_ action: Action, in client: CompositionTarget, dictation: PolishSource? = nil) {
+    private func run(_ action: Action, in client: CompositionTarget,
+                     dictation: (source: PolishSource, id: UUID, domains: Set<PinyinDomain>)? = nil) {
         work?.cancel()
         do {
             let input: PolishSource
@@ -649,7 +654,7 @@ final class EditorActionMenu {
             } else {
                 conversion = nil
                 if action == .convert, let typed = recentSource(in: client) { input = typed }
-                else if let dictation { input = dictation }
+                else if let dictation { input = dictation.source }
                 else { input = try client.actionSource(scope(of: action)) }
             }
             source = input
@@ -701,14 +706,14 @@ final class EditorActionMenu {
                         apply(next, round: round, input: input, in: client)
                         return
                     case .polish:
-                        let terms = dictation != nil ? DictationTerms.hints(for: input.original, engine: engine) : []
+                        let terms = dictation.map { DictationTerms.hints(for: input.original, engine: engine, domains: $0.domains) } ?? []
                         let value = try await service.polish(input.original, before: context.before, after: context.after,
                                                              dictation: dictation != nil, terms: terms)
                         guard !Task.isCancelled else { return }
                         // Recent dictations keep the polished text, even when the user has moved on.
-                        if dictation != nil { DictationHistory.shared.replace(input.original, with: value) }
+                        if let dictation { DictationHistory.shared.replace(dictation.id, with: value) }
                         guard stillCurrent(checkFocus: true) else { return }
-                        replace(input, with: value, in: client)
+                        replace(input, with: value, in: client, dictationID: dictation?.id)
                         return
                     case .explain:
                         let value = try await service.explain(input.original, before: context.before, after: context.after)

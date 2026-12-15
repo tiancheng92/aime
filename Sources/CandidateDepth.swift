@@ -241,6 +241,25 @@ final class CandidateDepth {
         glass.isHidden = !enabled
     }
 
+    #if AIME_CANDIDATE_AUDIT
+    /// Comparison only. The label and the selected key are opaque at rest
+    /// while the decorative layers appear underneath them.
+    func fadeBehindText() -> TimeInterval {
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0
+        fade.toValue = 1
+        fade.duration = 0.09
+        fade.timingFunction = CandidateMotion.tracking
+        fade.preferredFrameRateRange = CandidateMotion.frameRate
+        for layer in [edge, glass] { layer.add(fade, forKey: "surface-entrance") }
+        return fade.duration
+    }
+
+    func cancelSurfaceEntrance() {
+        for layer in [edge, glass] { layer.removeAnimation(forKey: "surface-entrance") }
+    }
+    #endif
+
     /// The clipped edge, rim and glass share one timing curve even on reversal.
     func layout(_ size: CGSize, flipped: Bool, resize: CandidateMotion.Resize? = nil) {
         guard enabled, size.width > 3, size.height > 3 else { return }
@@ -300,7 +319,10 @@ final class CandidateDepth {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         reveal.bounds.size = CGSize(width: resize.end, height: height)
-        reveal.startPoint = CGPoint(x: max(0, 1 - 21 / resize.end), y: 0.5)
+        // Keep the last glyph opaque once the moving rim reaches its
+        // resting inset, before the mask is detached by the completion.
+        let inset: CGFloat = resize.quickReveal ? 12 : 21
+        reveal.startPoint = CGPoint(x: max(0, 1 - inset / resize.end), y: 0.5)
         reveal.endPoint = CGPoint(x: 1 - 3 / resize.end, y: 0.5)
         reveal.add(resize.animation("position.x", from: resize.start - resize.end, to: 0), forKey: "reveal")
         content.mask = reveal

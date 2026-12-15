@@ -148,7 +148,13 @@ final class ZhiyiTokenizer {
 
     /// Finish Viterbi before truncating each row. Splitting a row can change its optimal prefix.
     func encodeCandidates(_ texts: [String], limit: Int? = nil) -> [[Int32]] {
-        var result = [[Int32]]()
+        candidateSlices(texts, limit: limit).map { Array($0) }
+    }
+
+    /// Each slice borrows its part of the single IDs array written by Rust.
+    /// Ranking consumes these immediately, before the next inference.
+    func candidateSlices(_ texts: [String], limit: Int? = nil) -> [ArraySlice<Int32>] {
+        var result = [ArraySlice<Int32>]()
         result.reserveCapacity(texts.count)
         var next = 0
         while next < texts.count {
@@ -171,7 +177,7 @@ final class ZhiyiTokenizer {
             for offset in offsets {
                 let end = Int(offset)
                 guard start <= end, end <= ids.count else { return [] }
-                result.append(Array(ids[start..<end].prefix(max(0, limit ?? (end - start)))))
+                result.append(ids[start..<end].prefix(max(0, limit ?? (end - start))))
                 start = end
             }
         }
@@ -319,6 +325,40 @@ final class ZhiyiNGramTable {
     }
 }
 
+/// A checked-out buffer is owned exclusively by its synchronous inference.
+/// Never allocate or wait for a prediction while holding the pool lock.
+final class InferenceScratch<Buffer>: @unchecked Sendable {
+    private let capacity: Int
+    private let lock = NSLock()
+    private var idle: [(shape: Int, buffer: Buffer)] = []
+    private var generation: UInt64 = 0
+
+    init(capacity: Int) { self.capacity = capacity }
+
+    func take(_ shape: Int) -> (generation: UInt64, buffer: Buffer?) {
+        lock.withLock {
+            let index = idle.firstIndex { $0.shape == shape }
+            return (generation, index.map { idle.remove(at: $0).buffer })
+        }
+    }
+
+    func recycle(_ buffer: Buffer, shape: Int, generation: UInt64) {
+        lock.withLock {
+            guard self.generation == generation, !idle.contains(where: { $0.shape == shape }) else { return }
+            if idle.count == capacity { idle.removeFirst() }
+            idle.append((shape, buffer))
+        }
+    }
+
+    func clear() {
+        lock.withLock {
+            // In-flight work must not refill the pool after memory pressure.
+            generation &+= 1
+            idle.removeAll()
+        }
+    }
+}
+
 /// CoreML runner for Zhiyi zhen-feather-1212 context-aware word-choice reranker.
 final class NeuralReranker: @unchecked Sendable {
     static let maxCandidates = 12
@@ -331,20 +371,90 @@ final class NeuralReranker: @unchecked Sendable {
     let ngram: ZhiyiNGramTable
     private let model: MLModel
     // Foreground ranking and OfflineInput share one encoder. Keep only the synchronous
-    // Core ML call serialized; tokenization and input arrays are request-local.
+    // Core ML call serialized. Input preparation can still overlap prediction.
     private let predictionLock = NSLock()
+
+    // At most two idle shapes across all models, under 600 KiB of tensor data.
+    private static let scratch = InferenceScratch<EncoderInput>(capacity: 2)
+    static func releaseScratch() { scratch.clear() }
+
+    private final class EncoderInput {
+        let ids, units, candidates, ngrams, full, sliding, markers: MLMultiArray
+        let provider: MLDictionaryFeatureProvider
+        var maskShape: (real: Int, prefix: Int)?
+
+        init(_ length: Int) throws {
+            let n = NSNumber(value: length)
+            ids = try MLMultiArray(shape: [1, n], dataType: .int32)
+            units = try MLMultiArray(shape: [1, n], dataType: .int32)
+            candidates = try MLMultiArray(shape: [1, n], dataType: .float16)
+            ngrams = try MLMultiArray(shape: [1, n, 128], dataType: .float16)
+            full = try MLMultiArray(shape: [1, 1, n, n], dataType: .float16)
+            sliding = try MLMultiArray(shape: [1, 1, n, n], dataType: .float16)
+            markers = try MLMultiArray(shape: [1, NSNumber(value: maxCandidates)], dataType: .int32)
+            provider = try MLDictionaryFeatureProvider(dictionary: [
+                "input_ids": ids, "unit_ids": units, "cand_mask": candidates, "tok_ng": ngrams,
+                "full_mask": full, "sliding_mask": sliding, "marker_pos": markers
+            ])
+        }
+
+        func prepareMasks(real: Int, prefix: Int, length: Int) {
+            if maskShape?.real == real, maskShape?.prefix == prefix { return }
+            let fullPtr = full.dataPointer.assumingMemoryBound(to: Float16.self)
+            let slidePtr = sliding.dataPointer.assumingMemoryBound(to: Float16.self)
+            fullPtr.update(repeating: maskFill, count: length * length)
+            slidePtr.update(repeating: maskFill, count: length * length)
+            for i in 0..<real {
+                let row = i * length
+                let keyLimit = i < prefix ? prefix : real
+                fullPtr.advanced(by: row).update(repeating: 0, count: keyLimit)
+                let lo = max(0, i - slidingWindow)
+                let hi = min(keyLimit, i + slidingWindow + 1)
+                slidePtr.advanced(by: row + lo).update(repeating: 0, count: hi - lo)
+            }
+            for i in real..<length {
+                fullPtr[i * length] = 0
+                slidePtr[i * length] = 0
+            }
+            maskShape = (real, prefix)
+        }
+    }
 
     private struct CacheKey: Hashable, Sendable {
         let context: String
-        let spelling: String
+        // A nil spelling means no phonetic slots. A strict request must
+        // never reuse an ordinary score with truncated candidate tokens.
+        let spelling: String?
         let candidates: [String]
+        let strict: Bool
     }
     private struct CacheState: Sendable {
         var entries = [CacheKey: [Float]]()
         var order = [CacheKey]()
     }
     private let cacheState = Mutex<CacheState>(CacheState())
-    private static let maxCacheEntries = 64
+    private static let maxCacheEntries = 96
+
+    struct Measurements: Sendable {
+        var hits = 0
+        var misses = 0
+        var calls = 0
+        var waitNS: UInt64 = 0
+        var reusedInputs = 0
+    }
+    private static let measuring = Atomic<Bool>(false)
+    private static let totals = Mutex(Measurements())
+    static func measure(_ enabled: Bool) {
+        measuring.store(false, ordering: .relaxed)
+        totals.withLock { $0 = Measurements() }
+        measuring.store(enabled, ordering: .relaxed)
+    }
+    static var measurements: Measurements { totals.withLock { $0 } }
+    static func discardCachedScores() {
+        // Resource creation can run for seconds. Never take its lock on IMK.
+        let models = resourcesCache.withLock { Array($0.models.values) }
+        for model in models { model.cacheState.withLock { $0 = CacheState() } }
+    }
 
     private struct ResourceCache: Sendable {
         var models = [String: NeuralReranker]()
@@ -451,22 +561,32 @@ final class NeuralReranker: @unchecked Sendable {
     func score(context: String, spelling: String, syllables: Set<Substring>, candidates: [String]) -> [Float]? {
         let count = min(candidates.count, Self.maxCandidates)
         guard count >= 2 else { return nil }
-        let trimmedCandidates = Array(candidates.prefix(count))
+        let trimmedCandidates = candidates.count == count ? candidates : Array(candidates.prefix(count))
         let tailContext = context.count > 128 ? String(context.suffix(128)) : context
-        let key = CacheKey(context: tailContext, spelling: spelling, candidates: trimmedCandidates)
-        if let cached = cacheState.withLock({ $0.entries[key] }) { return cached }
-
-        let unitSlots = slotUnits(for: spelling, syllables: syllables)
-        guard let logits = scoreRaw(context: tailContext, unitSlots: unitSlots, candidates: trimmedCandidates) else {
-            return nil
+        return cachedScore(context: tailContext, candidates: trimmedCandidates, spelling: spelling) {
+            slotUnits(for: spelling, syllables: syllables)
         }
+    }
 
+    /// Cache each independent comparison, not just the winner. On an edit
+    /// before the caret the right-hand ranking and neutral prior stay valid.
+    /// Never hold the cache lock during tokenization or a Core ML call.
+    private func cachedScore(context: String, candidates: [String], spelling: String? = nil,
+                             strict: Bool = false, slots: () -> [Int32] = { [] }) -> [Float]? {
+        guard !Task.isCancelled else { return nil }
+        let key = CacheKey(context: context, spelling: spelling, candidates: candidates, strict: strict)
+        let cached = cacheState.withLock { $0.entries[key] }
+        if Self.measuring.load(ordering: .relaxed) {
+            Self.totals.withLock { if cached == nil { $0.misses += 1 } else { $0.hits += 1 } }
+        }
+        if let cached { return cached }
+        guard let logits = scoreRaw(context: context, unitSlots: slots(), candidates: candidates,
+                                    requireCompleteCandidates: strict), !Task.isCancelled else { return nil }
         cacheState.withLock { state in
-            state.entries[key] = logits
+            guard state.entries.updateValue(logits, forKey: key) == nil else { return }
             state.order.append(key)
             if state.order.count > Self.maxCacheEntries {
-                let oldest = state.order.removeFirst()
-                state.entries.removeValue(forKey: oldest)
+                state.entries.removeValue(forKey: state.order.removeFirst())
             }
         }
         return logits
@@ -479,13 +599,13 @@ final class NeuralReranker: @unchecked Sendable {
         guard count >= 2 else { return nil }
 
         let texts = candidates.count == count ? candidates : Array(candidates.prefix(count))
-        let encodedCandidates = tokenizer.encodeCandidates(texts, limit: requireCompleteCandidates ? nil : tokenizer.maxCandidateTokens)
+        let encodedCandidates = tokenizer.candidateSlices(texts, limit: requireCompleteCandidates ? nil : tokenizer.maxCandidateTokens)
         guard encodedCandidates.count == count else { return nil }
         if requireCompleteCandidates && encodedCandidates.contains(where: { $0.count > tokenizer.maxCandidateTokens }) {
             return nil
         }
         let candTotal = encodedCandidates.reduce(0) { $0 + $1.count }
-        let slots = Array(unitSlots.prefix(tokenizer.maxSlots))
+        let slots = unitSlots.prefix(tokenizer.maxSlots)
         // Sequence: <bos> ctx <eos> (<mask> * slots) <eos> cand_0 ... cand_{M-1} <eos>
         let fixedOverhead = 4 + slots.count + candTotal
         guard fixedOverhead <= Self.maxSequenceLength else { return nil }
@@ -493,7 +613,7 @@ final class NeuralReranker: @unchecked Sendable {
         let ctxBudget = min(tokenizer.maxContextTokens, Self.maxSequenceLength - fixedOverhead)
         let rawCtx = context.isEmpty ? [Int32]() : tokenizer.encodeContext(context)
         guard context.isEmpty || !rawCtx.isEmpty else { return nil }
-        let ctxTokens = rawCtx.count > ctxBudget ? Array(rawCtx.suffix(ctxBudget)) : rawCtx
+        let ctxTokens = rawCtx.suffix(ctxBudget)
 
         var inputIDs = [Int32]()
         inputIDs.reserveCapacity(fixedOverhead + ctxTokens.count)
@@ -502,13 +622,8 @@ final class NeuralReranker: @unchecked Sendable {
         inputIDs.append(tokenizer.eosID)
         let prefixLen = inputIDs.count
 
-        var unitIDs = Array(repeating: Int32(0), count: prefixLen)
-        for u in slots {
-            inputIDs.append(tokenizer.maskID)
-            unitIDs.append(u)
-        }
+        inputIDs.append(contentsOf: repeatElement(tokenizer.maskID, count: slots.count))
         inputIDs.append(tokenizer.eosID)
-        unitIDs.append(0)
 
         var markers = [Int32]()
         markers.reserveCapacity(count)
@@ -521,12 +636,10 @@ final class NeuralReranker: @unchecked Sendable {
             }
         }
         inputIDs.append(tokenizer.eosID)
-        if unitIDs.count < inputIDs.count {
-            unitIDs.append(contentsOf: repeatElement(Int32(0), count: inputIDs.count - unitIDs.count))
-        }
-
         let realLen = inputIDs.count
         guard realLen <= Self.maxSequenceLength else { return nil }
+        var unitIDs = [Int32](repeating: 0, count: realLen)
+        for (i, unit) in slots.enumerated() { unitIDs[prefixLen + i] = unit }
         return predict(inputIDs: inputIDs, unitIDs: unitIDs, markers: markers, prefixLen: prefixLen)
     }
 
@@ -556,75 +669,77 @@ final class NeuralReranker: @unchecked Sendable {
               (2...realLen).contains(prefixLen) else { return nil }
         guard let seqLen = Self.buckets.first(where: { $0 >= realLen }) else { return nil }
 
-        let n = NSNumber(value: seqLen)
-        guard let idsArr = try? MLMultiArray(shape: [1, n], dataType: .int32),
-              let unitsArr = try? MLMultiArray(shape: [1, n], dataType: .int32),
-              let candArr = try? MLMultiArray(shape: [1, n], dataType: .float16),
-              let tokNgArr = try? MLMultiArray(shape: [1, n, 128], dataType: .float16),
-              let fullArr = try? MLMultiArray(shape: [1, 1, n, n], dataType: .float16),
-              let slideArr = try? MLMultiArray(shape: [1, 1, n, n], dataType: .float16),
-              let markerArr = try? MLMultiArray(shape: [1, NSNumber(value: Self.maxCandidates)], dataType: .int32)
-        else { return nil }
+        guard !Task.isCancelled else { return nil }
+        let lease = Self.scratch.take(seqLen)
+        guard let input = try? lease.buffer ?? EncoderInput(seqLen) else { return nil }
+        defer { Self.scratch.recycle(input, shape: seqLen, generation: lease.generation) }
 
-        let idsPtr = idsArr.dataPointer.assumingMemoryBound(to: Int32.self)
-        let unitsPtr = unitsArr.dataPointer.assumingMemoryBound(to: Int32.self)
-        let candPtr = candArr.dataPointer.assumingMemoryBound(to: Float16.self)
-        let tokNgPtr = tokNgArr.dataPointer.assumingMemoryBound(to: Float16.self)
-        let fullPtr = fullArr.dataPointer.assumingMemoryBound(to: Float16.self)
-        let slidePtr = slideArr.dataPointer.assumingMemoryBound(to: Float16.self)
-        let markerPtr = markerArr.dataPointer.assumingMemoryBound(to: Int32.self)
-
-        memset(idsPtr, 0, seqLen * MemoryLayout<Int32>.stride)
-        memset(unitsPtr, 0, seqLen * MemoryLayout<Int32>.stride)
-        memset(candPtr, 0, seqLen * MemoryLayout<Float16>.stride)
-        memset(markerPtr, 0, Self.maxCandidates * MemoryLayout<Int32>.stride)
-
-        for i in 0..<realLen {
-            idsPtr[i] = inputIDs[i]
-            unitsPtr[i] = unitIDs[i]
-        }
+        let idsPtr = input.ids.dataPointer.assumingMemoryBound(to: Int32.self)
+        let unitsPtr = input.units.dataPointer.assumingMemoryBound(to: Int32.self)
+        let candPtr = input.candidates.dataPointer.assumingMemoryBound(to: Float16.self)
+        let markerPtr = input.markers.dataPointer.assumingMemoryBound(to: Int32.self)
+        inputIDs.withUnsafeBufferPointer { idsPtr.update(from: $0.baseAddress!, count: realLen) }
+        unitIDs.withUnsafeBufferPointer { unitsPtr.update(from: $0.baseAddress!, count: realLen) }
+        (idsPtr + realLen).update(repeating: 0, count: seqLen - realLen)
+        (unitsPtr + realLen).update(repeating: 0, count: seqLen - realLen)
+        candPtr.update(repeating: 0, count: seqLen)
+        (markerPtr + mCount).update(repeating: 0, count: Self.maxCandidates - mCount)
         for i in 0..<mCount {
             let pos = Int(markers[i])
             markerPtr[i] = markers[i]
-            if pos >= 0 && pos < realLen {
-                candPtr[pos] = 1.0
-            }
+            if pos >= 0 && pos < realLen { candPtr[pos] = 1 }
         }
 
-        let tokNg = UnsafeMutableBufferPointer(start: tokNgPtr, count: tokNgArr.count)
+        let tokNg = UnsafeMutableBufferPointer(start: input.ngrams.dataPointer.assumingMemoryBound(to: Float16.self),
+                                                count: input.ngrams.count)
         guard ngram.writeTokens(inputIDs, prefix: prefixLen, markers: markers, to: tokNg) else { return nil }
-
-        // Prefix + padding (+ sliding window) attention masks
-        let totalMask = seqLen * seqLen
-        for i in 0..<totalMask {
-            fullPtr[i] = Self.maskFill
-            slidePtr[i] = Self.maskFill
-        }
-        for i in 0..<realLen {
-            let row = i * seqLen
-            let keyLimit = i < prefixLen ? prefixLen : realLen
-            for j in 0..<keyLimit { fullPtr[row + j] = 0 }
-            let lo = max(0, i - Self.slidingWindow)
-            let hi = min(keyLimit, i + Self.slidingWindow + 1)
-            for j in lo..<hi { slidePtr[row + j] = 0 }
-        }
-        for i in realLen..<seqLen {
-            let row = i * seqLen
-            fullPtr[row] = 0
-            slidePtr[row] = 0
-        }
-
-        guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
-            "input_ids": MLFeatureValue(multiArray: idsArr),
-            "unit_ids": MLFeatureValue(multiArray: unitsArr),
-            "cand_mask": MLFeatureValue(multiArray: candArr),
-            "tok_ng": MLFeatureValue(multiArray: tokNgArr),
-            "full_mask": MLFeatureValue(multiArray: fullArr),
-            "sliding_mask": MLFeatureValue(multiArray: slideArr),
-            "marker_pos": MLFeatureValue(multiArray: markerArr),
-        ]) else { return nil }
+        input.prepareMasks(real: realLen, prefix: prefixLen, length: seqLen)
+        let start = Self.measuring.load(ordering: .relaxed) ? DispatchTime.now().uptimeNanoseconds : nil
         return predictionLock.withLock {
-            try? model.prediction(from: provider)
+            guard !Task.isCancelled else { return nil }
+            if let start {
+                let elapsed = DispatchTime.now().uptimeNanoseconds - start
+                Self.totals.withLock {
+                    $0.calls += 1
+                    $0.waitNS += elapsed
+                    if lease.buffer != nil { $0.reusedInputs += 1 }
+                }
+            }
+            return autoreleasepool { try? model.prediction(from: input.provider) }
         }
+    }
+}
+
+
+extension NeuralReranker {
+    /// The same confidence and left-context veto apply when the right side
+    /// already exists and when it has just been typed after a previous commit.
+    func preferredHomophone(context: String, original: String, alternatives: [String], following: String) -> String? {
+        guard !original.isEmpty, !alternatives.isEmpty, !following.isEmpty else { return nil }
+        let words = [original] + alternatives.prefix(NeuralReranker.maxCandidates - 1)
+        let phrases = words.map { $0 + following }
+        // scoreRaw normally truncates long candidates. Here that could drop the evidence from
+        // just one phrase and bias the comparison, so skip the entire group instead.
+        guard !Task.isCancelled,
+              let scores = cachedScore(context: "", candidates: phrases, strict: true),
+              let best = scores.indices.max(by: { scores[$0] < scores[$1] }), best != 0 else { return nil }
+
+        // Require both a clear winner and a substantial gain over the *same* choice without
+        // the new text. Otherwise a common homophone could keep displacing the user's word.
+        let single = original.count == 1
+        let margin: Float = single ? 2.5 : 1.25
+        guard scores.indices.allSatisfy({ $0 == best || scores[best] - scores[$0] >= margin }),
+              !Task.isCancelled, let prior = cachedScore(context: "", candidates: words),
+              (scores[best] - scores[0]) - (prior[best] - prior[0]) >= (single ? 3.5 : 2.5) else { return nil }
+
+        // Let a strong left context veto the local match. Recheck only the proposed change
+        // and the original, since other completions can skew a close contextual comparison.
+        if !context.isEmpty {
+            guard !Task.isCancelled,
+                  let pair = cachedScore(context: String(context.suffix(128)),
+                                            candidates: [phrases[0], phrases[best]]),
+                  pair[1] - pair[0] >= (single ? 1 : -1.5) else { return nil }
+        }
+        return Task.isCancelled ? nil : words[best]
     }
 }

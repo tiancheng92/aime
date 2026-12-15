@@ -43,33 +43,56 @@ final class NativeSyllableIndex: @unchecked Sendable {
 
     deinit { aime_edges_free(handle) }
 
+    func withHandle<T>(_ action: (UnsafeRawPointer) -> T) -> T {
+        withExtendedLifetime(self) { action(handle) }
+    }
+
     func split(_ code: String, count: Int) -> [String]? {
         guard (2...32).contains(count), (count...count * 6).contains(code.utf8.count) else { return nil }
-        let bytes = Array(code.utf8)
-        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: count) { ends in
-            guard aime_syllable_split(handle, bytes, bytes.count, ends.baseAddress, count) == count else { return nil }
-            var syllables = [String]()
-            var start = 0
-            for offset in ends {
-                let end = Int(offset)
-                guard start < end, end <= bytes.count else { return nil }
-                syllables.append(String(decoding: bytes[start..<end], as: UTF8.self))
-                start = end
+        var code = code
+        return code.withUTF8 { bytes in
+            withUnsafeTemporaryAllocation(of: UInt8.self, capacity: count) { ends in
+                guard aime_syllable_split(handle, bytes.baseAddress, bytes.count, ends.baseAddress, count) == count else { return nil }
+                var syllables = [String]()
+                syllables.reserveCapacity(count)
+                var start = 0
+                for offset in ends {
+                    let end = Int(offset)
+                    guard start < end, end <= bytes.count else { return nil }
+                    syllables.append(String(decoding: bytes[start..<end], as: UTF8.self))
+                    start = end
+                }
+                return start == bytes.count ? syllables : nil
             }
-            return start == bytes.count ? syllables : nil
+        }
+    }
+
+    /// Boundary probes need just the last prefix flag. Borrow the substring
+    /// for the FFI call and consume the flag before the scratch buffer expires.
+    func covers(_ text: Substring) -> Bool {
+        var text = text
+        return text.withUTF8 { input in
+            withEdges(input) { buffer, n in buffer[n - 1] != 0 } ?? false
         }
     }
 
     func edges(_ bytes: [UInt8]) -> (prefix: [Bool], suffix: [Bool])? {
-        guard (1..<Int(Int32.max)).contains(bytes.count) else { return nil }
-        let n = bytes.count + 1
-        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 2 * n) { buffer in
-            let count = bytes.withUnsafeBufferPointer { input in
-                aime_syllable_edges(handle, input.baseAddress, input.count, buffer.baseAddress,
-                                    buffer.baseAddress! + n, n)
+        bytes.withUnsafeBufferPointer { input in
+            withEdges(input) { buffer, n in
+                (buffer.prefix(n).map { $0 != 0 }, buffer.suffix(n).map { $0 != 0 })
             }
+        }
+    }
+
+    private func withEdges<T>(_ input: UnsafeBufferPointer<UInt8>,
+                              _ consume: (UnsafeMutableBufferPointer<UInt8>, Int) -> T) -> T? {
+        guard (1..<Int(Int32.max)).contains(input.count) else { return nil }
+        let n = input.count + 1
+        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 2 * n) { buffer in
+            let count = aime_syllable_edges(handle, input.baseAddress, input.count, buffer.baseAddress,
+                                            buffer.baseAddress! + n, n)
             guard count == n else { return nil }
-            return (buffer.prefix(n).map { $0 != 0 }, buffer.suffix(n).map { $0 != 0 })
+            return consume(buffer, n)
         }
     }
 }

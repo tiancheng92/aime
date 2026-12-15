@@ -493,3 +493,6 @@ pub unsafe extern "C" fn aime_personal_tail_free(page: *mut AimePersonalPage) {
 #[cfg(test)]
 #[path = "personal_tail_tests.rs"]
 mod tail_tests;
+
+#[path = "latin.rs"]
+mod latin;

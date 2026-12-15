@@ -23,12 +23,14 @@ enum AppInputHost: Equatable {
 /// IMK can create separate controllers for two fields in the same application.
 @MainActor
 final class AppInputModeSession {
+    fileprivate private(set) static weak var running: AppInputModeSession?
     static let shared: AppInputModeSession = {
         let focus = InputFocus.shared
         let session = AppInputModeSession(
             store: try? PinyinLexicon(url: PinyinLexicon.settingsURL, domainDatabaseURL: nil),
             readFocus: { focus.context(for: $0, request: $1, refresh: $2) }
         )
+        running = session
         focus.onSupportChanged = { [weak session] id in session?.browserSupportChanged(in: id) }
         focus.onConfirmedContext = { [weak session] id, context in session?.focusChanged(in: id, to: context) }
         focus.onTerminalFocusLost = { [weak session] in
@@ -83,6 +85,59 @@ final class AppInputModeSession {
     private var browserRules = BrowserRules()
     private var browserContext = BrowserInputContext.unknown
     private var browserMode: AppInputMode?
+    private var appDomains: Set<String>?
+    private var siteDomains: Set<String>?
+    private var browserPending = false
+    private var browserSiteNumber: Int?
+
+    // Capture the actual branch taken. A menu inspection must never call
+    // enter() again, read a URL, probe the grid or reset a manual override.
+    enum Decision: Equatable {
+        case manual, terminalManual, terminal, addressBar, site(Int?), application, global, pendingApp, pendingDefault
+
+        var title: String {
+            switch self {
+            case .manual: "手动切换"
+            case .terminalManual: "终端内手动切换"
+            case .terminal: "终端规则"
+            case .addressBar: "浏览器地址栏规则"
+            case .site(let index): index.map { "网站规则第 \($0) 条" } ?? "网站规则"
+            case .application: "应用规则"
+            case .global: "全局默认"
+            case .pendingApp: "浏览器识别中，暂用应用规则"
+            case .pendingDefault: "浏览器识别中，暂用全局默认"
+            }
+        }
+    }
+    private(set) var decision: (mode: AppInputMode, reason: Decision)?
+    private(set) var terminalStatus = "未启用"
+
+    private func decided(_ mode: AppInputMode, by reason: Decision) -> AppInputMode {
+        decision = (mode, reason)
+        return mode
+    }
+
+    func diagnostic(for host: AppInputHost, actual: AppInputMode) -> String? {
+        guard host == activeHost, let decision else { return nil }
+        let mode = actual == .chinese ? "中文" : "英文"
+        let ruleMode = decision.mode == .chinese ? "中文" : "英文"
+        let reason = decision.mode == actual ? decision.reason.title : "\(decision.reason.title)指定\(ruleMode)，当前输入仍保留\(mode)"
+        let application = TemporaryPrivacyMode.enabled ? nil : host.bundleID
+        return (application.map { "应用　\($0)\n" } ?? "") +
+            "模式　\(mode) · \(reason)\n终端　\(terminalStatus)"
+    }
+
+    // Opening the system menu can detach the IMK client. A visit to
+    // another app clears activeHost, so a previous app never leaks here.
+    fileprivate var lastDecision: String? {
+        guard let activeHost, let decision else { return nil }
+        return diagnostic(for: activeHost, actual: decision.mode)
+    }
+
+    var domainOverrides: DomainOverrides {
+        guard !TemporaryPrivacyMode.enabled else { return DomainOverrides() }
+        return DomainOverrides(app: appDomains, site: browserPending ? nil : siteDomains)
+    }
 
     init(store: PinyinLexicon?, readFocus: FocusReader? = nil,
          supportsBrowser: ((String?) -> Bool)? = nil) {
@@ -218,6 +273,7 @@ final class AppInputModeSession {
     }
 
     func foregroundChanged(to host: AppInputHost) {
+        CompositionTarget.KeyReads.invalidate()
         if managesGestures && completion.enabled { TerminalCompletion.shared.cancel() }
         // A visit can end even when the user never types in the intervening application.
         if host != activeHost { activeHost = nil }
@@ -268,7 +324,8 @@ final class AppInputModeSession {
     // Focus can leave the terminal or visit the address bar without a key reaching IMK.
     func focusChanged(in bundleID: String, to snapshot: InputFocusSnapshot) {
         guard activeHost?.bundleID == bundleID else { return }
-        if hasBrowserRules, snapshot.browser != browserContext { updateBrowser(snapshot.browser) }
+        CompositionTarget.KeyReads.invalidate()
+        if hasBrowserRules, browserPending || snapshot.browser != browserContext { updateBrowser(snapshot.browser) }
         if focusRequest.terminal { updateTerminal(snapshot) }
     }
 
@@ -280,14 +337,23 @@ final class AppInputModeSession {
             terminalWindow = snapshot.terminalWindow
         }
         switch snapshot.terminal {
-        case .terminal: inTerminal = true
-        case .ordinary: inTerminal = false
+        case .terminal:
+            terminalStatus = "已识别"
+            inTerminal = true
+        case .ordinary:
+            terminalStatus = "普通输入框"
+            inTerminal = false
         case .windowOnly(let cells):
             // A repeated click can hide both the caret and selection without a
             // focus change. Keep the current mode, including a manual override.
-            guard let matches = snapshot.shellDirection ?? probeGrid(cells) else { return }
+            guard let matches = snapshot.shellDirection ?? probeGrid(cells) else {
+                terminalStatus = inTerminal ? "仅识别窗口，沿用上次终端判断" : "仅识别窗口，未确认焦点"
+                return
+            }
             inTerminal = matches
+            terminalStatus = matches ? "已确认终端焦点" : "焦点不在终端"
         case .unknown:
+            terminalStatus = "暂时无法识别"
             inTerminal = false
         }
         if !inTerminal {
@@ -297,11 +363,20 @@ final class AppInputModeSession {
     }
 
     private func updateBrowser(_ context: BrowserInputContext) {
+        browserPending = context == .pending
         let mode: AppInputMode?
         switch context {
-        case .addressBar: mode = browserRules.addressBarMode
-        case .page(let hostname): mode = browserRules.mode(forHost: hostname)
-        case .unknown: mode = nil
+        case .addressBar:
+            mode = browserRules.addressBarMode
+            siteDomains = nil
+        case .page(let hostname):
+            let match = browserRules.match(forHost: hostname)
+            browserSiteNumber = match.map { $0.index + 1 }
+            mode = match?.rule.mode
+            siteDomains = match?.rule.domainIDs
+        case .unknown:
+            mode = nil
+            siteDomains = nil
         case .pending: return
         }
         if context != browserContext || mode != browserMode { manual = nil }
@@ -319,6 +394,9 @@ final class AppInputModeSession {
             terminalWindow = nil
             browserContext = .unknown
             browserMode = nil
+            appDomains = nil
+            siteDomains = nil
+            browserPending = false
             rulesChanged = true
         }
         let reload = refresh || rulesChanged
@@ -327,26 +405,39 @@ final class AppInputModeSession {
         if reload, let updated = try? store?.inputModes(for: host.bundleID) {
             rule = updated.rule
             defaultMode = updated.defaultMode
+            appDomains = updated.domainIDs
             rulesChanged = false
         }
         if let readFocus {
             if reload { loadFocusRules(host.bundleID) }
             let snapshot = readFocus(host.bundleID, focusRequest, refresh)
             if focusRequest.terminal { updateTerminal(snapshot, probeGrid: probeGrid) }
+            else { terminalStatus = "未启用" }
             let context = hasBrowserRules ? snapshot.browser : .unknown
-            if context == .pending, !(inTerminal && hasTerminalRule) { return rule ?? defaultMode }
-            if context != browserContext || reload { updateBrowser(context) }
+            // Re-check the match even for the same host if rules changed while
+            // waiting for the browser. Preserve a manual mode on the same page.
+            if browserPending || context != browserContext || reload { updateBrowser(context) }
+            if browserPending, !(inTerminal && hasTerminalRule) {
+                return decided(rule ?? defaultMode, by: rule == nil ? .pendingDefault : .pendingApp)
+            }
         }
         if browserMode == nil && (rule != previousRule || (rule == nil && defaultMode != previousDefault)) {
             manual = nil
         }
-        if inTerminal, let terminalMode { return terminalManual ?? terminalMode }
-        return manual ?? browserMode ?? rule ?? defaultMode
+        if inTerminal, let terminalMode {
+            return decided(terminalManual ?? terminalMode, by: terminalManual == nil ? .terminal : .terminalManual)
+        }
+        if let manual { return decided(manual, by: .manual) }
+        if let browserMode {
+            return decided(browserMode, by: browserContext == .addressBar ? .addressBar : .site(browserSiteNumber))
+        }
+        return decided(rule ?? defaultMode, by: rule == nil ? .global : .application)
     }
 
     func toggled(to mode: AppInputMode, in host: AppInputHost) {
         guard host == activeHost else { return }
         if inTerminal && hasTerminalRule { terminalManual = mode } else { manual = mode }
+        decision = (mode, inTerminal && hasTerminalRule ? .terminalManual : .manual)
         if managesGestures && completion.enabled { TerminalCompletion.shared.cancel() }
     }
 }
@@ -359,6 +450,14 @@ private struct IMKCallbackBox<Value>: @unchecked Sendable {
 private final class InputControllerCore {
     private(set) static var lastInputAt: TimeInterval = 0
     private static weak var active: InputControllerCore?
+    static var indexStatus: String { active?.composition.indexStatus ?? "暂无活动输入会话" }
+    static var diagnostic: String {
+        let session = AppInputModeSession.running
+        if let active, active.target != nil, let host = active.targetHost,
+           let details = session?.diagnostic(for: host, actual: active.composition.inputMode) { return details }
+        if let last = session?.lastDecision { return "最近一次模式判断\n" + last }
+        return "尚未连接输入框，请在目标应用中输入后重试。"
+    }
     private let composition = PinyinComposition()
     private var target: CompositionTarget?
     private var targetHost: AppInputHost?
@@ -439,7 +538,9 @@ private final class InputControllerCore {
                         foregroundPID: front?.processIdentifier, client: client as AnyObject)
     }
 
-    func attach(_ host: IMKTextInput, refresh: Bool, probeGrid: Bool = true) {
+    @discardableResult
+    func attach(_ host: IMKTextInput, refresh: Bool, probeGrid: Bool = true) -> CompositionTarget.KeyReads? {
+        CompositionTarget.KeyReads.invalidate()
         let client = CompositionTarget.system(host)
         let sameClient = target?.isSameClient(as: client) == true
         let currentHost = inputHost(host)
@@ -456,15 +557,30 @@ private final class InputControllerCore {
             targetHost = currentHost
         }
         let session = AppInputModeSession.shared
+        var reads: CompositionTarget.KeyReads?
         let mode = session.enter(currentHost, refresh: refresh) { cells in
             // New terminals can receive a key before the background PTY scan or ZLE is ready.
-            probeGrid ? TerminalFocus.probeGrid(host, cells: cells, allowUnconfirmedPTY: true) : nil
+            guard probeGrid else { return nil }
+            let probe = CompositionTarget.KeyReads(client)
+            let result = TerminalFocus.probeGrid(host, cells: cells, allowUnconfirmedPTY: true,
+                                                 marked: { probe.marked(in: client) }, selected: { probe.selection(in: client) })
+            if result != nil { reads = probe }
+            return result
         }
         let watchesFocus = session.hasTerminalRule || InputFocus.supportsBrowser(currentHost.bundleID)
         composition.applyInputMode(mode, client: client, whenIdle: sameClient && watchesFocus)
+        composition.applyDomainOverrides(session.domainOverrides)
+        if refresh, mode == .chinese {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, Self.active === self, self.target != nil else { return }
+                self.composition.preparePanel()
+            }
+        }
+        return reads
     }
 
     func detach() {
+        CompositionTarget.KeyReads.invalidate()
         if Self.active === self { TerminalCompletion.shared.cancel() }
         AppInputModeSession.shared.discardPendingGlobeEvents()
         globe = GlobeKeyState()
@@ -477,8 +593,13 @@ private final class InputControllerCore {
     }
 
     func handle(_ event: NSEvent, host: IMKTextInput) -> Bool {
-        if event.type == .keyDown { Self.lastInputAt = ProcessInfo.processInfo.systemUptime }
-        attach(host, refresh: false, probeGrid: event.type == .keyDown)
+        let timing = event.type == .keyDown ? InputPerformance.start() : nil
+        defer { InputPerformance.end(timing, .key) }
+        if event.type == .keyDown {
+            Self.lastInputAt = ProcessInfo.processInfo.systemUptime
+            InputCacheMaintenance.shared.noteActivity()
+        }
+        let reads = attach(host, refresh: false, probeGrid: event.type == .keyDown)
         let client = CompositionTarget.system(host)
         if composition.usesGlobeGesture {
             let isKey = event.type == .keyDown || event.type == .keyUp || event.type == .flagsChanged
@@ -501,7 +622,7 @@ private final class InputControllerCore {
         }
         let before = composition.inputMode
         let filtering = AppInputModeSession.shared.terminalCompletionActive && TerminalCompletion.shared.isEditing
-        let handled = composition.handle(event, client: client, terminalMenuActive: filtering)
+        let handled = composition.handle(event, client: client, terminalMenuActive: filtering, probeReads: reads)
         if composition.inputMode != before, let targetHost {
             AppInputModeSession.shared.toggled(to: composition.inputMode, in: targetHost)
         }
@@ -536,6 +657,7 @@ private final class InputControllerCore {
     }
 
     func commitComposition(_ host: IMKTextInput) {
+        CompositionTarget.KeyReads.invalidate()
         guard let target, target.isSameClient(as: .system(host)),
               inputHost(host) == targetHost else { return }
         composition.end(client: target, commit: true)
@@ -547,6 +669,7 @@ private final class InputControllerCore {
     }
 
     func willClose() {
+        CompositionTarget.KeyReads.invalidate()
         composition.cancelGestures()
         composition.reset()
         target = nil
@@ -639,18 +762,38 @@ final class InputController: IMKInputController {
         let version = NSMenuItem(title: Self.versionMenuTitle(), action: nil, keyEquivalent: "")
         version.isEnabled = false
         menu.addItem(version)
-        let recent = MainActor.assumeIsolated { DictationHistory.shared.items }
+        menu.addItem(.separator())
+        let privacy = menu.addItem(withTitle: "临时隐私模式", action: #selector(togglePrivacy(_:)), keyEquivalent: "")
+        privacy.state = MainActor.assumeIsolated { TemporaryPrivacyMode.enabled ? .on : .off }
+        privacy.toolTip = "暂停学习、输入统计、AI 建议及听写历史。听写仅使用本机识别。重启 AIME 后关闭。"
+        menu.addItem(withTitle: "输入模式自检…", action: #selector(showDiagnostic(_:)), keyEquivalent: "")
+        let measuring = MainActor.assumeIsolated { InputPerformance.enabled }
+        menu.addItem(withTitle: measuring ? "停止性能采样并清空" : "开启性能采样", action: #selector(toggleSampling(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "查看性能诊断…", action: #selector(showPerformance(_:)), keyEquivalent: "")
+        let recent = MainActor.assumeIsolated { TemporaryPrivacyMode.enabled ? [] : DictationHistory.shared.entries }
         if !recent.isEmpty {
             menu.addItem(.separator())
             let header = NSMenuItem(title: "最近听写（点按复制）", action: nil, keyEquivalent: "")
             header.isEnabled = false
             menu.addItem(header)
-            for text in recent {
-                let item = NSMenuItem(title: DictationHistory.title(for: text), action: #selector(copyDictation(_:)), keyEquivalent: "")
-                item.representedObject = text
-                item.toolTip = text
-                item.indentationLevel = 1
-                menu.addItem(item)
+            for entry in recent {
+                func addCopy(_ text: String, prefix: String) {
+                    let item = NSMenuItem(title: prefix + DictationHistory.title(for: text), action: #selector(copyDictation(_:)), keyEquivalent: "")
+                    item.representedObject = text
+                    item.toolTip = text
+                    item.indentationLevel = 1
+                    menu.addItem(item)
+                }
+                let polished = entry.text != entry.original
+                addCopy(entry.text, prefix: polished ? "润色　" : "")
+                if polished {
+                    addCopy(entry.original, prefix: "原文　")
+                    if MainActor.assumeIsolated({ DictationHistory.shared.restorable == entry.id }) {
+                        let undo = menu.addItem(withTitle: "恢复这次听写的原文", action: #selector(restoreDictation(_:)), keyEquivalent: "")
+                        undo.indentationLevel = 2
+                        undo.representedObject = entry.id.uuidString
+                    }
+                }
             }
         }
         return menu
@@ -664,8 +807,79 @@ final class InputController: IMKInputController {
         SettingsWindow.shared.show()
     }
 
+    @MainActor @objc private func togglePrivacy(_ sender: Any?) {
+        TemporaryPrivacyMode.enabled.toggle()
+        Self.diagnosticPanel.orderOut(nil)
+    }
+
+    @MainActor private static let diagnosticPanel: NSPanel = {
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 200),
+                            styleMask: [.titled, .closable, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.title = "AIME 输入模式自检"
+        panel.isReleasedWhenClosed = false
+        panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        return panel
+    }()
+
+    @MainActor @objc private func toggleSampling(_ sender: Any?) {
+        InputPerformance.setEnabled(!InputPerformance.enabled)
+        showPerformance(sender)
+    }
+
+    @MainActor @objc private func showPerformance(_ sender: Any?) {
+        let status: String
+        if TemporaryPrivacyMode.enabled || IsSecureEventInputEnabled() {
+            status = "隐私模式或安全输入期间暂停性能诊断。"
+        } else {
+            status = ["Rust · Rime　" + (OfflineInput.decoderReady ? "本机模型已预热" : "本机模型按需加载"),
+                      InputControllerCore.indexStatus, InputPerformance.snapshot()].joined(separator: "\n")
+        }
+        presentDiagnostic("AIME 性能诊断", status: status, width: 550)
+    }
+
+    @MainActor @objc private func showDiagnostic(_ sender: Any?) {
+        let status = [
+            InputControllerCore.diagnostic,
+            "辅助功能　" + (AXIsProcessTrusted() ? "已授权" : "未授权，可能影响焦点识别"),
+            "安全输入　" + (IsSecureEventInputEnabled() ? "已开启" : "未开启"),
+            "输入源　" + (AppInputModeSession.isInputSourceSelected() ? "已选中 AIME" : "未选中 AIME"),
+            "解锁恢复　" + UnlockInputSourceMonitor.recoveryStatus,
+            "临时隐私模式　" + (TemporaryPrivacyMode.enabled ? "已开启" : "未开启")
+        ].joined(separator: "\n")
+        presentDiagnostic("AIME 输入模式自检", status: status, width: 400)
+    }
+
+    @MainActor private func presentDiagnostic(_ title: String, status: String, width: CGFloat) {
+        let panel = Self.diagnosticPanel
+        panel.title = title
+        let label = NSTextField(wrappingLabelWithString: status)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 6
+        label.attributedStringValue = NSAttributedString(string: status, attributes: [
+            .font: NSFont.systemFont(ofSize: 14), .paragraphStyle: paragraph, .foregroundColor: NSColor.labelColor
+        ])
+        label.preferredMaxLayoutWidth = width
+        let height = ceil(label.fittingSize.height)
+        panel.setContentSize(NSSize(width: width + 40, height: height + 40))
+        label.frame = NSRect(x: 20, y: 20, width: width, height: height)
+        panel.contentView?.subviews = [label]
+        if !panel.isVisible { panel.center() }
+        panel.orderFrontRegardless()
+    }
+
     /// IMK passes the chosen menu item inside a dictionary.
+    @MainActor @objc private func restoreDictation(_ sender: Any?) {
+        let item = (sender as? [String: Any])?[kIMKCommandMenuItemName] as? NSMenuItem ?? sender as? NSMenuItem
+        guard let raw = item?.representedObject as? String, let id = UUID(uuidString: raw) else { return }
+        Task { @MainActor in
+            if !(await DictationHistory.shared.restore(id)) { NSSound.beep() }
+        }
+    }
+
     @MainActor @objc private func copyDictation(_ sender: Any?) {
+        guard !TemporaryPrivacyMode.enabled else { return }
         let item = (sender as? [String: Any])?[kIMKCommandMenuItemName] as? NSMenuItem ?? sender as? NSMenuItem
         guard let text = item?.representedObject as? String else { return }
         DictationHistory.shared.copy(text)

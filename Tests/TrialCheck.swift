@@ -2,6 +2,15 @@ import AppKit
 import Carbon
 import InputMethodKit
 
+private extension OfflineInput {
+    // Hold the serial decoder so that an early result cannot accidentally be
+    // supplied by a fast model on the test machine.
+    func holdForPredictionCheck(_ ready: CheckedContinuation<Void, Never>, release: DispatchSemaphore) {
+        ready.resume()
+        precondition(release.wait(timeout: .now() + 10) == .success)
+    }
+}
+
 // Keep the mock IMK client independent of the real foreground application's AX field.
 func AXIsProcessTrusted() -> Bool { false }
 
@@ -24,6 +33,8 @@ private final class MockSystemClient: NSObject, IMKTextInput {
     var afterNextInsertion: (() -> Void)?
     var insertions = 0
     var selectionReads = 0
+    var markedReads = 0
+    var lengthReads = 0
     var contextReads = [NSRange]()
     var clampAtCaret = false
 
@@ -82,6 +93,7 @@ private final class MockSystemClient: NSObject, IMKTextInput {
         return selection
     }
     func markedRange() -> NSRange {
+        markedReads += 1
         if hidesOffsets, marked.length > 0, marked.location != NSNotFound {
             return NSRange(location: 0, length: marked.length)
         }
@@ -96,6 +108,7 @@ private final class MockSystemClient: NSObject, IMKTextInput {
         return NSAttributedString(string: str)
     }
     func length() -> Int {
+        lengthReads += 1
         if let onNextLengthRead { self.onNextLengthRead = nil; onNextLengthRead() }
         if requiresExactReadsWithoutLength || hidesOffsets { return 0 }
         return (text as NSString).length
@@ -154,6 +167,7 @@ enum TrialCheck {
         _ = NSApplication.shared
         testCandidateDepth()
         testIMKContextReads()
+        testIMKKeyReads()
         var imkResult: Result<Void, Error>?
         Task { @MainActor in
             do {
@@ -170,6 +184,10 @@ enum TrialCheck {
         window.contentView?.addSubview(editor)
         let database = temp.appendingPathComponent("settings.sqlite3")
         let engine = PinyinEngine(resources: resources, userDirectory: temp.appendingPathComponent("rime"), databaseURL: database)
+        testLocalSentenceSchedule(engine)
+        #if AIME_CANDIDATE_AUDIT
+        testEditHints(engine)
+        #endif
         let lexicon = try PinyinLexicon(url: database)
         let settings = ShortcutSettings(databaseURL: database)
         try testEnglishAppendWithoutLength(database: temp.appendingPathComponent("english.sqlite3"))
@@ -268,6 +286,52 @@ enum TrialCheck {
             }
             hint.appearance = appearance
         }
+        // Make the intended homophone independent of the asynchronous model load.
+        _ = try lexicon.batchImportPersonalWords([("K8s", "kbas", 1), ("集群", "jiqun", 1)])
+        letters("jianchak")
+        type(kVK_ANSI_8, "8")
+        precondition(editor.hasMarkedText() && editor.string == "jianchak8", "已知数字缩写应保留组字")
+        letters("sjiqun")
+        type(kVK_Space, " ")
+        precondition(!editor.hasMarkedText() && editor.string == "检查K8s集群", "数字缩写上屏错误 \(editor.string)")
+        editor.string = ""
+        nihao()
+        type(kVK_ANSI_1, "1")
+        precondition(!editor.hasMarkedText() && editor.string == "你好", "普通数字选词应继续有效")
+        _ = try lexicon.batchRemovePersonalWords([("K8s", nil), ("集群", nil)])
+        editor.string = ""
+        for token in ["feature/update-api-42", "user_id2", "requestID", "/tmp/aime/config.json",
+                      "~/src/README.md", "v1.2.3-beta.1", "HTTP2", "SQL",
+                      "https://api.example.com:8443/a?x=1", "dev+qa@example.com", "user.name@example.jp",
+                      "192.168.1.10:8080"] {
+            for c in token {
+                switch c {
+                case "/": type(kVK_ANSI_Slash, "/")
+                case "_": type(kVK_ANSI_Minus, "_", .shift)
+                case "-": type(kVK_ANSI_Minus, "-")
+                case "~": type(kVK_ANSI_Grave, "~", .shift)
+                case ".": type(kVK_ANSI_Period, ".")
+                case ":": type(kVK_ANSI_Semicolon, ":", .shift)
+                case "@": type(kVK_ANSI_2, "@", .shift)
+                case "+": type(kVK_ANSI_Equal, "+", .shift)
+                case "?": type(kVK_ANSI_Slash, "?", .shift)
+                case "=": type(kVK_ANSI_Equal, "=")
+                case "0"..."9":
+                    type([kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5,
+                          kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9][c.wholeNumberValue!], String(c))
+                default: letters(String(c))
+                }
+            }
+            precondition(editor.hasMarkedText() && editor.string == token && engine.technicalInput, "\(token) 组字错误 \(editor.string)")
+            type(kVK_Space, " ")
+            precondition(!editor.hasMarkedText() && editor.string == token, "\(token) 上屏错误 \(editor.string)")
+            editor.string = ""
+        }
+        letters("kubectl"); type(kVK_Space, " ", .shift); letters("get"); type(kVK_Space, " "); letters("pods")
+        precondition(engine.technicalInput && editor.hasMarkedText() && editor.string == "kubectl get pods")
+        type(kVK_Return, "\r")
+        precondition(!editor.hasMarkedText() && editor.string == "kubectl get pods")
+        editor.string = ""
         for (key, symbol) in [("(", "（"), ("[", "【"), ("<", "《"), ("{", "{"), ("\"", "“"), ("'", "‘")] {
             editor.string = "🧪后"
             editor.setSelectedRange(NSRange(location: 2, length: 0))
@@ -299,6 +363,7 @@ enum TrialCheck {
         }
         let choices = row.arrangedSubviews.compactMap { $0 as? NSButton }
         precondition(choices.count == 5 && choices.first?.title.contains("你好") == true && panel.frame.width > 50)
+        try testCandidateManagement(panel: panel, editor: editor, button: choices[0], store: lexicon)
         let ordinaryRowHeight = row.fittingSize.height
         let ordinaryButtonHeight = choices[0].intrinsicContentSize.height
         type(kVK_Space, " ")
@@ -340,6 +405,37 @@ enum TrialCheck {
             _ = editor.composition.gestureKey(reconvertChord, pressed: false, target: .trial(editor))
         }
         func selectionWords() -> [String] { row.arrangedSubviews.compactMap { ($0 as? NSButton)?.toolTip } }
+        let reopen = ShortcutKey(kVK_F16, "F16")
+        try settings.setGesture(.init(key: reopen, gesture: .single), for: .reopenCommit)
+        func reopenKey() {
+            _ = editor.composition.gestureKey(reopen.chord, pressed: true, target: .trial(editor))
+            _ = editor.composition.gestureKey(reopen.chord, pressed: false, target: .trial(editor))
+        }
+        editor.string = "🧪（）"
+        editor.setSelectedRange(NSRange(location: 3, length: 0))
+        nihao()
+        type(kVK_Space, " ")
+        precondition(editor.string == "🧪（你好）")
+        reopenKey()
+        precondition(editor.string == "🧪（nihao）" && editor.hasMarkedText(), "只应重选刚上屏的词")
+        type(kVK_Escape, "\u{1b}")
+        precondition(editor.string == "🧪（你好）" && !editor.hasMarkedText())
+        editor.setSelectedRange(NSRange(location: 5, length: 0))
+        nihao()
+        type(kVK_Space, " ")
+        editor.setSelectedRange(NSRange(location: 3, length: 0))
+        reopenKey()
+        precondition(!editor.hasMarkedText() && editor.string == "🧪（你好你好）", "光标移动后不能重选")
+        editor.composition.reset()
+        editor.string = "原稿"
+        editor.setSelectedRange(NSRange(location: 2, length: 0))
+        nihao()
+        type(kVK_Space, " ")
+        editor.string = "新稿你好"
+        editor.setSelectedRange(NSRange(location: 4, length: 0))
+        reopenKey()
+        precondition(!editor.hasMarkedText() && editor.string == "新稿你好", "同一位置的正文改变后不能重选")
+        editor.composition.reset()
         editor.string = "我想去西安旅游"
         editor.setSelectedRange(NSRange(location: 3, length: 2))
         reconvertKey()
@@ -402,6 +498,14 @@ enum TrialCheck {
         letters("nihk"); type(kVK_ANSI_Semicolon, ";")
         precondition(!editor.hasMarkedText() && editor.string == "你好；", "完整双拼后的分号应是标点：\(editor.string)")
         try lexicon.setScheme(.flypy)
+        editor.string = ""
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        letters("nihc")
+        type(kVK_Space, " ")
+        reopenKey()
+        precondition(editor.hasMarkedText() && editor.string == "nihc", "重选应保留实际的小鹤双拼按键")
+        type(kVK_Space, " ")
+        precondition(!editor.hasMarkedText() && editor.string == "你好")
         editor.string = "你好"
         editor.setSelectedRange(NSRange(location: 0, length: 2))
         reconvertKey()
@@ -445,6 +549,12 @@ enum TrialCheck {
             }
         }
         showTestPage(["甲", "乙", "丙"], selected: 1)
+        #if AIME_CANDIDATE_AUDIT
+        let reused = panel.reusedCells
+        showTestPage(["甲", "乙", "丁"], selected: 1)
+        showTestPage(["甲", "乙", "丙"], selected: 1)
+        precondition(panel.reusedCells >= reused + 4, "局部换词不应刷新其余候选")
+        #endif
         let middle = row.arrangedSubviews[1] as! NSButton
         let third = row.arrangedSubviews[2] as! NSButton
         guard let root = panel.contentView?.layer, let contentLayer = stack.layer,
@@ -503,6 +613,22 @@ enum TrialCheck {
                            detail: detail, detailStyle: style) { _ in }
                 panel.contentView?.layoutSubtreeIfNeeded()
             }
+            #if AIME_CANDIDATE_AUDIT
+            if !CandidateMotion.reduceMotion {
+                CandidateMotion.stripStyle = .baseline
+                refresh(["中", "种"])
+                let baseline = root.animation(forKey: "pop-opacity") as? CABasicAnimation
+                precondition((baseline?.fromValue as? NSNumber)?.doubleValue == 0 && baseline?.duration == 0.09)
+                panel.dismiss()
+                CandidateMotion.stripStyle = .textFirst
+                refresh(["中", "种"])
+                precondition(root.animation(forKey: "pop-opacity") == nil &&
+                             root.animation(forKey: "strip-offset") == nil &&
+                             glass.animation(forKey: "surface-entrance") != nil && pill.opacity == 1)
+                panel.dismiss()
+                CandidateMotion.stripStyle = .readable
+            }
+            #endif
             refresh(["中", "种"])
             // A decoder pass can replace only the actions. Keep the selection
             // painted, but send a click to the *new* owner of that page.
@@ -517,8 +643,12 @@ enum TrialCheck {
             let entrance = root.animation(forKey: "pop-opacity")
             let offset = root.animation(forKey: "strip-offset")
             if !CandidateMotion.reduceMotion {
-                precondition(!panel.hasShadow && (entrance?.duration ?? 1) <= 0.1,
-                             "淡入阶段不能提前出现高对比度的系统阴影")
+                let opacity = (entrance as? CABasicAnimation)?.fromValue as? NSNumber
+                let distance = (offset as? CABasicAnimation)?.fromValue as? NSNumber
+                precondition((opacity?.doubleValue ?? 0) >= 0.85 && abs(distance?.doubleValue ?? 10) <= 0.5 &&
+                             (entrance?.duration ?? 1) <= 0.065 && !panel.hasShadow,
+                             "首帧应可读，入场轻移不能超过一点，阴影应在淡入后恢复")
+                precondition(glass.animation(forKey: "surface-entrance") == nil)
             }
             guard let emblem = panel.contentView?.subviews.compactMap({ $0 as? CandidateEmblem }).first,
                   let dots = emblem.layer?.sublayers?.first(where: { $0.name == "candidate-emblem" }) as? CAGradientLayer
@@ -557,9 +687,12 @@ enum TrialCheck {
                 let reveal = row.arrangedSubviews[0].layer?.animation(forKey: "slot-width")
                 let shift = row.arrangedSubviews[1].layer?.animation(forKey: "slot-x")
                 let cap = pill.animation(forKey: "pill-resize")
-                precondition(original != nil && original?.duration == reveal?.duration &&
+                precondition((original?.duration ?? 1) <= 0.11 && original?.duration == reveal?.duration &&
                              original?.duration == shift?.duration && original?.duration == cap?.duration,
                              "文字、选中块与玻璃边缘必须同步伸缩")
+                let mask = contentLayer.mask as? CAGradientLayer
+                precondition(mask.map { (1 - $0.startPoint.x) * $0.bounds.width < 13 } == true,
+                             "候选末字不应等到伸缩结束才完全显现")
                 refresh(["中国人民银行", "中间", "中"])
                 precondition(original === glass.animation(forKey: "surface-width") &&
                              shift === row.arrangedSubviews[1].layer?.animation(forKey: "slot-x") &&
@@ -760,7 +893,7 @@ enum TrialCheck {
         }
         type(kVK_ANSI_N, "n")
         type(kVK_Escape, "\u{1b}")
-        precondition(!editor.hasMarkedText() && editor.string == "你好", "取消未删除组合")
+        precondition(!editor.hasMarkedText() && editor.string == "你好", "取消未删除组合，实际 \(editor.string) 模式 \(editor.composition.inputMode) 选区 \(editor.selectedRange())")
         type(kVK_ANSI_A, "a")
         type(kVK_ANSI_P, "p")
         type(kVK_ANSI_I, "i")
@@ -885,6 +1018,10 @@ enum TrialCheck {
         choose("安")
         precondition(editor.string == beforeSeparator + "西安" && !editor.hasMarkedText())
 
+        reopenKey()
+        precondition(editor.hasMarkedText() && editor.string == beforeSeparator + "西an", "重选应保留已选分段")
+        type(kVK_Escape, "\u{1b}")
+        precondition(editor.string == beforeSeparator + "西安" && !editor.hasMarkedText())
         let beforePaging = editor.string
         for size in 1...9 {
             try lexicon.setCandidatePageSize(size)
@@ -1166,6 +1303,9 @@ enum TrialCheck {
                 type(kVK_Escape, "\u{1b}")
             }
         }
+        #if AIME_CANDIDATE_AUDIT
+        auditStrip(editor: editor, settings: settings)
+        #endif
         let p95 = deltas.sorted()[Int(ceil(Double(deltas.count) * 0.95)) - 1]
         print("试打窗口已验证分词、展开候选后的导航和上屏、局部改词、取消、混输与自定义快捷键。热输入 \(deltas.count) 次，从分发按键到同步更新候选窗 p95 为 \(String(format: "%.2f", p95)) 毫秒。")
     }
@@ -1324,10 +1464,170 @@ enum TrialCheck {
         precondition(panel.frame.minX == start + 24, "换输入框时不应继续跟随旧光标")
     }
 
+    static func testLocalSentenceSchedule(_ engine: PinyinEngine) {
+        var schedule = LocalSentenceSchedule()
+        let input = "nihao"
+        let parts: LocalSentenceSchedule.Parts = [(input, false)]
+        precondition(engine.endsOnSyllable(input) && !engine.endsOnSyllable("nihaozh"))
+        precondition(schedule.interval(at: 1) == nil)
+        let fast = schedule.interval(at: 1.05)
+        let settled = schedule.delay(for: input, interval: nil, complete: true)
+        let typing = schedule.delay(for: input, interval: fast, complete: true)
+        let partial = schedule.delay(for: "nihaozh", interval: fast, complete: false)
+        precondition(settled <= 24 && typing > 50 && partial > typing && partial <= 125)
+        precondition(schedule.delay(for: "womenmingtianjian", interval: nil, complete: true) > settled)
+        for (gap, expected) in [(83, 148), (100, 165), (125, 190)] {
+            let interval = Double(gap) / 1000
+            precondition(schedule.delay(for: input, interval: interval, complete: true) == expected)
+            precondition(schedule.delay(for: "nihaozh", interval: interval, complete: false) == expected + 35)
+        }
+        // A fast keystroke followed by a slower one is still continuous typing.
+        var clock: TimeInterval = 2
+        precondition(schedule.interval(at: clock) == nil)
+        let gaps = [83, 143, 60, 140, 100, 125, 83]
+        for (gap, next) in zip(gaps, gaps.dropFirst()) {
+            clock += Double(gap) / 1000
+            let interval = schedule.interval(at: clock)
+            let full = schedule.delay(for: input, interval: interval, complete: true)
+            let unfinished = schedule.delay(for: "nihaozh", interval: interval, complete: false)
+            precondition(full > next && full <= 220)
+            precondition(unfinished > full && unfinished <= 245)
+        }
+        var boundary = LocalSentenceSchedule()
+        precondition(boundary.interval(at: 0) == nil)
+        let continuous = boundary.interval(at: 0.219)
+        precondition(boundary.delay(for: input, interval: continuous, complete: true) == 220)
+        let pause = boundary.interval(at: 0.440)
+        precondition(pause == nil && boundary.delay(for: input, interval: pause, complete: true) == settled)
+        let resumed = boundary.interval(at: 0.490)
+        precondition(abs(boundary.delay(for: input, interval: resumed, complete: false) - partial) <= 1)
+        schedule.remember(input, context: "早上", parts: parts, result: "你好")
+        precondition(schedule.delay(for: input, interval: 0.125, complete: true) == 8)
+        precondition(schedule.cached(input, context: "早上", parts: parts) == "你好")
+        precondition(schedule.cached(input, context: "晚上", parts: parts) == nil)
+        precondition(schedule.cached(input, context: "早上", parts: [(input, true)]) == nil)
+        for index in 0..<8 {
+            schedule.remember(input, context: String(index), parts: parts, result: "你好")
+        }
+        precondition(schedule.cached(input, context: "早上", parts: parts) == nil)
+    }
+
+    static func testCandidateManagement(panel: CandidateWindow, editor: TrialTextView, button: NSButton,
+                                        store: PinyinLexicon) throws {
+        let word = PinyinWord(text: "你好", code: "nihao")
+        func menu() -> NSMenu? {
+            // Right clicks target the presentation frame, not a future position.
+            panel.contentView?.layoutSubtreeIfNeeded()
+            let point = NSPoint(x: button.bounds.midX, y: button.bounds.midY)
+            return panel.candidateMenu(at: button.convert(point, to: nil))
+        }
+        func perform(_ title: String, from source: NSMenu? = nil) {
+            guard let item = (source ?? menu())?.item(withTitle: title), item.isEnabled, let action = item.action else {
+                preconditionFailure("缺少候选菜单操作 \(title)")
+            }
+            precondition(NSApp.sendAction(action, to: item.target, from: item))
+            precondition(editor.hasMarkedText() && editor.string == "nihao")
+        }
+        guard let original = menu() else { preconditionFailure("未提供候选菜单") }
+        precondition(original.items.first?.title.contains("万象拼音") == true &&
+                     original.items.contains { $0.title.contains("nihao") })
+        final class SecureField: NSSecureTextField, NSTextViewDelegate {}
+        let secure = SecureField(frame: .zero)
+        let previous = editor.delegate
+        editor.delegate = secure
+        precondition(menu() == nil)
+        perform("加入个人词库并置顶", from: original)
+        editor.delegate = previous
+        withExtendedLifetime(secure) {}
+        var current = try store.candidateRecord(word)
+        precondition(current.uses == nil)
+        perform("加入个人词库并置顶")
+        perform("加入个人词库并提高权重", from: original)
+        current = try store.candidateRecord(word)
+        precondition(current.pinned && current.uses == 0, "旧菜单不能改变新候选的权重")
+        perform("提高权重")
+        current = try store.candidateRecord(word)
+        precondition(current.uses == 1)
+        perform("降低权重")
+        perform("忘记这个个人词")
+        current = try store.candidateRecord(word)
+        precondition(!current.pinned && current.uses == nil)
+        perform("撤销对「你好」的修改")
+        current = try store.candidateRecord(word)
+        precondition(current.pinned && current.uses == 0)
+        perform("取消置顶")
+        perform("忘记这个个人词")
+
+        let other = PinyinWord(text: "启明", code: "qiming")
+        try store.upsertPersonalWord(code: "qiming", term: "起名", uses: 50)
+        let change = try store.editCandidate(store.candidateRecord(other), .pin)
+        let preferred = try store.matchingPersonalWords(for: "qiming", fuzzyMask: 0, limit: 1)
+        precondition(preferred == [other], "置顶应优先于同音高频词")
+        try store.upsertPersonalWord(code: "qiming", term: "启明", uses: 5)
+        do {
+            try store.undoCandidateEdit(change)
+            preconditionFailure("撤销不能覆盖其他入口的修改")
+        } catch is PinyinDataError {}
+        try store.deletePersonalWord(code: "qiming", term: "启明")
+        let fresh = try store.candidateRecord(other)
+        precondition(!fresh.pinned && fresh.uses == nil)
+        try store.deletePersonalWord(code: "qiming", term: "起名")
+    }
+
+    #if AIME_CANDIDATE_AUDIT
+    // This measures Core Animation presentation layers in a real NSPanel,
+    // not hardware display latency or pixel contrast on the desktop.
+    static func auditStrip(editor: TrialTextView, settings: ShortcutSettings) {
+        guard !CandidateMotion.reduceMotion, let screen = NSScreen.main else { return }
+        let strip = CandidateWindow()
+        let caret = NSRect(x: screen.visibleFrame.midX, y: screen.visibleFrame.midY, width: 1, height: 20)
+        defer { strip.dismiss(); CandidateMotion.stripStyle = .readable }
+        for style: CandidateMotion.StripStyle in [.baseline, .readable, .textFirst] {
+            CandidateMotion.stripStyle = style
+            var text = [Double](), surfaces = [Double]()
+            for _ in 0..<12 {
+                strip.dismiss()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                let start = CACurrentMediaTime()
+                strip.show(words: ["你好", "泥好", "拟好", "你", "年"], at: caret, clientLevel: 0,
+                           target: .trial(editor), settings: settings) { _ in }
+                let root = strip.contentView!.layer!
+                func decoration(_ layer: CALayer) -> CALayer? {
+                    if layer.animation(forKey: "surface-entrance") != nil { return layer }
+                    return layer.sublayers?.lazy.compactMap(decoration).first
+                }
+                let edge = decoration(root)
+                CATransaction.flush()
+                var visible: Double?, background: Double?
+                while CACurrentMediaTime() - start < 0.2 && (visible == nil || background == nil) {
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.002))
+                    guard let sample = root.presentation() else { continue }
+                    let elapsed = (CACurrentMediaTime() - start) * 1000
+                    if sample.opacity >= 0.85, visible == nil { visible = elapsed }
+                    if (edge?.presentation() ?? sample).opacity >= 0.85, background == nil { background = elapsed }
+                }
+                if let visible, let background { text.append(visible); surfaces.append(background) }
+            }
+            precondition(text.count == 12)
+            func median(_ samples: [Double]) -> Double {
+                let sorted = samples.sorted()
+                return (sorted[5] + sorted[6]) / 2
+            }
+            print("strip audit", style, "text/surface opacity 85% ms", median(text), median(surfaces))
+        }
+    }
+    #endif
+
     static func testCandidateDepth() {
         // Forward changes carry the velocity already on screen. Reversals stop
         // at the visible edge, and neither direction passes the requested width.
         let growth = CandidateMotion.Resize(from: 200, to: 350, at: 0, velocity: 0)
+        let reveal = CandidateMotion.Resize(from: 200, to: 350, at: 0, velocity: 0, quickReveal: true)
+        let moving = reveal.sample(at: 0.04)
+        let reversal = CandidateMotion.Resize(from: moving.width, to: 125, at: 0.04,
+                                               velocity: moving.velocity, quickReveal: true)
+        precondition(reveal.progress(at: 0.04) > 0.6 && reveal.duration < growth.duration)
+        precondition(reversal.sample(at: 0.04).velocity == 0)
         let mid = growth.sample(at: 0.075)
         let next = CandidateMotion.Resize(from: mid.width, to: 470, at: 0.075, velocity: mid.velocity)
         let shrink = CandidateMotion.Resize(from: mid.width, to: 125, at: 0.075, velocity: mid.velocity)
@@ -1362,7 +1662,7 @@ enum TrialCheck {
                              "右侧展开及快速反向时，靠近光标的两条边应固定")
             }
         }
-        for resize in [growth, next, shrink, step.motion, forward.motion, back.motion, typing, more, erase,
+        for resize in [growth, reveal, reversal, next, shrink, step.motion, forward.motion, back.motion, typing, more, erase,
                        open.motion, fold.motion, reopen.motion] {
             var width = resize.start
             for i in 0...60 {
@@ -1509,15 +1809,83 @@ enum TrialCheck {
         counter.expect(key, in: target, statistics: stats)
         client.reset("changedl") // Same final caret and letter, different preceding text.
         counter.finish()
+        client.reset("stale")
+        counter.expect(key, in: target, statistics: stats)
+        let reads = CompositionTarget.KeyReads(target)
+        counter.finish(using: reads) // Host hasn't reported a moved caret yet.
+        client.reset("stalel")
+        precondition(reads.selection(in: target).location == 6, "上一键未确认时本键应重新读取光标")
         let expected = [NSRange(location: 0, length: 1), NSRange(location: "gongshi🙂".utf16.count, length: 1)]
         precondition(inserted == expected, "未知长度的宿主应只记录核实的文末追加，实际范围为 \(inserted)")
         let days = try stats.days()
         precondition(days.first?.characters == expected.count)
     }
 
+    #if AIME_CANDIDATE_AUDIT
+    static func testEditHints(_ engine: PinyinEngine) {
+        defer { engine.endEdits() }
+        let input = "jiaose"
+        let words = engine.menu(for: input, context: "").words
+        let labels = engine.annotations(for: 0..<5)
+        precondition(words.count > 5 && labels.contains("jué sè") && labels.contains(nil))
+        _ = engine.menu(for: input + "n", context: "")
+        let before = engine.resolvedHintRows
+        precondition(engine.menu(for: input, context: "").words == words)
+        precondition(engine.annotations(for: 0..<5) == labels && engine.resolvedHintRows == before,
+                     "退格应复用首屏注音和已查过的空值")
+        let all = engine.candidateAnnotations
+        precondition(engine.resolvedHintRows == before + words.count - labels.count,
+                     "翻页只应补查未显示行")
+        _ = engine.menu(for: input, context: "", expanding: true)
+        _ = engine.candidateAnnotations
+        let expanded = engine.resolvedHintRows
+        precondition(engine.menu(for: input, context: "").words == words && engine.candidateAnnotations == all
+                     && engine.resolvedHintRows == expanded, "展开不能覆盖退格快照")
+        _ = engine.menu(for: input, context: "新上下文")
+        _ = engine.annotations(for: 0..<5)
+        precondition(engine.resolvedHintRows == expanded + 5, "上下文改变后应重新检查注音")
+        engine.endEdits()
+        _ = engine.candidateAnnotations
+    }
+    #endif
+
+    static func testIMKKeyReads() {
+        let client = MockSystemClient(), other = MockSystemClient()
+        let target = CompositionTarget.system(client)
+        client.reset("你好")
+        let reads = CompositionTarget.KeyReads(target)
+        let terminal = TerminalFocus.probeGrid(client, cells: [], allowUnconfirmedPTY: true,
+                                                marked: { reads.marked(in: target) },
+                                                selected: { reads.selection(in: target) })
+        precondition(terminal == false)
+        precondition(target.anchor(using: reads)?.before == "你好")
+        precondition(client.selectionReads == 1 && client.markedReads == 1, "终端探测和中文首键应共用一次选区与标记")
+        precondition(reads.selection(in: .system(other)).location == 0 && other.selectionReads == 1)
+        target.mark("n", caret: 1)
+        precondition(reads.selection(in: target).location == 3 && reads.marked(in: target).length == 1)
+        target.insert("呢")
+        let nested = CompositionTarget.KeyReads(target)
+        client.onNextSelectionRead = { CompositionTarget.KeyReads.invalidate() }
+        precondition(nested.selection(in: target).location == 3)
+        client.reset("重入")
+        precondition(nested.selection(in: target).location == 2, "重入时原按键的同步查询结果失效")
+        let invalid = CompositionTarget.KeyReads(target)
+        client.selection.location = NSNotFound
+        precondition(invalid.selection(in: target).location == NSNotFound)
+        client.reset("新")
+        precondition(invalid.selection(in: target).location == 1, "无效选区不能遮蔽后续有效值")
+        mockSecureInput.withLock { $0 = true }
+        defer { mockSecureInput.withLock { $0 = false } }
+        precondition(target.anchor(using: invalid) == nil, "安全输入不得复用此前的宿主数据")
+    }
+
     static func testIMKContextReads() {
         let client = MockSystemClient()
         let target = CompositionTarget.system(client)
+        client.reset("")
+        precondition(target.context(around: NSRange(location: 0, length: 0)) == ("", ""))
+        precondition(client.contextReads.count == 1, "明确空文档不应重复读取后文")
+        client.contextReads.removeAll()
         let left = "🧪前", right = "后📖"
         let caret = NSRange(location: left.utf16.count, length: 0)
         client.reset(left + right, caret: caret.location)
@@ -1582,8 +1950,9 @@ enum TrialCheck {
         let ai = AISettings(databaseURL: db)
         let engine = PinyinEngine(resources: resources, userDirectory: temp.appendingPathComponent("rime"), databaseURL: db)
         let shortcuts = ShortcutSettings(databaseURL: db)
+        let service = AIService(settings: ai)
         let composition = PinyinComposition(engine: engine, settings: shortcuts,
-                                            aiSettings: ai, service: AIService(settings: ai))
+                                            aiSettings: ai, service: service)
         defer { composition.reset() }
         let first = MockSystemClient(), second = MockSystemClient()
         let input = "womenmingtianjian"
@@ -1605,6 +1974,53 @@ enum TrialCheck {
             precondition(first.selectionReads == reads + 1, "快速拼写时仅首键读取一次初始选区")
             precondition(first.text == spelling && first.marked.length == spelling.utf16.count)
         }
+        do {
+            let medical = DomainOverrides(app: ["finance"], site: ["medical"])
+            let disabled = DomainOverrides(app: ["finance"], site: [])
+            let client = MockSystemClient()
+            composition.applyDomainOverrides(medical)
+            for letter in "gaomeixuezheng" {
+                if letter == "x" { composition.applyDomainOverrides(disabled) }
+                precondition(send(client, letterKeys[Int(letter.asciiValue! - 97)], String(letter)))
+            }
+            precondition(composition.words.first == "高镁血症" && engine.lexicon?.domainOverrides == medical,
+                         "组字期间焦点变化不应替换当前词库")
+            let domains = engine.currentSettings!.domains
+            let vocabulary = DictationTerms.vocabulary(engine: engine, domains: domains)
+            let terms = try engine.lexicon!.domainTerms(enabled: domains, limit: 100)
+            precondition(!Set(vocabulary).isDisjoint(with: terms) && vocabulary.count <= 100)
+            precondition(Set(DictationTerms.vocabulary(engine: engine, domains: [])).isDisjoint(with: terms))
+            precondition(send(client, kVK_Escape, "\u{1b}"))
+            composition.applyDomainOverrides(disabled)
+            precondition(engine.currentSettings?.domains == [])
+            composition.applyDomainOverrides(.init())
+        }
+        do {
+            let client = MockSystemClient()
+            let store = try PinyinLexicon(url: db)
+            let words = try store.personalWords(), pending = try store.pendingWordCount()
+            let habits = try store.predictionHabitCount()
+            let stats = UsageStatistics(databaseURL: db)
+            let count = try stats.days().reduce(0) { $0 + $1.characters }
+            TemporaryPrivacyMode.enabled = true
+            defer { TemporaryPrivacyMode.enabled = false; composition.reset() }
+            client.reset("前文后文", caret: 2)
+            for index in 0..<2 {
+                for letter in input {
+                    precondition(send(client, letterKeys[Int(letter.asciiValue! - 97)], String(letter)))
+                }
+                precondition(composition.words.first == "我门名田见")
+                if index == 1 { TemporaryPrivacyMode.enabled = false }
+                precondition(send(client, kVK_Space, " "))
+            }
+            precondition(client.text == "前文我门名田见我门名田见后文" && client.contextReads.isEmpty,
+                         "临时隐私模式应保留普通输入与个人候选，不读取上下文")
+            let newWords = try store.personalWords(), newPending = try store.pendingWordCount()
+            let newHabits = try store.predictionHabitCount()
+            let newCount = try stats.days().reduce(0) { $0 + $1.characters }
+            precondition(words == newWords && pending == newPending && habits == newHabits && count == newCount,
+                         "关闭隐私模式时仍在输入的拼音也不能参与学习、预测习惯或统计")
+        }
         // The shell owns menu edits. It can be waiting on AIME while the
         // ordinary English statistics callback tries to query it over IMK.
         do {
@@ -1620,6 +2036,11 @@ enum TrialCheck {
             precondition(reads == 0, "终端筛选时不能异步获取光标用于英文统计")
             precondition(!composition.handle(key, client: .system(first)) && reads == 1,
                          "离开终端菜单后应恢复普通英文统计")
+            first.reset("v") // The host applied a passthrough key, not an IMK insertion.
+            let selections = first.selectionReads, marks = first.markedReads, lengths = first.lengthReads
+            precondition(!composition.handle(key, client: .system(first)))
+            precondition(first.selectionReads == selections + 1 && first.markedReads == marks + 1 &&
+                         first.lengthReads == lengths + 1, "连续直输应合并上一键确认和本键预取")
             composition.reset()
             composition.inputMode = .chinese
         }
@@ -1662,6 +2083,55 @@ enum TrialCheck {
         precondition(!send(second, kVK_Tab, "\t"))
         try await Task.sleep(for: .milliseconds(160))
         precondition(panelViews().isEmpty && first.insertions == 0 && second.insertions == 0, "切换客户后旧结果重新出现")
+
+        #if AIME_CANDIDATE_AUDIT
+        do {
+            compose("jiaose")
+            let words = composition.words, labels = engine.candidateAnnotations
+            let tails = words.indices.map { engine.remainder(after: $0) }
+            precondition(labels.contains("jué sè") && labels.contains(nil))
+            for level in [InputCacheMaintenance.Level.warning, .critical] {
+                InputCacheMaintenance.shared.release(level, service: service)
+                precondition(composition.words == words && engine.candidateAnnotations == labels
+                             && words.indices.map { engine.remainder(after: $0) } == tails,
+                             "内存压力不应改变当前候选、注音和余码")
+                precondition(send(first, kVK_ANSI_N, "n"))
+                let before = engine.resolvedHintRows
+                precondition(send(first, kVK_Delete, "\u{7f}"))
+                precondition(composition.words == words && engine.candidateAnnotations == labels
+                             && engine.resolvedHintRows == before, "内存回收后退格应复用当前组字的注音")
+            }
+            composition.reset()
+        }
+        #endif
+
+        do {
+            let client = MockSystemClient()
+            for letter in input {
+                precondition(send(client, letterKeys[Int(letter.asciiValue! - 97)], String(letter)))
+            }
+            try await waitFor("本机整句无法调整") {
+                panelViews().compactMap { $0 as? NSTextView }.contains { $0.string.contains("我们明天见") }
+            }
+            let before = composition.words
+            let choices = engine.sentenceAlternatives("请检查数据库两节", at: 7, spelling: "qingjianchashujukulianjie")
+            precondition(choices.contains { $0.0 == 6..<8 && $0.1.contains("连接") && $0.1.contains("链接") })
+            let preview = panelViews().compactMap { $0 as? NSTextView }.first { $0.string.contains("我们明天见") }!
+            let manager = preview.layoutManager!, container = preview.textContainer!
+            let glyphs = manager.glyphRange(forCharacterRange: (preview.string as NSString).range(of: "见"), actualCharacterRange: nil)
+            let rect = manager.boundingRect(forGlyphRange: glyphs, in: container)
+            let point = NSPoint(x: rect.midX + preview.textContainerOrigin.x, y: rect.midY + preview.textContainerOrigin.y)
+            let panel = preview.window as! CandidateWindow
+            let menu = panel.candidateMenu(at: preview.convert(point, to: nil))
+            guard let choice = menu?.item(withTitle: "修改「见」")?.submenu?.items.first else { preconditionFailure("缺少整句局部改词菜单") }
+            precondition(NSApp.sendAction(choice.action!, to: choice.target, from: choice))
+            let edited = "我们明天" + choice.title
+            precondition(preview.string.contains(edited) && composition.words == before && client.text == input)
+            precondition(send(client, kVK_Tab, "\t") && client.text == edited && client.insertions == 1)
+            precondition(NSApp.sendAction(choice.action!, to: choice.target, from: choice))
+            precondition(client.text == edited && client.insertions == 1)
+            composition.reset()
+        }
 
         // A placement callback can reenter navigation within the same menu.
         // Only the inner key's first page may remain visible or clickable.
@@ -1729,6 +2199,36 @@ enum TrialCheck {
         try await Task.sleep(for: .milliseconds(150))
         precondition(panelViews().isEmpty && !send(first, kVK_ANSI_1, "1"), "默认不应提示联想或拦截数字")
         try store.setPredictionEnabled(true)
+        do {
+            try store.upsertPersonalWord(code: "mingtiankaihui", term: "明天开会")
+            let release = DispatchSemaphore(value: 0)
+            await withCheckedContinuation { ready in
+                Task { await OfflineInput.shared.holdForPredictionCheck(ready, release: release) }
+            }
+            try await showPrediction()
+            precondition(composition.words == ["开会"], "个人词应在模型返回前可见")
+            #if AIME_CANDIDATE_AUDIT
+            let selections = first.selectionReads, marks = first.markedReads, lengths = first.lengthReads
+            for tick in 1...2 {
+                composition.checkPositionNow()
+                precondition(first.selectionReads == selections + tick && first.markedReads == marks + tick
+                             && first.lengthReads == lengths + tick, "每次位置检查应独立读取一次选区、标记和长度")
+            }
+            first.onNextSelectionRead = { CompositionTarget.KeyReads.invalidate() }
+            composition.checkPositionNow()
+            precondition(first.selectionReads == selections + 4, "重入后必须重新读取选区")
+            #endif
+            precondition(send(first, kVK_ANSI_1, "1"))
+            try await waitFor("模型忙时数字选词未立即生效") { first.text == "明天开会" }
+            release.signal()
+            try await showPrediction()
+            try await waitFor("模型应追加预测，不能改变个人词编号") {
+                composition.words.count > 1 && composition.words.first == "开会"
+            }
+            precondition(!send(first, kVK_Space, " ") && panelViews().isEmpty, "空格应交给宿主")
+            try store.deletePersonalWord(code: "mingtiankaihui", term: "明天开会")
+            _ = try store.clearPredictionHabits()
+        }
         for id in [nil, ""] as [String?] {
             first.bundleID = id
             // The first IMK selection can still point into the previous, now empty draft.
@@ -1974,9 +2474,10 @@ enum TrialCheck {
         precondition(send(first, kVK_ANSI_9, "9") && first.text == "明天" + predicted[backRow + 8],
                      "倒数第二行的编号 9 应上屏该行第 9 个预测词")
         try await showPrediction()
+        try await waitFor("模型追加候选后应能展开到第二行") { composition.words.count > 9 }
         precondition(send(first, kVK_ANSI_Equal, "=") && send(first, kVK_ANSI_Equal, "=") &&
                      send(first, kVK_ANSI_1, "1") && first.text == "明天" + predicted[9] && first.marked.length == 0,
-                     "连续展开、下移、选词不应丢键或残留临时组字")
+                     "连续展开、下移、选词不应丢键或残留临时组字，实际 \(first.text)，预期 明天\(predicted[9])")
         first.screenCaret = .zero
         commitWord()
         try await Task.sleep(for: .milliseconds(120))
@@ -2020,6 +2521,12 @@ enum TrialCheck {
         precondition(send(first, kVK_Tab, "\t"))
         try await waitFor("后文纠错未替换或重复插入") { first.text == "🧪（帮我把油箱加满）" && panelViews().isEmpty }
         precondition(first.selection == caret && first.insertions == inserts + 1, "必须一次替换并保持句尾光标")
+        // Simulate the host restoring its pre-replacement text via native Undo.
+        first.text = "🧪（帮我把邮箱加满）"
+        _ = send(first, kVK_ANSI_Z, "z", .command)
+        try await Task.sleep(for: .milliseconds(110))
+        let restored = try store.followupScores(context: "帮我把", following: "加满")
+        precondition(restored.isEmpty)
         try await showCorrection()
         precondition(send(first, kVK_Escape, "\u{1b}") && panelViews().isEmpty && first.text.contains("邮箱"))
         try await showCorrection()
@@ -2061,6 +2568,8 @@ enum TrialCheck {
         }
         let former = try store.predictionHabits(after: "邮箱", limit: 5)
         let corrected = try store.predictionHabits(after: "油箱", limit: 5)
+        let corrections = try store.followupScores(context: "帮我把", following: "加满")
+        precondition(corrections["油箱"] == 2, "撤销或确认次数异常 \(corrections)")
         let preceding = try store.predictionHabits(after: "帮我把", limit: 5)
         precondition(former.isEmpty && corrected == ["加满"] && preceding == ["油箱"], "预测记住了已纠正的搭配")
         try await showCorrection("⌥Tab")

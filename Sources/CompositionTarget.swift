@@ -33,7 +33,8 @@ enum CompositionTarget {
 
     private var insertion: NSRange { NSRange(location: NSNotFound, length: NSNotFound) }
 
-    func mark(_ text: String, caret: Int) {
+    func mark(_ text: String, caret: Int, replacing range: NSRange? = nil) {
+        KeyReads.invalidate()
         let selection = NSRange(location: caret, length: 0)
         // IMK highlights the entire plain string as selected, overriding an interior caret.
         let markedValue = NSAttributedString(string: text, attributes: [
@@ -42,13 +43,14 @@ enum CompositionTarget {
         ])
         switch self {
         case .system(let target):
-            target.setMarkedText(markedValue, selectionRange: selection, replacementRange: insertion)
+            target.setMarkedText(markedValue, selectionRange: selection, replacementRange: range ?? insertion)
         case .trial(let editor):
-            editor.setMarkedText(markedValue, selectedRange: selection, replacementRange: insertion)
+            editor.setMarkedText(markedValue, selectedRange: selection, replacementRange: range ?? insertion)
         }
     }
 
     func insert(_ text: String, replacing range: NSRange? = nil) {
+        KeyReads.invalidate()
         switch self {
         case .system(let target): target.insertText(text, replacementRange: range ?? insertion)
         case .trial(let editor): editor.insertText(text, replacementRange: range ?? insertion)
@@ -237,6 +239,51 @@ private struct AccessibleTextField {
 }
 
 extension CompositionTarget {
+    /// Scoped to one synchronous key handler or position check. Never keep a client's
+    /// text or permissions here. A nested IMK callback, focus change or edit
+    /// invalidates the outer handler even if IMK reuses the same proxy.
+    @MainActor
+    final class KeyReads {
+        private static var revision: UInt64 = 0
+        static func invalidate() { revision &+= 1 }
+        private let started = KeyReads.revision
+        private let client: CompositionTarget
+        private var selected: NSRange?
+        private var mark: NSRange?
+        private var documentLength: Int?
+
+        init(_ client: CompositionTarget) { self.client = client }
+
+        private func matches(_ target: CompositionTarget) -> Bool {
+            started == Self.revision && client.isSameClient(as: target) && !IsSecureEventInputEnabled()
+        }
+
+        func selection(in target: CompositionTarget) -> NSRange {
+            guard matches(target) else { return target.selection }
+            if let selected { return selected }
+            let value = target.selection
+            if value.location >= 0, value.location < NSNotFound, value.length >= 0,
+               value.length <= NSNotFound - value.location { selected = value }
+            return value
+        }
+
+        func marked(in target: CompositionTarget) -> NSRange {
+            guard matches(target) else { return target.marked }
+            if let mark { return mark }
+            let value = target.marked
+            mark = value
+            return value
+        }
+
+        func length(in target: CompositionTarget) -> Int? {
+            guard matches(target) else { return target.length }
+            if let documentLength { return documentLength }
+            let value = target.length
+            if let value, value > 0 { documentLength = value }
+            return value
+        }
+    }
+
     func isSameClient(as other: CompositionTarget) -> Bool {
         switch (self, other) {
         case (.trial(let first), .trial(let second)): return first === second
@@ -344,8 +391,12 @@ extension CompositionTarget {
     }
 
     var hasMarkedText: Bool {
+        hasMarkedText(using: nil)
+    }
+
+    func hasMarkedText(using reads: KeyReads?) -> Bool {
         // IMK may report either NSNotFound or a zero-length range for no preedit.
-        let range = marked
+        let range = reads?.marked(in: self) ?? marked
         return range.location != NSNotFound && range.length != 0
     }
 
@@ -356,6 +407,11 @@ extension CompositionTarget {
         case .system(let host): value = host.length()
         }
         return (0..<NSNotFound).contains(value) ? value : nil
+    }
+
+    func length(using reads: KeyReads?) -> Int? {
+        guard let reads else { return length }
+        return reads.length(in: self)
     }
 
     private func read(_ requested: NSRange) -> (range: NSRange, text: NSString)? {
@@ -409,11 +465,11 @@ extension CompositionTarget {
         return (string, NSRange(location: location - size, length: size))
     }
 
-    func anchor(includeSelected: Bool = false, composing: Bool = false,
+    func anchor(using reads: KeyReads? = nil, includeSelected: Bool = false, composing: Bool = false,
                 markedText: String = "", caret: Int = 0, initial: InputAnchor? = nil) -> InputAnchor? {
         guard allowsAssistance else { return nil }
-        let selected = selection
-        let mark = marked
+        let selected = reads?.selection(in: self) ?? selection
+        let mark = reads?.marked(in: self) ?? marked
         var range = composing ? mark : selected
         let selectedValid = selected.location >= 0 && selected.location < NSNotFound
             && selected.length >= 0 && selected.length <= NSNotFound - selected.location
@@ -450,7 +506,7 @@ extension CompositionTarget {
         } else if !composing && !selectedValid {
             return nil
         }
-        let (before, after) = context(around: range, probeAfter: inferred)
+        let (before, after) = context(around: range, probeAfter: inferred, reads: reads)
         var selectedText: String?
         if includeSelected && selected.length > 0 {
             guard let value = read(selected), value.range == selected else { return nil }
@@ -475,14 +531,14 @@ extension CompositionTarget {
         return ((location - 128) / 128) * 128
     }
 
-    func context(around range: NSRange, probeAfter: Bool = false) -> (before: String, after: String) {
+    func context(around range: NSRange, probeAfter: Bool = false, reads: KeyReads? = nil) -> (before: String, after: String) {
         guard allowsAssistance, range.location >= 0, range.location < NSNotFound, range.length >= 0,
               range.length <= NSNotFound - range.location else { return ("", "") }
         let start = Self.beforeWindowStart(for: range.location)
         let end = NSMaxRange(range)
         // A synchronous IMK query may change the focused field before it
         // returns. Recheck before sending any text requests to that client.
-        let documentLength = length
+        let documentLength = length(using: reads)
         guard allowsAssistance else { return ("", "") }
         let available = (documentLength ?? NSNotFound) - end
         let probeTail = probeAfter || documentLength == nil || documentLength == 0 || available < 0
@@ -499,7 +555,20 @@ extension CompositionTarget {
             guard allowsAssistance else { return ("", "") }
         }
         let before = adjacentText(in: NSRange(location: start, length: leftCount), preceding: true)
-        var after = adjacentText(in: NSRange(location: end, length: count), preceding: false)
+        // A client may report zero length yet own text. Only accept an
+        // explicit, successful empty range here. Keep the small probes for
+        // clients which reject an overlong range or return a different range.
+        let tailRange = NSRange(location: end, length: count)
+        var after: String
+        if end == 0, documentLength == 0, !probeAfter {
+            let reply = read(tailRange)
+            if let reply, reply.range.location == 0 {
+                return ("", reply.text.substring(to: min(reply.text.length, count)))
+            }
+            after = ""
+        } else {
+            after = adjacentText(in: tailRange, preceding: false)
+        }
         // A composition-relative document length cannot bound an absolute range. A host that
         // rejects overlong requests may still expose a short suffix such as a final punctuation mark.
         if probeTail && count > 2 && after.isEmpty {

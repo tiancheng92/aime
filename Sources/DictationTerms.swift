@@ -5,16 +5,24 @@ import Foundation
 @MainActor
 enum DictationTerms {
     /// Personal phrases for the recognizer's contextual vocabulary.
-    static func vocabulary(engine: PinyinEngine, limit: Int = 100) -> [String] {
-        let terms = (try? engine.lexicon?.personalTerms(limit: limit * 3)) ?? []
-        return Array(terms.filter { $0.count >= 2 }.prefix(limit))
+    static func vocabulary(engine: PinyinEngine, domains: Set<PinyinDomain>, limit: Int = 100) -> [String] {
+        guard limit > 0, let lexicon = engine.lexicon else { return [] }
+        let personal = ((try? lexicon.personalTerms(limit: limit * 3)) ?? []).filter { $0.count >= 2 }
+        let professional = domains.isEmpty ? [] : (try? lexicon.domainTerms(enabled: domains, limit: limit)) ?? []
+        let reserved = min(limit / 3, professional.count)
+        var seen = Set<String>(), result = [String]()
+        let terms = Array(personal.prefix(limit - reserved)) + professional + personal.dropFirst(limit - reserved)
+        for term in terms where term.count >= 2 && seen.insert(term.lowercased()).inserted {
+            result.append(term)
+            if result.count == limit { break }
+        }
+        return result
     }
 
     /// Terms that sound like part of `text` (知意 for a recognized 之一) or nearly spell one of its Latin words
     /// (GitHub for Githop), and are not already in it.
-    static func hints(for text: String, engine: PinyinEngine, limit: Int = 12) -> [String] {
+    static func hints(for text: String, engine: PinyinEngine, domains: Set<PinyinDomain>, limit: Int = 12) -> [String] {
         guard let lexicon = engine.lexicon, !text.isEmpty else { return [] }
-        let domains = (engine.currentSettings ?? engine.candidateSettings).domains
         let source = String(text.prefix(600))
         var hints = [String]()
         var seen = Set<String>()
@@ -25,6 +33,7 @@ enum DictationTerms {
         for run in hanRuns(in: source) {
             guard let syllables = engine.readingSyllables(of: run), syllables.count == run.count else { continue }
             for start in 0..<syllables.count {
+                if hints.count == limit { return hints }
                 for length in stride(from: min(8, syllables.count - start), through: 2, by: -1) {
                     let code = syllables[start..<start + length].joined()
                     for term in (try? lexicon.words(for: code, limit: 3)) ?? [] where term.count == length { add(term) }

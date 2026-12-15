@@ -112,6 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             TerminalShell.shared.shutdown()
             CapsLockMapping.shared.update(enabled: false)
         }
+        PinyinLexicon.waitForBackgroundWork()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

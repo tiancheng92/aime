@@ -819,13 +819,13 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSSea
             let block = NSStackView(views: lines)
             block.orientation = .vertical
             block.alignment = .leading
-            block.spacing = 7
+            block.spacing = 4
             block.setCustomSpacing(2, after: title)
-            block.setCustomSpacing(10, after: detail)
+            block.setCustomSpacing(5, after: detail)
             detail.widthAnchor.constraint(equalTo: block.widthAnchor).isActive = true
             gestureRows.append(block)
         }
-        SettingsLayout.group("快捷手势", symbol: "hand.tap.fill", tint: .systemIndigo, in: left, rows: gestureRows, spacingAfter: 12)
+        SettingsLayout.group("快捷手势", symbol: "hand.tap.fill", tint: .systemIndigo, in: left, rows: gestureRows, rowSpacing: 6, spacingAfter: 8)
 
         let capsIcon = SettingsLayout.statusBadge(symbol: "info.circle", tint: .systemOrange)
         capsHint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -889,6 +889,7 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSSea
         case .menu: return "转换、润色、解释或翻译选中文字或当前句。"
         case .dictate: return "按住说话，松开输入文字。仅支持长按。"
         case .reconvert: return "选中文字后重新组字，按 Esc 恢复。没有选区时切换输入法。"
+        case .reopenCommit: return "上屏后直接恢复原按键和分段，按 Esc 保留原词。"
         }
     }
 

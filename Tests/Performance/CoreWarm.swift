@@ -5,11 +5,14 @@ import InputMethodKit
 // The simulated IMK client is the only text source, even in a trusted process.
 func AXIsProcessTrusted() -> Bool { false }
 
-private final class WarmClient: NSObject, IMKTextInput {
+final class WarmClient: NSObject, IMKTextInput {
     private(set) var text = ""
     private var selection = NSRange(location: 0, length: 0)
     private var marked = NSRange(location: NSNotFound, length: 0)
     var caret = NSRect.zero
+    #if AIME_FRAME_PROBE
+    var onMark: ((String) -> Void)?
+    #endif
 
     private func replace(_ string: Any?, _ range: NSRange) -> NSRange {
         let value = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
@@ -25,6 +28,9 @@ private final class WarmClient: NSObject, IMKTextInput {
 
     func setMarkedText(_ string: Any!, selectionRange: NSRange, replacementRange: NSRange) {
         let inserted = replace(string, replacementRange)
+        #if AIME_FRAME_PROBE
+        onMark?(text)
+        #endif
         marked = inserted.length == 0 ? NSRange(location: NSNotFound, length: 0) : inserted
         selection = NSRange(location: inserted.location + selectionRange.location, length: selectionRange.length)
     }
@@ -59,6 +65,7 @@ private final class WarmClient: NSObject, IMKTextInput {
     func uniqueClientIdentifierString() -> String! { "core-warm" }
 }
 
+#if !AIME_FRAME_PROBE
 @main @MainActor
 private enum CoreWarm {
     static func main() throws {
@@ -179,3 +186,4 @@ private enum CoreWarm {
         print(String(decoding: output, as: UTF8.self))
     }
 }
+#endif

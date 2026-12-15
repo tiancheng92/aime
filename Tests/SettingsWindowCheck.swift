@@ -229,6 +229,11 @@ enum SettingsWindowCheck {
         precondition(toggle.state == .on && service.calls.count == beforeFirstRegistration + 1 && service.calls.last == "register")
     }
 
+    static func toggleDomain(_ domain: String, in button: DomainRuleButton) {
+        guard let item = button.item(withTitle: domain) else { fatalError("专业词库菜单中缺少 \(domain)") }
+        precondition(NSApp.sendAction(item.action!, to: item.target, from: item))
+    }
+
     static func checkBrowserRules(_ pane: AppRulesPane, store: PinyinLexicon) throws {
         let entry = views(pane).compactMap { $0 as? NSButton }.first { $0.title == "浏览器规则…" }!
         entry.performClick(nil)
@@ -240,6 +245,9 @@ enum SettingsWindowCheck {
         }
         func press(_ title: String) { controls.compactMap { $0 as? NSButton }.first { $0.title == title }!.performClick(nil) }
         let address = popup("地址栏输入模式"), kind = popup("网站匹配方式"), mode = popup("网站输入模式")
+        let domains = popup("网站专业词库") as! DomainRuleButton
+        let choice = store.availableDomains[0]
+        precondition(domains.selection == nil && domains.isEnabled)
         let pattern = controls.compactMap { $0 as? NSTextField }.first { $0.accessibilityLabel() == "网站匹配内容" }!
         let table = controls.compactMap { $0 as? NSTableView }.first!
         let labels = controls.compactMap { $0 as? NSTextField }
@@ -256,7 +264,9 @@ enum SettingsWindowCheck {
             precondition(saved.addressBarMode == expected)
         }
         pattern.stringValue = "example.org"
+        toggleDomain(choice.title, in: domains)
         press("添加")
+        toggleDomain("停用专业词库", in: domains)
         kind.selectItem(withTitle: "域名正则")
         mode.selectItem(withTitle: "英文")
         pattern.stringValue = "["
@@ -268,10 +278,13 @@ enum SettingsWindowCheck {
         press("上移")
         let ranked = try store.browserRules().sites
         precondition(ranked.map(\.kind) == [.regex, .exact] && ranked.first?.mode == .english && table.selectedRow == 0)
+        precondition(ranked.first?.domainIDs == [] && ranked.last?.domainIDs == [choice.rawValue])
         press("下移")
         pattern.stringValue = #"^mirror\."#
+        toggleDomain("跟随应用", in: domains)
         press("更新所选")
         let edited = try store.browserRules().sites
+        precondition(edited.last?.domainIDs == nil && edited.first?.domainIDs == [choice.rawValue])
         precondition(edited.last?.pattern == pattern.stringValue && edited.first?.kind == .exact)
         press("移除")
         let remaining = try store.browserRules().sites
@@ -477,6 +490,19 @@ enum SettingsWindowCheck {
         }
         let defaults = try store.appRules()
         precondition(defaults.count == 2 && defaults.allSatisfy { $0.name == "同名应用" && $0.mode == .chinese })
+        let domains = views(pane).compactMap { $0 as? DomainRuleButton }.first { $0.identifier?.rawValue == "app-domains." + firstID }!
+        let choices = Array(store.availableDomains.prefix(2))
+        precondition(domains.isEnabled && domains.selection == nil && pane.visibleRect.contains(domains.convert(domains.bounds, to: pane)))
+        for choice in choices { toggleDomain(choice.title, in: domains) }
+        let chosen = try store.appDomainIDs(for: firstID)
+        precondition(chosen == Set(choices.map(\.rawValue)) && domains.selection == chosen)
+        precondition(choices.allSatisfy { domains.item(withTitle: $0.title)?.state == .on })
+        toggleDomain("停用专业词库", in: domains)
+        let disabled = try store.appDomainIDs(for: firstID)
+        precondition(disabled == [])
+        toggleDomain("跟随全局", in: domains)
+        let inherited = try store.appDomainIDs(for: firstID)
+        precondition(inherited == nil)
         precondition(!views(pane).compactMap { $0 as? NSButton }.contains { $0.title.contains("预测") },
                      "上屏预测应由拼音页统一设置")
         selectMode("英文", for: firstID)
@@ -709,11 +735,47 @@ enum SettingsWindowCheck {
         _ = try lexicon.save(imported)
         let controller = InputController(server: nil, delegate: nil, client: nil)!
         let menu = controller.menu()!
-        precondition(menu.items.count == 2 && menu.items[0].title == "设置…" && menu.items[0].isEnabled,
+        precondition(menu.items.count == 7 && menu.items[0].title == "设置…" && menu.items[0].isEnabled,
                      "系统菜单的设置入口数量或标题不符")
         precondition(menu.items[1].title == InputController.versionMenuTitle() &&
                      menu.items[1].title.hasPrefix("版本 ") && !menu.items[1].isEnabled,
                      "系统菜单「设置…」下方应实时显示不可点击的版本号")
+        let privacy = menu.items[3]
+        precondition(privacy.title == "临时隐私模式" && privacy.state == .off && privacy.action != nil)
+        precondition(menu.items[4].title == "输入模式自检…" && menu.items[4].action != nil)
+        let sample = menu.items[5], diagnostics = menu.items[6]
+        precondition(sample.title == "开启性能采样" && diagnostics.title == "查看性能诊断…")
+        precondition(!InputPerformance.enabled && InputPerformance.start() == nil)
+        _ = controller.perform(sample.action!, with: sample)
+        precondition(InputPerformance.enabled)
+        let old = InputPerformance.start()
+        InputPerformance.end(old, .key)
+        _ = controller.perform(diagnostics.action!, with: diagnostics)
+        let perf = app.windows.first { $0.title == "AIME 性能诊断" && $0.isVisible }!
+        let summary = perf.contentView!.subviews.compactMap { $0 as? NSTextField }.first!
+        precondition(summary.stringValue.contains("IMK 同步处理   1 次") && !perf.isKeyWindow)
+        var ring = InputPerformance.Samples()
+        for i in 0...1000 { ring.add(i == 0 ? 100_000_000 : UInt64(i * 1000)) }
+        let totals = ring.summary!
+        precondition(totals.n == 1000 && totals.median == 0.5 && totals.p95 == 0.95 && totals.slow == 0)
+        _ = controller.perform(sample.action!, with: sample)
+        precondition(!InputPerformance.enabled)
+        _ = controller.perform(sample.action!, with: sample)
+        InputPerformance.end(old, .key)
+        precondition(!InputPerformance.snapshot().contains("IMK 同步处理"))
+        DictationHistory.shared.add("历史示例")
+        _ = controller.perform(privacy.action!, with: privacy)
+        let hidden = controller.menu()!
+        precondition(hidden.items[3].state == .on && hidden.items.count == 7 && !InputPerformance.enabled)
+        _ = controller.perform(hidden.items[4].action!, with: hidden.items[4])
+        let report = app.windows.first { $0.title == "AIME 输入模式自检" && $0.isVisible }!
+        let status = report.contentView!.subviews.compactMap { $0 as? NSTextField }.first!
+        precondition(!report.isKeyWindow && status.frame.height > 80 && status.stringValue.contains("辅助功能")
+                     && status.stringValue.contains("解锁恢复") && status.stringValue.contains("临时隐私模式　已开启"))
+        _ = controller.perform(privacy.action!, with: privacy)
+        precondition(!report.isVisible, "切换隐私模式时应关闭旧的自检快照")
+        let restored = controller.menu()!
+        precondition(restored.items[3].state == .off && restored.items.last?.title == "历史示例")
         let item = menu.items[0]
         _ = controller.perform(item.action!, with: item)
 
@@ -1519,6 +1581,25 @@ enum SettingsWindowCheck {
         let added = try store.personalWords(matching: "乔丹之石")
         precondition(added.count == 1 && added[0].code == "qiaodanzhishi" && added[0].uses == 2)
         precondition(table.selectedRow >= 0)
+
+        let sources = all.compactMap { $0 as? NSPopUpButton }.first { $0.accessibilityLabel() == "个人词来源" }!
+        let review = all.compactMap { $0 as? NSPopUpButton }.first { $0.accessibilityLabel() == "词库整理建议" }!
+        let archives = buttons.first { $0.title == "备份与恢复…" }!
+        for menu in [sources, review, archives] {
+            let rect = menu.convert(menu.bounds, to: pane)
+            precondition(rect.width > 0 && pane.bounds.contains(rect))
+        }
+        sources.selectItem(withTitle: "手动")
+        precondition(sources.sendAction(sources.action, to: sources.target))
+        precondition(table.numberOfRows == 1)
+        sources.selectItem(at: 0)
+        precondition(sources.sendAction(sources.action, to: sources.target))
+        review.selectItem(withTitle: "90 天未用")
+        precondition(review.sendAction(review.action, to: review.target) && table.numberOfRows == 0)
+        review.selectItem(at: 0)
+        precondition(review.sendAction(review.action, to: review.target))
+        let entries = try store.personalWords()
+        table.selectRowIndexes(IndexSet(integer: entries.firstIndex { $0.term == "乔丹之石" }!), byExtendingSelection: false)
 
         // Boost weight
         boostBtn.performClick(nil)

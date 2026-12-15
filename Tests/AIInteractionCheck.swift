@@ -318,6 +318,20 @@ private enum AIInteractionCheck {
         }
         func confirm() { key(kVK_Return, "\r") }
         func cancel() { key(kVK_Escape, "\u{1b}") }
+        do {
+            let requests = InteractionModel.calls.count
+            TemporaryPrivacyMode.enabled = true
+            defer { TemporaryPrivacyMode.enabled = false }
+            setText("私密文字", NSRange(location: 0, length: 4))
+            try expect(!editor.composition.openActionMenu(.trial(editor)), "隐私模式不应打开动作菜单")
+            convertGesture()
+            setText("")
+            pinyin("nihao")
+            convertGesture()
+            try await Task.sleep(for: .milliseconds(350))
+            try expect(InteractionModel.calls.count == requests && editor.string == "nihao",
+                       "临时隐私模式不能提交手动转换请求")
+        }
         let sentenceExamples = [
             ("🙂 Old sentence. wo jintian hen hao", "wo jintian hen hao"),
             ("Previous. Dr. Smith uses e.g. test@example.org at https://host.example/docs.", "Dr. Smith uses e.g. test@example.org at https://host.example/docs."),
@@ -546,6 +560,16 @@ private enum AIInteractionCheck {
         automatic.manualEnabled = false
         automatic.minimumLength = longCandidate.count
         try policy.save(automatic, replacing: previous, keys: [:])
+        do {
+            let requests = InteractionModel.calls.count
+            setText("")
+            pinyin("nihao")
+            TemporaryPrivacyMode.enabled = true
+            defer { TemporaryPrivacyMode.enabled = false }
+            try expect(editor.string == "nihao" && !editor.composition.words.isEmpty, "切换隐私时应保留在组拼音")
+            try await Task.sleep(for: .milliseconds(640))
+            try expect(InteractionModel.calls.count == requests, "应取消等待发送的自动转换")
+        }
         setText("")
         let beforeAuto = InteractionModel.calls.count
         let autoTypedAt = ProcessInfo.processInfo.systemUptime
@@ -1093,6 +1117,16 @@ private enum AIInteractionCheck {
         }
         let spoken = "嗯我们明天明天下午三点见"
         let beforeDictation = try inputCount()
+        do {
+            let requests = InteractionModel.calls.count, history = DictationHistory.shared.items
+            TemporaryPrivacyMode.enabled = true
+            defer { TemporaryPrivacyMode.enabled = false }
+            try await speak("私密内容")
+            try await Task.sleep(for: .milliseconds(100))
+            let count = try inputCount()
+            try expect(InteractionModel.calls.count == requests && DictationHistory.shared.items == history &&
+                       count == beforeDictation && copied.isEmpty, "隐私模式的听写不能润色、记录或复制")
+        }
         InteractionModel.holdNextReply()
         try await speak(spoken)
         try await wait("未自动润色听写") { InteractionModel.isReplyHeld }
@@ -1105,6 +1139,11 @@ private enum AIInteractionCheck {
                    "最近听写应记录润色后的文字")
         let afterDictation = try inputCount()
         try expect(afterDictation == beforeDictation + spoken.count, "润色又统计了一次输入")
+        try await wait("已核验的听写润色缺少原文恢复入口") { DictationHistory.shared.restorable != nil }
+        let report = DictationHistory.shared.entries.first!
+        try expect(report.original == spoken && report.text == "我们明天下午三点见。", "原文与润色结果没有成对保留")
+        let restored = await DictationHistory.shared.restore(report.id)
+        try expect(restored && editor.string == spokenPrefix + spoken + "后文", "听写恢复未限定在原替换范围")
         InteractionModel.holdNextReply()
         try await speak("明早见")
         try await wait("未收到延迟润色请求") { InteractionModel.isReplyHeld }
@@ -1190,6 +1229,13 @@ private enum AIInteractionCheck {
             func showPrediction(_ prefix: String = "", keepHabits: Bool = false, line: Int = #line) async throws {
                 commitForPrediction(prefix, keepHabits: keepHabits)
                 try await wait("第 \(line) 行确认「\(editor.string)」后没有显示预测") { !visibleWords().isEmpty && !editor.hasMarkedText() }
+                if keepHabits {
+                    // The personal prefix is selectable before model predictions arrive.
+                    let early = visibleWords()
+                    let count = localEngine.candidateSettings.predictionCount
+                    try await wait("第 \(line) 行未补齐个人习惯后的预测") { visibleWords().count == count }
+                    try expect(visibleWords().starts(with: early), "补齐模型预测时改变了已显示的个人习惯顺序")
+                }
             }
             func handled(_ code: Int, _ text: String, _ flags: NSEvent.ModifierFlags = []) -> Bool {
                 let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: window.windowNumber,
@@ -1326,6 +1372,13 @@ private enum AIInteractionCheck {
             guard let predictionPanel = panel, let hoveredWord = visibleWords().last,
                   let hovered = findSegment(hoveredWord) else { throw CheckFailure("找不到可悬停的预测") }
             predictionPanel.contentView?.layoutSubtreeIfNeeded()
+            // AppKit already exposes the final frame while the strip is still
+            // unfolding. Aim at the cell once its visible center arrives.
+            try await wait("预测按钮未到达悬停位置") {
+                guard hovered.window === predictionPanel, hovered.toolTip == hoveredWord else { return false }
+                guard let live = hovered.layer?.presentation()?.frame else { return true }
+                return abs(live.midX - hovered.frame.midX) < 1 && abs(live.midY - hovered.frame.midY) < 1
+            }
             let center = NSPoint(x: hovered.bounds.midX, y: hovered.bounds.midY)
             let motion = NSEvent.mouseEvent(with: .mouseMoved, location: hovered.convert(center, to: nil), modifierFlags: [],
                                             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: predictionPanel.windowNumber,

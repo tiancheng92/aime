@@ -4,6 +4,14 @@ M01–M12 的算法和历史基线见[统一使用 Rust 后的验收](RustOnly.m
 
 [输入引擎和宿主协议](../../Engine/InputEngine.md)说明预编辑状态、候选行号、余码和窗口回调的生命周期。[会话检查](../CompositionBridgeCheck.swift)覆盖分段、光标、原始按键和多会话隔离。试打回归还会模拟光标查询期间的翻页，以及首批恰好填满后继续下移并点击。热输入驱动直接读取宿主的只读候选列表，快照采集放在计时区间外。
 
+分阶段数据、测试边界和复现命令见[多会话内存和输入开销](ResourceUsage.md)、[输入响应、词库与交互复测](PerformanceNext.md)和[候选、输入与个人词库回归](Stages.md)。
+
+设置 `AIME_CANDIDATE_AUDIT=1` 后，检查脚本还会运行 [ResourceUsage](ResourceUsage.swift)。默认构造 1 万条个人词，可用 `AIME_RESOURCE_COUNT` 指定 0 到 50 万条。驱动依次打开 1 个和 5 个读者，记录进程的物理占用、已分配堆内存和累计 CPU 用时。另有两组各 100 次的候选设置读取，核对使用统计、选项和语境学习对退格缓存的影响。
+
+`AIME_CANDIDATE_AUDIT=1 ./scripts/check.sh` 会额外核验句中消歧冷、热缓存和两组专业词库交替切换。已有签名应用时，运行 `./scripts/benchmark-frames.sh` 可测独立测试输入进程与原生、WebKit 窗口的像素变化。需要现成的屏幕录制权限，不会申请权限、录制桌面或保存图像。默认每个窗口 8 轮，`AIME_FRAME_ROUNDS` 范围 1～100。输出依次是宿主、轮次、按键、收到标记消息、行内变化、候选变化、低对比区域达到最终变化量的 85%、有效帧数。各耗时以毫秒计，缺样及不适用项显示 `-`。
+
+可选 `./scripts/benchmark-frames.sh --installed` 只适合已经选中待测 AIME 中文模式的专用测试会话。该模式把测试按键投递到自己的窗口，由系统 IMK 接管，使用当前安装包和当前输入法设置，可能触发正常输入统计或自动建议。失焦或输入源不匹配时终止，不会替换输入法。该模式没有管道标记消息。
+
 ## 构建和回归
 
 从仓库根目录运行。构建环境和一键安装命令见[项目说明](../../README.md)，词库更新步骤见[词库维护](../../Engine/Lexicons.md)。
@@ -50,10 +58,13 @@ AIME_SOAK_SECONDS=1800 AIME_IDLE_SECONDS=600 ./scripts/benchmark-integration.sh 
 
 可将 `AIME_BENCH_REFERENCE` 指向一次已验收运行的结果目录，逐项对照其中的 `*-reference.json`。旧版基准不需要重新编译。对照时应保持词库和模型版本相同。更换模型前也需核对 [知意分词](../CoreParity/TokenizerCases.swift) 中与词表相关的固定摘要。单轮计时只用于定位明显异常。
 
+`summary.json` 的 `warm_first` 单列每串的首键，`warm_continuation` 统计其余字母键。两组由同一轮 `warm` 的预编辑范围拆出，计时截至宿主同步处理返回。进程启动后的首键、窗口首帧和淡入对比度需要另测。
+
 ## 模块测试
 
 ```sh
 ./scripts/benchmark-core.sh --preedit
+AIME_LARGE_PERSONAL=1 ./scripts/benchmark-core.sh --personal
 ./scripts/benchmark-core.sh --personal-typing
 ./scripts/benchmark-core.sh --terminal --build-only
 AIME_BENCH_ROUNDS=3 ./scripts/benchmark-core.sh --terminal --run-only
@@ -68,7 +79,7 @@ AIME_BENCH_ROUNDS=3 ./scripts/benchmark-core.sh --terminal --run-only
 | [M02](M02.md) | `--spelling` | 音节边界、完整拼音切分和模糊音归一 |
 | [M03](M03.md) | `--shuangpin` | 小鹤、微软、搜狗双拼 |
 | [M04](M04.md) | `--hints` | 读音匹配与纠错提示 |
-| [M05](M05.md) | `--personal`、`--personal-typing` | 0 至 10 万词索引、50,001 词连续输入 |
+| [M05](M05.md) | `--personal`、`--personal-typing` | 0 至 10 万词索引、可选 50 万词、50,001 词连续输入 |
 | [M06](M06.md) | `--abbr` | 简拼、尾词和学习后的排序 |
 | [M07](M07.md) | `--rerank` | 重排、模型冷启动与选词 |
 | [M08](M08.md) | `--tokenizer` | Unicode 分词、词表与模型评分 |

@@ -11,6 +11,8 @@ actor OfflineInput {
     private var words: (root: URL, table: PredictionWeights?)?
 
     private static let warming = Atomic<Bool>(false)
+    private static let ready = Atomic<Bool>(false)
+    nonisolated static var decoderReady: Bool { ready.load(ordering: .relaxed) }
 
     /// Loads the decoder and the word table in the background, once per process. Called at launch and whenever
     /// someone types with prediction on, so turning prediction on later never makes the first one wait seconds.
@@ -19,9 +21,22 @@ actor OfflineInput {
         Task.detached(priority: .utility) { await shared.warmUp(resources: resources) }
     }
 
+    /// The model stays resident. Its optional ranking table is memory
+    /// mapped and can be reopened on demand after pressure or long idle.
+    func releaseWordTable() {
+        words = nil
+    }
+
+    /// Drop idle tensors without unloading the compiled models.
+    func releaseScratch() {
+        NeuralReranker.releaseScratch()
+        ZhiyiDecoder.releaseScratch()
+    }
+
     func warmUp(resources: URL) {
         if let decoder = ZhiyiDecoder.shared(resources: resources) {
             _ = decoder.predict(context: "今天", limit: 1)
+            Self.ready.store(true, ordering: .relaxed)
             // Warming at model load is too early. Keep this on the offline
             // actor, after the decoder's first prediction and off the key path.
             if !Task.isCancelled { NeuralReranker.shared(resources: resources)?.prewarmLongerContext() }
@@ -47,36 +62,13 @@ actor OfflineInput {
     }
 
     /// Rescore the homophones that were actually available at commit time. No spelling remains
-    /// to decode, so give the reranker complete phrases without pinyin slots or a text cache.
+    /// to decode, so share the same complete-phrase scores as in-place disambiguation.
     func followupCorrection(resources: URL, context: String, original: String, alternatives: [String],
                             following: String) -> String? {
         guard !Task.isCancelled, !original.isEmpty, !following.isEmpty, !alternatives.isEmpty,
               let model = NeuralReranker.shared(resources: resources) else { return nil }
-        let words = [original] + alternatives.prefix(NeuralReranker.maxCandidates - 1)
-        let phrases = words.map { $0 + following }
-        // scoreRaw normally truncates long candidates. Here that could drop the evidence from
-        // just one phrase and bias the comparison, so skip the entire group instead.
-        guard !Task.isCancelled,
-              let scores = model.scoreRaw(context: "", unitSlots: [], candidates: phrases, requireCompleteCandidates: true),
-              let best = scores.indices.max(by: { scores[$0] < scores[$1] }), best != 0 else { return nil }
-
-        // Require both a clear winner and a substantial gain over the *same* choice without
-        // the new text. Otherwise a common homophone could keep displacing the user's word.
-        let single = original.count == 1
-        let margin: Float = single ? 2.5 : 1.25
-        guard scores.indices.allSatisfy({ $0 == best || scores[best] - scores[$0] >= margin }),
-              !Task.isCancelled, let prior = model.scoreRaw(context: "", unitSlots: [], candidates: words),
-              (scores[best] - scores[0]) - (prior[best] - prior[0]) >= (single ? 3.5 : 2.5) else { return nil }
-
-        // Let a strong left context veto the local match. Recheck only the proposed change
-        // and the original, since other completions can skew a close contextual comparison.
-        if !context.isEmpty {
-            guard !Task.isCancelled,
-                  let pair = model.scoreRaw(context: String(context.suffix(128)), unitSlots: [],
-                                            candidates: [phrases[0], phrases[best]]),
-                  pair[1] - pair[0] >= (single ? 1 : -1.5) else { return nil }
-        }
-        return Task.isCancelled ? nil : words[best]
+        return model.preferredHomophone(context: context, original: original, alternatives: alternatives,
+                                        following: following)
     }
 
     /// Next words after `context`. `habits` are the user's own learned next words, offered first.
@@ -113,6 +105,7 @@ actor OfflineInput {
     static func rank(_ scored: [(text: String, score: Float)], weights: [UInt32]?) -> [String] {
         precondition(weights == nil || weights?.count == scored.count)
         var ranked = [(text: String, score: Float)]()
+        ranked.reserveCapacity(scored.count)
         var hasMark = false
         for (i, item) in scored.enumerated() where !isJunk(item.text) {
             // The decoder already orders complete units by probability. Keep the best mark

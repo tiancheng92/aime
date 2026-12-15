@@ -7,6 +7,7 @@ final class BrowserRulesPane: NSView, NSTableViewDataSource, NSTableViewDelegate
     private let address = NSPopUpButton()
     private let kind = NSPopUpButton()
     private let mode = NSPopUpButton()
+    private let domains: DomainRuleButton
     private let pattern = NSTextField()
     private let table = NSTableView()
     private let status = SettingsLayout.caption("")
@@ -18,6 +19,7 @@ final class BrowserRulesPane: NSView, NSTableViewDataSource, NSTableViewDelegate
 
     init(store: PinyinLexicon, back: @escaping () -> Void) {
         self.store = store
+        domains = DomainRuleButton(choices: store.availableDomains, inherit: "跟随应用")
         self.back = back
         super.init(frame: .zero)
         func button(_ title: String, _ action: Selector, symbol: String? = nil) -> NSButton {
@@ -51,7 +53,7 @@ final class BrowserRulesPane: NSView, NSTableViewDataSource, NSTableViewDelegate
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
-        for (id, title, width) in [("kind", "匹配方式", 88), ("pattern", "域名或正则表达式", 260), ("mode", "输入模式", 76)] {
+        for (id, title, width) in [("kind", "匹配方式", 88), ("pattern", "域名或正则表达式", 222), ("mode", "输入模式", 76), ("domains", "专业词库", 125)] {
             let col = NSTableColumn(identifier: .init(id))
             col.title = title
             col.width = CGFloat(width)
@@ -81,7 +83,8 @@ final class BrowserRulesPane: NSView, NSTableViewDataSource, NSTableViewDelegate
         pattern.bezelStyle = .roundedBezel
         pattern.setAccessibilityLabel("网站匹配内容")
         pattern.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let editor = NSStackView(views: [kind, pattern, mode])
+        domains.setAccessibilityLabel("网站专业词库")
+        let editor = NSStackView(views: [kind, pattern, mode, domains])
         editor.alignment = .centerY
         editor.spacing = 8
 
@@ -168,6 +171,7 @@ final class BrowserRulesPane: NSView, NSTableViewDataSource, NSTableViewDelegate
         switch column?.identifier.rawValue {
         case "kind": value = site.kind == .exact ? "精确域名" : "域名正则"
         case "mode": value = site.mode == .english ? "英文" : "中文"
+        case "domains": value = domains.summary(for: site.domainIDs)
         default: value = site.pattern
         }
         let label = SettingsLayout.tableLabel(value, in: tableView, column: column)
@@ -191,6 +195,7 @@ final class BrowserRulesPane: NSView, NSTableViewDataSource, NSTableViewDelegate
         refreshPlaceholder()
         mode.selectItem(at: rule.mode == .english ? 1 : 0)
         pattern.stringValue = rule.pattern
+        domains.selection = rule.domainIDs
     }
 
     @objc private func saveAddress() {
@@ -205,7 +210,7 @@ final class BrowserRulesPane: NSView, NSTableViewDataSource, NSTableViewDelegate
     }
     private var draft: BrowserSiteRule {
         BrowserSiteRule(kind: kind.indexOfSelectedItem == 0 ? .exact : .regex, pattern: pattern.stringValue,
-                        mode: mode.indexOfSelectedItem == 1 ? .english : .chinese)
+                        mode: mode.indexOfSelectedItem == 1 ? .english : .chinese, domainIDs: domains.selection)
     }
     private func save(_ updated: [BrowserSiteRule], select index: Int?) {
         do {
@@ -224,6 +229,7 @@ final class BrowserRulesPane: NSView, NSTableViewDataSource, NSTableViewDelegate
             refreshPlaceholder()
             mode.selectItem(at: input.mode == .chinese ? 0 : 1)
             pattern.stringValue = input.pattern
+            domains.selection = input.domainIDs
             status.stringValue = error.localizedDescription
         }
     }

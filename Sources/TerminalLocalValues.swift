@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import CryptoKit
 
 /// Bounded, read-only lookups for an opted-in local shell. Run off the input thread.
 /// The shell supplies no executable, arguments or paths to follow outside its cwd.
@@ -32,7 +33,37 @@ enum TerminalLocalValues {
         }
     }
 
+    // Only the current prompt retains this snapshot. A lookup still verifies
+    // peer cwd, mount, file identity and permissions before considering reuse.
+    struct Snapshot: Sendable {
+        fileprivate enum Key: Equatable, Sendable {
+            case directory(Bool, dev_t, ino_t, Int, Int, Int, Int)
+            case scripts(SHA256.Digest)
+        }
+        fileprivate let key: Key
+        fileprivate let created: TimeInterval
+        fileprivate let values: Values
+    }
+
     static func load(_ source: TerminalCompletionRules.Source, directory: String, pid: pid_t) -> Values {
+        var snapshot: Snapshot?
+        return load(source, directory: directory, pid: pid, snapshot: &snapshot)
+    }
+
+    static func load(_ source: TerminalCompletionRules.Source, directory: String, pid: pid_t,
+                     snapshot: inout Snapshot?) -> Values {
+        let previous = snapshot
+        snapshot = nil
+        func cached(_ key: Snapshot.Key, compute: () -> Values) -> Values {
+            let now = ProcessInfo.processInfo.systemUptime
+            if let previous, previous.key == key, now - previous.created < 0.8 {
+                snapshot = previous
+                return previous.values
+            }
+            let values = compute()
+            snapshot = Snapshot(key: key, created: now, values: values)
+            return values
+        }
         var info = proc_vnodepathinfo()
         let size = Int32(MemoryLayout.size(ofValue: info))
         guard pid > 0, directory.hasPrefix("/"), directory.utf8.count < MAXPATHLEN,
@@ -57,17 +88,23 @@ enum TerminalLocalValues {
         var remaining = itemLimit
         switch source {
         case .directories, .paths:
-            var names: [String] = []
-            entries(fd, remaining: &remaining) { name, isDirectory in
-                if isDirectory { names.append(name + "/") }
-                else if source == .paths { names.append(name) }
+            let modified = status.st_mtimespec, changed = status.st_ctimespec
+            return cached(.directory(source == .directories, device, status.st_ino, modified.tv_sec,
+                                     modified.tv_nsec, changed.tv_sec, changed.tv_nsec)) {
+                var names: [String] = []
+                entries(fd, remaining: &remaining) { name, isDirectory in
+                    if isDirectory { names.append(name + "/") }
+                    else if source == .paths { names.append(name) }
+                }
+                names.sort()
+                return source == .directories ? Values(directories: names) : Values(paths: names)
             }
-            names.sort()
-            return source == .directories ? Values(directories: names) : Values(paths: names)
         case .scripts:
-            guard let data = readFile("package.json", in: fd, device: status.st_dev),
-                  let manifest = try? JSONDecoder().decode(Manifest.self, from: data) else { return Values() }
-            return Values(scripts: Array(manifest.scripts.sorted().prefix(itemLimit)))
+            guard let data = readFile("package.json", in: fd, device: status.st_dev) else { return Values() }
+            return cached(.scripts(SHA256.hash(data: data))) {
+                guard let manifest = try? JSONDecoder().decode(Manifest.self, from: data) else { return Values() }
+                return Values(scripts: Array(manifest.scripts.sorted().prefix(itemLimit)))
+            }
         case .branches:
             return Values(branches: branches(in: fd, device: status.st_dev))
         }

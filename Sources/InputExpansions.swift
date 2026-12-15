@@ -9,6 +9,44 @@ struct ExpandedCandidate: Equatable {
 
 enum InputExpansions {
     private static let readingCache = Mutex<[String: String]>([:])
+    static func trimReadings() { readingCache.withLock { $0.removeAll() } }
+
+    // An explicit Shift-Space starts a command. Subsequent spaces are
+    // literal until Return commits it. Never run or inspect the command.
+    static let commands: Set<String> = [
+        "kubectl", "git", "docker", "helm", "ssh", "curl", "brew", "yarn", "npm", "pnpm",
+        "cargo", "swift", "python", "go", "ls", "cat", "cd", "grep", "rg", "sudo", "terraform"
+    ]
+    static let schemes: Set<String> = ["http", "https", "ssh", "ftp", "ftps", "sftp", "file", "ws", "wss"]
+
+    /// Delimiters accepted by the composing host are unambiguous once typed.
+    /// A single decimal point or an arithmetic slash still belongs to V mode.
+    static func isTechnicalToken(_ input: String, completePinyin: (Substring) -> Bool) -> Bool {
+        let bytes = input.utf8
+        if isVModeInput(input) {
+            guard input.dropFirst().first?.isNumber == true else { return false }
+            let version = input.dropFirst().prefix { $0.isNumber || $0 == "." }
+            let parts = version.split(separator: ".", omittingEmptySubsequences: false)
+            return parts.count >= 3 && !parts[1].isEmpty
+        }
+        if bytes.contains(where: { byte in
+            switch byte {
+            case 32, 36, 43, 46, 47, 58, 64, 95, 126: return true
+            default: return false
+            }
+        }) {
+            return true
+        }
+        guard let upper = bytes.firstIndex(where: { (65...90).contains($0) }) else { return false }
+        // API, SQL, URL and explicitly capitalized protocol versions.
+        if upper == input.startIndex {
+            return bytes.count >= 2 && bytes.allSatisfy { (65...90).contains($0) || (48...57).contains($0) }
+        }
+        // userID, projectName. Keep the ordinary mixed conversion when the
+        // preceding letters already form pinyin, e.g. chakanHTTPzhuangtaima.
+        let head = input[..<upper]
+        return head.utf8.count >= 2 && !completePinyin(head)
+    }
 
     /// Returns a tone-marked Mandarin pinyin reading for a single CJK character (e.g. "森" -> "sēn").
     static func pinyinReading(for text: String) -> String? {
@@ -20,7 +58,10 @@ enum InputExpansions {
         let latin = text.applyingTransform(.mandarinToLatin, reverse: false)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let valid = !latin.isEmpty && latin != text && !latin.unicodeScalars.contains(where: { $0.properties.isIdeographic })
-        readingCache.withLock { $0[text] = valid ? latin : "" }
+        readingCache.withLock {
+            if $0.count >= 4096 { $0.removeAll(keepingCapacity: true) }
+            $0[text] = valid ? latin : ""
+        }
         return valid ? latin : nil
     }
 
@@ -120,6 +161,7 @@ enum InputExpansions {
                                   negative: normalized.negative), annotation: "千分位")
             }
             add(expr, annotation: "数字")
+            if expr.contains(".") { add(input, annotation: "版本号") }
             return results
         }
 

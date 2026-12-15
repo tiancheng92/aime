@@ -108,10 +108,11 @@ enum TerminalFocus: Equatable {
     // Only for a self-drawn host whose AX focus is the window. nil means that IMK
     // couldn't identify the control, e.g. during a click or an active composition.
     static func probeGrid(_ client: IMKTextInput, cells: Set<TerminalCell>,
-                          allowUnconfirmedPTY: Bool = false) -> Bool? {
+                          allowUnconfirmedPTY: Bool = false,
+                          marked: (() -> NSRange)? = nil, selected: (() -> NSRange)? = nil) -> Bool? {
         guard !IsSecureEventInputEnabled() else { return nil }
         return matchesGrid(cells, allowUnconfirmedPTY: allowUnconfirmedPTY,
-                           marked: client.markedRange(), selection: client.selectedRange(), caret: { index in
+                           marked: marked?() ?? client.markedRange(), selection: selected?() ?? client.selectedRange(), caret: { index in
             var rect = NSRect.zero
             _ = client.attributes(forCharacterIndex: index, lineHeightRectangle: &rect)
             return rect
@@ -196,6 +197,9 @@ struct TerminalCell: Hashable {
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &host, bytes) == bytes,
               host.pbi_uid == getuid() else { return [] }
         var cells = Set<TerminalCell>()
+        // A shell and its foreground job can use the same PTY. Resolve each
+        // device once in this scan. No geometry survives a resize or a new scan.
+        var devices = Set<UInt32>()
         let direct = children(pid)
         var remaining = 64
         for parent in [pid] + direct {
@@ -208,6 +212,7 @@ struct TerminalCell: Hashable {
                 guard proc_pidinfo(child, PROC_PIDTBSDINFO, 0, &info, bytes) == bytes,
                       info.pbi_ppid == UInt32(parent), info.pbi_uid == getuid(),
                       info.e_tdev != host.e_tdev, info.e_tdev != UInt32.max, info.e_tdev != 0,
+                      devices.insert(info.e_tdev).inserted,
                       let cell = geometry(device: dev_t(bitPattern: info.e_tdev)) else { continue }
                 cells.insert(cell)
             }

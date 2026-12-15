@@ -80,6 +80,44 @@ final class ZhiyiDecoder: @unchecked Sendable {
     private static let firstTokenGroups = 3
     private static let vocab = 32_000
 
+    // The offline actor usually runs one search at a time. Retain a single
+    // pair of KV tensors (1.875 MiB), even if direct callers overlap.
+    private static let scratch = InferenceScratch<StepInput>(capacity: 1)
+    static func releaseScratch() { scratch.clear() }
+
+    private final class StepInput {
+        let prev, position, mode, first, slots, mask, past, next: MLMultiArray
+        var writtenSteps = 0
+
+        init() throws {
+            prev = try MLMultiArray(zeros: [beam], .int32)
+            position = try MLMultiArray(zeros: [1], .int32)
+            mode = try MLMultiArray(zeros: [1], .int32)
+            first = try MLMultiArray(zeros: [1])
+            slots = try MLMultiArray(zeros: [beam, 384])
+            mask = try MLMultiArray(zeros: [1, 1, 1, ZhiyiDecoder.past + 1])
+            past = try MLMultiArray(zeros: [4, 2, beam, ZhiyiDecoder.past, 384])
+            next = try MLMultiArray(zeros: [4, 2, beam, ZhiyiDecoder.past, 384])
+        }
+
+        func reset() {
+            // Only committed prefixes can contain previous KV values. Clear
+            // both halves, including inactive beams after a short/cancelled run.
+            if writtenSteps > 0 {
+                let a = past.half, b = next.half
+                for row in 0..<(8 * beam) {
+                    let offset = row * ZhiyiDecoder.past * 384
+                    (a + offset).update(repeating: 0, count: writtenSteps * 384)
+                    (b + offset).update(repeating: 0, count: writtenSteps * 384)
+                }
+                writtenSteps = 0
+            }
+            prev.ints.update(repeating: 0, count: beam)
+            slots.half.update(repeating: 0, count: slots.count)
+            mask.half.update(repeating: -10000, count: ZhiyiDecoder.past)
+        }
+    }
+
     private struct Vocabulary: Decodable {
         let prefix: String
         let texts: [String]
@@ -104,6 +142,9 @@ final class ZhiyiDecoder: @unchecked Sendable {
     private let encoder: NeuralReranker
     private let memory: MLModel
     private let step: MLModel
+    // OfflineInput serializes app requests. Direct clients can also share this
+    // decoder, so serialize synchronous model calls without locking beam work.
+    private let predictionLock = NSLock()
     private let vocab: Vocabulary
     private let byInitial: [Character: [Int]]
     private let prefixIDs: [Int32]
@@ -173,17 +214,24 @@ final class ZhiyiDecoder: @unchecked Sendable {
         guard ids.count == units.count, chars.allSatisfy({ !$0.isEmpty }) else { return nil }
         // Precompute allowed token rows once per pointer, independent of beam history.
         let choices = chars.indices.map { i in
-            chars[i].flatMap { byInitial[$0] ?? [] }.filter { id in
-                let text = vocab.texts[id]
-                return i + text.count <= chars.count &&
-                    text.enumerated().allSatisfy { chars[i + $0.offset].contains($0.element) }
-            }.sorted()
+            var ids = [Int]()
+            for initial in chars[i] {
+                guard let candidates = byInitial[initial] else { continue }
+                for id in candidates {
+                    let text = vocab.texts[id]
+                    guard i + text.count <= chars.count,
+                          text.enumerated().allSatisfy({ chars[i + $0.offset].contains($0.element) }) else { continue }
+                    ids.append(id)
+                }
+            }
+            ids.sort()
+            return ids
         }
         guard let candidates = try? decode(context: context, units: ids, choices: choices, limit: Self.beam),
               let best = candidates.first, !Task.isCancelled else { return nil }
         guard candidates.count > 1 else { return best.text }
         // Upstream compose_lm: teacher-force the beam in one batch, with the unbiased LM start and no EOS.
-        let tokens = encoder.tokenizer.encodeCandidates(candidates.map(\.text))
+        let tokens = encoder.tokenizer.candidateSlices(candidates.map(\.text))
         guard tokens.count == candidates.count, tokens.allSatisfy({ !$0.isEmpty && $0.count <= Self.past + 1 }),
               let rescored = try? decode(context: context, forced: tokens, limit: candidates.count),
               rescored.count == candidates.count, !Task.isCancelled else { return Task.isCancelled ? nil : best.text }
@@ -244,7 +292,7 @@ final class ZhiyiDecoder: @unchecked Sendable {
     }
 
     private func decode(context: String, units: [Int32] = [], choices: [[Int]] = [],
-                        forced: [[Int32]] = [], marks: MarkLanguage? = nil, limit: Int) throws -> [Hypothesis] {
+                        forced: [ArraySlice<Int32>] = [], marks: MarkLanguage? = nil, limit: Int) throws -> [Hypothesis] {
         try Task.checkCancellation()
         let compose = !units.isEmpty
         let tokenizer = encoder.tokenizer
@@ -254,16 +302,21 @@ final class ZhiyiDecoder: @unchecked Sendable {
         guard prompt.isEmpty || !tokens.isEmpty else { return [] }
         if compose, tokens.count > 160 {
             tokens = prefixIDs + tokens.suffix(160 - prefixIDs.count)
-        } else if !compose {
+        } else if !compose, tokens.count > tokenizer.maxContextTokens {
             tokens = Array(tokens.suffix(tokenizer.maxContextTokens))
         }
-        var input = [tokenizer.bosID] + tokens + [tokenizer.eosID]
+        var input = [Int32]()
+        input.reserveCapacity(tokens.count + 2 + (compose ? units.count + 1 : 0))
+        input.append(tokenizer.bosID)
+        input.append(contentsOf: tokens)
+        input.append(tokenizer.eosID)
         let prefix = input.count
-        var uids = [Int32](repeating: 0, count: prefix)
         if compose {
-            input += Array(repeating: tokenizer.maskID, count: units.count) + [tokenizer.eosID]
-            uids += units + [0]
+            input.append(contentsOf: repeatElement(tokenizer.maskID, count: units.count))
+            input.append(tokenizer.eosID)
         }
+        var uids = [Int32](repeating: 0, count: input.count)
+        for (i, unit) in units.enumerated() { uids[prefix + i] = unit }
         guard let encoded = encoder.encode(inputIDs: input, unitIDs: uids, prefixLen: prefix),
               let hidden = encoded.featureValue(for: "hidden")?.multiArrayValue,
               hidden.dataType == .float16, hidden.count % 256 == 0, hidden.count / 256 >= input.count else { return [] }
@@ -272,7 +325,9 @@ final class ZhiyiDecoder: @unchecked Sendable {
         let destination = UnsafeMutableBufferPointer(start: extra.half, count: extra.count)
         guard encoder.ngram.writeExtra(input, prefix: prefix, to: destination) else { return [] }
         try Task.checkCancellation()
-        let encodedMemory = try memory.prediction(from: MLDictionaryFeatureProvider(dictionary: ["hidden": hidden, "extra": extra]))
+        let encodedMemory = try prediction(memory, from: MLDictionaryFeatureProvider(dictionary: [
+            "hidden": hidden, "extra": extra
+        ]))
         guard let cross = encodedMemory.featureValue(for: "cross")?.multiArrayValue,
               let slotStates = encodedMemory.featureValue(for: "slots")?.multiArrayValue,
               slotStates.dataType == .float16, slotStates.shape.map(\.intValue) == [1, length, 384],
@@ -292,26 +347,39 @@ final class ZhiyiDecoder: @unchecked Sendable {
         return results
     }
 
+    private func prediction(_ model: MLModel, from feed: MLFeatureProvider) throws -> MLFeatureProvider {
+        // Drain Core ML's autoreleased temporaries before the next step,
+        // including in long, segmented input.
+        try autoreleasepool {
+            try predictionLock.withLock {
+                try Task.checkCancellation()
+                return try model.prediction(from: feed)
+            }
+        }
+    }
+
     private struct DecoderState {
         let cross, mask, slots: MLMultiArray
         let prefix: Int
     }
 
     private func search(_ state: DecoderState, units: [Int32] = [], choices: [[Int]] = [],
-                        forced: [[Int32]] = [], marks: MarkLanguage? = nil, limit: Int) throws -> [Hypothesis] {
+                        forced: [ArraySlice<Int32>] = [], marks: MarkLanguage? = nil, limit: Int) throws -> [Hypothesis] {
         try Task.checkCancellation()
         let compose = !units.isEmpty
         let lm = !forced.isEmpty
         let width = Self.beam
-        let prev = try MLMultiArray(zeros: [width], .int32)
-        let position = try MLMultiArray(zeros: [1], .int32)
-        let mode = try MLMultiArray(zeros: [1], .int32)
-        let first = try MLMultiArray(zeros: [1])
-        let slots = try MLMultiArray(zeros: [width, 384])
-        let pastMask = try MLMultiArray(zeros: [1, 1, 1, Self.past + 1])
-        for i in 0..<Self.past { pastMask.half[i] = -10000 }
-        var past = try MLMultiArray(zeros: [4, 2, width, Self.past, 384])
-        var scratch = try MLMultiArray(zeros: [4, 2, width, Self.past, 384])
+        let lease = Self.scratch.take(width)
+        let input = try lease.buffer ?? StepInput()
+        defer { Self.scratch.recycle(input, shape: width, generation: lease.generation) }
+        input.reset()
+        let prev = input.prev, position = input.position, mode = input.mode, first = input.first
+        let slots = input.slots, pastMask = input.mask
+        var past = input.past, scratch = input.next
+        // The cross-attention inputs are request-local. Reuse each provider
+        // only within this search, alternating with the two KV buffers.
+        var feeds = [MLDictionaryFeatureProvider?](repeating: nil, count: 2)
+        let slotStride = state.slots.strides[1].intValue
         var beams = [Hypothesis](repeating: Hypothesis(), count: lm ? forced.count : 1)
         var done = [String: Float]()
         let last = marks != nil ? 1 : lm ? (forced.map(\.count).max() ?? 1) - 1 : (compose ? Self.past : 6)
@@ -335,6 +403,7 @@ final class ZhiyiDecoder: @unchecked Sendable {
                     }
                 }
             }
+            input.writtenSteps = max(input.writtenSteps, t + 1)
             swap(&past, &scratch)
             pastMask.half[t] = 0
         }
@@ -364,15 +433,18 @@ final class ZhiyiDecoder: @unchecked Sendable {
             for (j, beam) in beams.enumerated() {
                 prev.ints[j] = beam.previous
                 if compose {
-                    let offset = (state.prefix + beam.text.count) * state.slots.strides[1].intValue
+                    let offset = (state.prefix + beam.text.count) * slotStride
                     (slots.half + j * 384).update(from: state.slots.half + offset, count: 384)
                 }
             }
-            let feed = try MLDictionaryFeatureProvider(dictionary: [
-                "prev": prev, "position": position, "mode": mode, "first": first, "slots": slots,
-                "past": past, "past_mask": pastMask, "cross": state.cross, "cross_mask": state.mask
-            ])
-            let result = try step.prediction(from: feed)
+            let feedIndex = past === input.past ? 0 : 1
+            if feeds[feedIndex] == nil {
+                feeds[feedIndex] = try MLDictionaryFeatureProvider(dictionary: [
+                    "prev": prev, "position": position, "mode": mode, "first": first, "slots": slots,
+                    "past": past, "past_mask": pastMask, "cross": state.cross, "cross_mask": state.mask
+                ])
+            }
+            let result = try prediction(step, from: feeds[feedIndex]!)
             try Task.checkCancellation()
             guard let logp = result.featureValue(for: "logp")?.multiArrayValue,
                   let present = result.featureValue(for: "present")?.multiArrayValue,
@@ -382,6 +454,7 @@ final class ZhiyiDecoder: @unchecked Sendable {
                   present.strides.last?.intValue == 1 else { return [] }
             let keep = t == 0 ? width * groups : width
             var next = [Hypothesis]()
+            next.reserveCapacity(keep)
             let stride = logp.strides[0].intValue
             if lm {
                 for (j, beam) in beams.enumerated() {
@@ -389,7 +462,7 @@ final class ZhiyiDecoder: @unchecked Sendable {
                     var b = beam
                     b.parent = j
                     if t < forced[j].count {
-                        b.previous = forced[j][t]
+                        b.previous = forced[j][forced[j].startIndex + t]
                         guard (0..<Self.vocab).contains(Int(b.previous)) else { return [] }
                         b.score += Float(scores[Int(b.previous)])
                         guard b.score.isFinite else { return [] }
@@ -439,14 +512,14 @@ final class ZhiyiDecoder: @unchecked Sendable {
                     firstTokens = next
                     firstPresent = present
                 }
-                beams = Array(next.prefix(width))
+                beams = next.count <= width ? next : Array(next.prefix(width))
                 if beams.isEmpty || worseThanFinished(beams[0].score) || t >= Self.past {
                     // This group is finished. Start the next group of first tokens from the shared first step.
                     group += 1
                     guard let firstPresent, group * width < firstTokens.count else { break }
                     beams = Array(firstTokens[(group * width)..<min(firstTokens.count, (group + 1) * width)])
                     guard !worseThanFinished(beams[0].score) else { break }
-                    for i in 0..<Self.past { pastMask.half[i] = -10000 }
+                    pastMask.half.update(repeating: -10000, count: Self.past)
                     commit(0, beams, firstPresent)
                     t = 1
                     continue
@@ -458,7 +531,7 @@ final class ZhiyiDecoder: @unchecked Sendable {
         }
         var ranked = done.map { Hypothesis(text: $0.key, score: $0.value) }
         ranked.sort { $0.score == $1.score ? $0.text < $1.text : $0.score > $1.score }
-        return Array(ranked.prefix(limit))
+        return ranked.count <= limit ? ranked : Array(ranked.prefix(limit))
     }
 }
 

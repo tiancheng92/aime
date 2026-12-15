@@ -55,7 +55,10 @@ if suite in ("spelling", "shuangpin", "tokenizer", "ngram", "hints", "rerank", "
 
 for iteration in range(rounds):
     if suite == "personal":
-        for size in ("0", "1000", "10000", "50001", "100000"):
+        sizes = ["0", "1000", "10000", "50001", "100000"]
+        if os.getenv("AIME_LARGE_PERSONAL") == "1":
+            sizes.append("500000")
+        for size in sizes:
             measure("probe", size, scene=size)
     elif suite == "shuangpin":
         for layout in ("flypy", "mspy", "sogou"):

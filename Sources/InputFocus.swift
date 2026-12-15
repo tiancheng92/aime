@@ -75,6 +75,29 @@ final class InputFocus {
     private var reading = false
     private var cached = InputFocusSnapshot()
     private var lastRead: TimeInterval = 0
+    private var lastActivity: TimeInterval = 0
+
+    // Keep a headroom for AX below the one-second freshness limit. Web
+    // navigation and unconfirmed terminals keep their usual sampling rate.
+    nonisolated static func pollInterval(idle: TimeInterval, browser: Bool, confirmed: Bool) -> TimeInterval {
+        idle >= 5 && !browser && confirmed ? 0.72 : 0.45
+    }
+
+    private func schedulePoll() {
+        timer?.invalidate()
+        guard pid != nil else { return }
+        let delay = Self.pollInterval(idle: ProcessInfo.processInfo.systemUptime - lastActivity,
+                                      browser: request.browser, confirmed: cached.terminal != .unknown)
+        let poll = Timer(fire: Date(timeIntervalSinceNow: delay), interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.sample()
+                self?.schedulePoll()
+            }
+        }
+        poll.tolerance = 0.055
+        RunLoop.main.add(poll, forMode: .common)
+        timer = poll
+    }
     private var mouseMonitor: Any?
     private var shellBoundary: TimeInterval = 0
 
@@ -126,15 +149,17 @@ final class InputFocus {
             hostID = bundleID
             self.request = request
             shellBoundary = ProcessInfo.processInfo.systemUptime
-            let poll = Timer(timeInterval: 0.45, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.sample() }
+            lastActivity = shellBoundary
+            schedulePoll()
+            sample()
+        } else {
+            let now = ProcessInfo.processInfo.systemUptime
+            let waking = now - lastActivity >= 5
+            lastActivity = now
+            if refresh || waking {
+                sample()
+                if waking { schedulePoll() }
             }
-            poll.tolerance = 0.07
-            RunLoop.main.add(poll, forMode: .common)
-            timer = poll
-            sample()
-        } else if refresh {
-            sample()
         }
         // Discard stale results if an application stops responding.
         guard ProcessInfo.processInfo.systemUptime - lastRead < 1 else { return InputFocusSnapshot() }
@@ -186,6 +211,7 @@ final class InputFocus {
 
     fileprivate func observedChange(_ source: AXObserver, focusChanged: Bool) {
         guard source === observer else { return }
+        lastActivity = ProcessInfo.processInfo.systemUptime
         if focusChanged {
             if request.terminal { onTerminalFocusLost?() }
             cached.terminal = .unknown

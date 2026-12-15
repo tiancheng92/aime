@@ -44,6 +44,7 @@ check() {
     local compile_flags=("${AIME_CORE_FLAGS[@]}")
     shift
     if [[ "$name" == PinyinEngineCheck ]]; then compile_flags+=(-D AIME_CORE_CHECK -D AIME_HINTS_AUDIT -D AIME_RERANK_AUDIT); fi
+    if [[ "$name" == TrialCheck && "${AIME_CANDIDATE_AUDIT:-0}" == 1 ]]; then compile_flags+=(-D AIME_CANDIDATE_AUDIT); fi
     xcrun swiftc "${compile_flags[@]}" "${flags[@]}" "$@" "Tests/$name.swift" -o "$checks/$name"
     # MCPCheck launches dist/AIME.app relative to its working directory.
     # The shell integration fixtures resolve Tests/ from the repository root.
@@ -63,6 +64,12 @@ check AICheck Sources/AISettings.swift Sources/AIActions.swift Sources/AIService
 speech=(Sources/AISettings.swift Sources/AIHTTP.swift Sources/CloudASR.swift Sources/UsageStatistics.swift)
 check CloudASRCheck "${speech[@]}"
 check DictationCheck "${speech[@]}" Sources/DictationSession.swift Sources/ModernTranscription.swift Sources/DictationText.swift
+if [[ "${AIME_CANDIDATE_AUDIT:-0}" == 1 ]]; then
+    mkdir -p "$checks/Performance"
+    check Performance/ContextReuse -O Sources/NeuralReranker.swift
+    check Performance/DomainSwitch -O "${conversion[@]}"
+    check Performance/ResourceUsage -O Tests/CoreParity/PersonalCorpus.swift Sources/UsageStatistics.swift "${conversion[@]}"
+fi
 check PredictionWeightsCheck -O Sources/NeuralReranker.swift Sources/ZhiyiDecoder.swift Sources/OfflineInput.swift
 check ZhiyiDecoderCheck -O -D AIME_TOKENIZER_AUDIT -D AIME_NGRAM_AUDIT -D AIME_BEAM_AUDIT Tests/CoreParity/BeamCases.swift Tests/CoreParity/TokenizerCases.swift Tests/CoreParity/NGramCases.swift Sources/NeuralReranker.swift Sources/ZhiyiDecoder.swift Sources/OfflineInput.swift
 check CompiledLexiconsCheck -O Sources/FuzzySchema.swift "${conversion[@]}"

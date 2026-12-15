@@ -207,6 +207,16 @@ enum DictationCheck {
                                       },
                                       useModern: { false },
                                       transcribe: mock.transcribe)
+        online.localOnly = { true }
+        online.start(receive)
+        microphone?(true)
+        flushCallbacks()
+        precondition(localAuth.count == 1 && recordingEvents == nil && mock.uploads.isEmpty,
+                     "临时隐私模式必须绕过云录音与上传，直接申请本机语音识别")
+        localAuth.removeFirst()(false)
+        flushCallbacks()
+        precondition(recordingEvents == nil && mock.uploads.isEmpty)
+        online.localOnly = { false }
         events = []
         online.start(receive)
         microphone?(false)

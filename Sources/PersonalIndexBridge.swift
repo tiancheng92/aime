@@ -26,20 +26,23 @@ enum PersonalIndexAudit {
 
 /// Immutable Rust-owned storage. All output is copied and bounds-checked before use.
 final class NativePersonalIndex: @unchecked Sendable {
-    private let handle: UnsafeMutableRawPointer
+    fileprivate let handle: UnsafeMutableRawPointer
     private let count: Int
 
     let mask: Int
 
-    init?(entries: [Entry]) {
+    convenience init?(entries: [Entry]) {
+        self.init(codes: entries.lazy.map(\.word.code))
+    }
+
+    fileprivate init?<Codes: Collection>(codes: Codes) where Codes.Element == String {
         mask = 0
-        guard aime_core_abi_version() == 1, entries.count <= Int32.max else { return nil }
+        guard aime_core_abi_version() == 1, codes.count <= Int32.max else { return nil }
         var bytes = [UInt8]()
         var offsets: [UInt32] = [0]
-        offsets.reserveCapacity(entries.count + 1)
-        bytes.reserveCapacity(entries.count * 10)
-        for entry in entries {
-            let code = entry.word.code
+        offsets.reserveCapacity(codes.count + 1)
+        bytes.reserveCapacity(codes.count * 10)
+        for code in codes {
             guard !code.isEmpty, code.utf8.count <= Int(UInt32.max) - bytes.count else { return nil }
             bytes.append(contentsOf: code.utf8)
             offsets.append(UInt32(bytes.count))
@@ -50,7 +53,7 @@ final class NativePersonalIndex: @unchecked Sendable {
             }
         }
         guard let result else { return nil }
-        count = entries.count
+        count = codes.count
         handle = result
     }
 
@@ -68,14 +71,16 @@ final class NativePersonalIndex: @unchecked Sendable {
 
     struct Tail {
         let start: Int
-        let word: PinyinWord
+        let entry: Entry
+        let group: Int
+        var word: PinyinWord { entry.word }
         let leads: Bool
     }
 
     /// Full pinyin uses implicit suffix starts. Shuangpin decodes once, with
     /// offsets into that spelling parallel to the eligible raw key positions.
     func tails(spelling: [UInt8], offsets: [UInt32], complete: Bool, fuzzy: NativePersonalIndex?,
-               slots: [Entry], rerank: Bool) -> [Tail]? {
+               slots: [Entry], changes: PinyinLexicon.PersonalWordIndex.Changes, rerank: Bool) -> [Tail]? {
         guard slots.count == count, !spelling.isEmpty, spelling.count <= Int32.max else { return nil }
         let starts = offsets.isEmpty ? max(0, spelling.count - 2) : offsets.count
         var result = [Tail]()
@@ -89,21 +94,22 @@ final class NativePersonalIndex: @unchecked Sendable {
                 rows.sort { a, b in
                     if a.start != b.start { return a.start < b.start }
                     if a.group != b.group { return a.group < b.group }
-                    return slots[Int(a.id)].precedes(slots[Int(b.id)])
+                    return changes.ranked(slots[Int(a.id)]).precedes(changes.ranked(slots[Int(b.id)]))
                 }
             }
             var i = 0
             while i < rows.count {
                 let start = Int(rows[i].start)
-                var exact = [PinyinWord]()
+                var exact = [(entry: Entry, group: Int)]()
                 var more = [(entry: Entry, missing: Int)]()
                 var seen = Set<String>()
                 while i < rows.count, rows[i].start == start {
-                    let row = rows[i], entry = slots[Int(row.id)]
+                    let row = rows[i]
                     i += 1
+                    guard let entry = changes.current(slots[Int(row.id)]) else { continue }
                     if row.group < 2 {
-                        if exact.count < 2, !exact.contains(where: { $0.text == entry.word.text }) {
-                            exact.append(entry.word)
+                        if exact.count < 2, !exact.contains(where: { $0.entry.word.text == entry.word.text }) {
+                            exact.append((entry, Int(row.group)))
                         }
                     } else if entry.word.text.count >= 2, seen.insert(entry.word.text).inserted {
                         // The caller only needs the two most frequent completions.
@@ -116,14 +122,14 @@ final class NativePersonalIndex: @unchecked Sendable {
                     }
                 }
                 let before = result.count
-                for word in exact where word.text.count >= 2 {
-                    result.append(Tail(start: start, word: word, leads: word.text.count >= 3))
+                for (entry, group) in exact where entry.word.text.count >= 2 {
+                    result.append(Tail(start: start, entry: entry, group: group, leads: entry.word.text.count >= 3))
                 }
                 let length = spelling.count - (offsets.isEmpty ? start : Int(offsets[start]))
                 for (entry, missing) in more {
                     let near = missing <= 4 && length >= 2 * missing
                     let leads = near && (start == 0 || entry.word.text.count >= 3)
-                    result.append(Tail(start: start, word: entry.word, leads: leads))
+                    result.append(Tail(start: start, entry: entry, group: 2, leads: leads))
                 }
                 if result.count > before {
                     matchedStarts += 1
@@ -177,6 +183,57 @@ final class NativePersonalIndex: @unchecked Sendable {
                       large.allSatisfy({ $0 < count }) else { return nil }
                 return large.map { slots[Int($0)] }
             }
+        }
+    }
+}
+
+/// Separate written names from their spoken readings (e.g. K8s / k ba s).
+/// Keep original case on the host and pass only normalized keys to Rust.
+struct NativeLatinNames {
+    private let names: [String]
+    private let index: NativePersonalIndex
+
+    init?<Terms: Sequence>(_ terms: Terms) where Terms.Element == String {
+        var names = [String](), seen = Set<String>()
+        for term in terms where term.utf8.contains(where: { (65...90).contains($0) || (97...122).contains($0) }) {
+            for run in term.split(whereSeparator: { !$0.isASCII || !($0.isLetter || $0.isNumber) })
+                where (3...32).contains(run.utf8.count) && run.first?.isLetter == true {
+                if seen.insert(run.lowercased()).inserted { names.append(String(run)) }
+            }
+        }
+        guard !names.isEmpty, let index = NativePersonalIndex(codes: names.lazy.map { $0.lowercased() }) else { return nil }
+        self.names = names
+        self.index = index
+    }
+
+    static func query(_ input: String, syllables: NativeSyllableIndex, personal: Self?, domains: Self?,
+                      digit: Bool = false) -> (names: [PinyinMixedMatch], acceptsDigit: Bool) {
+        guard personal != nil || domains != nil, (3...192).contains(input.utf8.count),
+              input.utf8.allSatisfy({ $0 < 128 }) else { return ([], false) }
+        let bytes = Array(input.lowercased().utf8)
+        return withUnsafeTemporaryAllocation(of: AimeLatinHit.self, capacity: digit ? 0 : bytes.count / 3) { hits in
+            let count = withExtendedLifetime((personal, domains)) {
+                syllables.withHandle {
+                    aime_latin_matches($0, personal?.index.handle, domains?.index.handle, bytes, bytes.count,
+                                       digit ? 1 : 0, hits.baseAddress, hits.count)
+                }
+            }
+            if digit { return ([], count == 1) }
+            guard count > 0, count <= hits.count else { return ([], false) }
+            var matches = [PinyinMixedMatch]()
+            for hit in hits.prefix(Int(count)) {
+                guard hit.start < hit.end, hit.end <= bytes.count, hit.domain <= 1,
+                      let names = (hit.domain == 0 ? personal : domains)?.names,
+                      names.indices.contains(Int(hit.id)) else { return ([], false) }
+                let start = input.utf8.index(input.startIndex, offsetBy: Int(hit.start))
+                let end = input.utf8.index(input.startIndex, offsetBy: Int(hit.end))
+                let typed = input[start..<end]
+                let name = names[Int(hit.id)]
+                guard typed.lowercased() == name.lowercased() else { return ([], false) }
+                let text = typed.contains(where: \.isUppercase) ? String(typed) : name
+                matches.append(PinyinMixedMatch(range: start..<end, text: text))
+            }
+            return (matches, false)
         }
     }
 }

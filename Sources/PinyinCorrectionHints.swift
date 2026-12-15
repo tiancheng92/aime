@@ -51,6 +51,15 @@ final class PinyinCorrectionHints {
         self.databaseURL = databaseURL
     }
 
+    func trimCaches(critical: Bool) {
+        wordCache.removeAll()
+        cuoyinCache.removeAll()
+        if critical {
+            charCache.removeAll()
+            if let db { sqlite3_db_release_memory(db) }
+        }
+    }
+
     deinit {
         sqlite3_finalize(charStmt)
         sqlite3_finalize(wordStmt)
@@ -292,6 +301,8 @@ final class PinyinCorrectionHints {
             db = nil
             return false
         }
+        // Older bundles and individual learning queries use this read-only table.
+        sqlite3_exec(db, "PRAGMA mmap_size=16777216", nil, nil, nil)
         _ = sqlite3_prepare_v2(db, "SELECT code, toned, weight FROM char_readings WHERE ch = ? ORDER BY weight DESC", -1, &charStmt, nil)
         _ = sqlite3_prepare_v2(db, "SELECT code, toned, weight FROM word_readings WHERE term = ? ORDER BY weight DESC", -1, &wordStmt, nil)
         _ = sqlite3_prepare_v2(db, "SELECT wrong_code, toned FROM cuoyin_hints WHERE term = ?", -1, &cuoyinStmt, nil)

@@ -128,6 +128,15 @@ struct UnlockSelection {
     private var lastDesktopSource: String?
     private enum Phase { case desktop, locked, returning, selecting }
     private var phase = Phase.desktop
+    private var lastResult = "等待锁屏"
+    var recoveryStatus: String {
+        switch phase {
+        case .desktop: lastResult
+        case .locked: "已锁屏"
+        case .returning: attempts == 0 ? "等待桌面就绪" : "等待重试"
+        case .selecting: "正在恢复（第 \(attempts) 次）"
+        }
+    }
     private var unlockedAt: TimeInterval = 0
     private var attempts = 0
     private(set) var requestID = 0
@@ -145,7 +154,11 @@ struct UnlockSelection {
     mutating func unlock(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         // A repeated notification must not extend the wait or restart a request.
         guard phase == .locked else { return false }
-        guard lastDesktopSource == modeID else { phase = .desktop; return false }
+        guard lastDesktopSource == modeID else {
+            phase = .desktop
+            lastResult = "锁屏前未确认使用 AIME，已跳过"
+            return false
+        }
         unlockedAt = now
         attempts = 0
         phase = .returning
@@ -153,7 +166,11 @@ struct UnlockSelection {
     }
 
     mutating func expire() {
-        if restoring { phase = .desktop; lastDesktopSource = nil }
+        if restoring {
+            phase = .desktop
+            lastDesktopSource = nil
+            lastResult = "恢复条件已改变，已停止"
+        }
     }
 
     func canContinue(at now: TimeInterval, lastInputAt: TimeInterval) -> Bool {
@@ -174,10 +191,12 @@ struct UnlockSelection {
         if restored {
             phase = .desktop
             lastDesktopSource = modeID
+            lastResult = "已恢复 AIME"
         } else if attempts < 3 {
             phase = .returning
         } else {
             expire()
+            lastResult = "已尝试 \(attempts) 次，未能恢复"
         }
     }
 
@@ -209,6 +228,7 @@ struct UnlockSelection {
                 return true
             }
         }
+        if restoring { lastResult = source == modeID ? "已选中 AIME" : "输入源已改变，已停止" }
         phase = .desktop
         lastDesktopSource = source
         return false
@@ -217,6 +237,8 @@ struct UnlockSelection {
 
 @MainActor
 final class UnlockInputSourceMonitor: NSObject {
+    private static weak var current: UnlockInputSourceMonitor?
+    static var recoveryStatus: String { current?.state.recoveryStatus ?? "未启用" }
     private var state: UnlockSelection
     private var retry: Timer?
     private let lastInputAt: @MainActor () -> TimeInterval
@@ -227,6 +249,7 @@ final class UnlockInputSourceMonitor: NSObject {
         state = UnlockSelection(modeID: mode)
         self.lastInputAt = lastInputAt
         super.init()
+        Self.current = self
         for (name, action) in [("com.apple.screenIsLocked", #selector(locked)),
                                ("com.apple.screenIsUnlocked", #selector(unlocked)),
                                (kTISNotifySelectedKeyboardInputSourceChanged as String, #selector(sourceChanged))] {

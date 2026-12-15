@@ -200,6 +200,7 @@ impl Composition {
             5 | 6 => self.navigate(operation == 5, None),
             7 | 8 => self.navigate(operation == 7, Some(position)),
             9 if !text.is_empty() => self.choose(text, suffix),
+            10 if !self.spelling().is_empty() && self.head == 0 => self.insert_key(b' '),
             _ => return None,
         })
     }

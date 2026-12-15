@@ -83,6 +83,18 @@ enum CandidateMotion {
 
     static var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
+    enum StripStyle {
+        case baseline, readable
+        #if AIME_CANDIDATE_AUDIT
+        case textFirst
+        #endif
+    }
+    #if AIME_CANDIDATE_AUDIT
+    static var stripStyle: StripStyle = .readable
+    #else
+    static let stripStyle: StripStyle = .readable
+    #endif
+
     /// The native window contains both endpoints. Animate the visible rectangle
     /// inside it so the rim and rows travel on the same compositor frame.
     final class GridChange {
@@ -152,16 +164,24 @@ enum CandidateMotion {
         let time: CFTimeInterval
         let duration: CFTimeInterval
         let slope: CGFloat
+        private(set) var quickReveal = false
 
-        init(from start: CGFloat, to end: CGFloat, at time: CFTimeInterval, velocity: CGFloat) {
+        init(from start: CGFloat, to end: CGFloat, at time: CFTimeInterval, velocity: CGFloat,
+             quickReveal: Bool = false) {
             self.start = start
             self.end = end
             self.time = time
             let delta = end - start
-            duration = min(0.215, (delta > 0 ? 0.125 : 0.105) + sqrt(abs(delta)) * 0.006)
+            self.quickReveal = quickReveal
+            // Uncover new glyphs early. The cap, slots and glass still travel on
+            // the same curve, including when only the inner columns grow.
+            duration = quickReveal ? min(0.11, 0.065 + sqrt(abs(delta)) * 0.003)
+                                   : min(0.215, (delta > 0 ? 0.125 : 0.105) + sqrt(abs(delta)) * 0.006)
             // Preserve forward velocity. A reversal comes to rest at the current
             // width, and never travels past the new edge (including on backspace).
-            slope = delta == 0 ? 0 : (velocity == 0 ? 0.85 : min(3, max(0, velocity * duration / delta)))
+            let initial: CGFloat = quickReveal ? 2.35 : 0.85
+            slope = delta == 0 ? (quickReveal ? initial : 0)
+                               : (velocity == 0 ? initial : min(3, max(0, velocity * duration / delta)))
         }
 
         /// Small caret steps should settle faster than a change in card width.
@@ -253,11 +273,13 @@ enum CandidateMotion {
     /// Only the outer layer moves. Text never scales and the hit targets stay put.
     @discardableResult
     static func transition(_ layer: CALayer, entering: Bool, caretOffset: CGFloat,
-                           resume: (() -> Void)? = nil) -> TimeInterval {
+                           readable: Bool = false, resume: (() -> Void)? = nil) -> TimeInterval {
         let opening = entering && resume == nil
-        let current = layer.presentation()
-        let opacity = opening ? 0 : current?.opacity ?? layer.opacity
-        let offset = opening ? caretOffset : current?.transform.m42 ?? 0
+        let current = opening ? nil : layer.presentation()
+        // A fresh strip starts legible. A reversal always starts where the
+        // dismissal actually stopped, even below the usual starting opacity.
+        let opacity: Float = opening ? (readable ? 0.90 : 0) : current?.opacity ?? layer.opacity
+        let offset = opening ? caretOffset * (readable ? 0.12 : 1) : current?.transform.m42 ?? 0
         let duration: CFTimeInterval = entering ? 0.09 - Double(opacity) * 0.04 : 0.13
         if entering { resume?() }
         layer.removeAnimation(forKey: "pop-opacity")
@@ -321,13 +343,22 @@ final class CandidatePopoverView: NSVisualEffectView {
         }
     }
 
-    func appear(caretOffset: CGFloat, resume: (() -> Void)?) {
+    func appear(caretOffset: CGFloat, style: CandidateMotion.StripStyle = .baseline, resume: (() -> Void)?) {
         guard !CandidateMotion.reduceMotion, let layer else {
             resume?()
             setShadow(true)
             return
         }
-        let duration = CandidateMotion.transition(layer, entering: true, caretOffset: caretOffset, resume: resume)
+        #if AIME_CANDIDATE_AUDIT
+        depth.cancelSurfaceEntrance()
+        if style == .textFirst, resume == nil {
+            setShadow(false)
+            setShadow(true, after: depth.fadeBehindText())
+            return
+        }
+        #endif
+        let duration = CandidateMotion.transition(layer, entering: true, caretOffset: caretOffset,
+                                                  readable: style == .readable, resume: resume)
         setShadow(false)
         setShadow(true, after: duration)
     }
@@ -977,6 +1008,20 @@ private final class CandidateButton: NSButton {
         oldestStyle = 0
     }
 
+    static func trimStyles(critical: Bool) {
+        if critical { clearStyleCache(); return }
+        let keep = 128
+        guard styleOrder.count > keep else { return }
+        // Preserve the insertion ring's most recent titles, even after wrap.
+        let start = (oldestStyle + styleOrder.count - keep) % styleOrder.count
+        let keys = (0..<keep).map { styleOrder[(start + $0) % styleOrder.count] }
+        var retained = [StyleKey: Styled](minimumCapacity: keep)
+        for key in keys { retained[key] = styleCache[key] }
+        styleCache = retained
+        styleOrder = keys
+        oldestStyle = 0
+    }
+
     /// Evict one entry per miss. Clearing all 512 measured titles at once
     /// would release a thousand attributed strings on a single keystroke.
     private static func cache(_ style: Styled, for key: StyleKey) {
@@ -1019,7 +1064,7 @@ private final class CandidateButton: NSButton {
             layerContentsPlacement = .left
             clipsToBounds = true
             // Leave a little of the label's 9 pt padding inside the moving bevel.
-            let inset: CGFloat = 6
+            let inset: CGFloat = resize.quickReveal ? 3 : 6
             let start = revealing ? old.width : old.width - inset
             layer.add(resize.animation("bounds.size.width", from: max(1, start), to: frame.width - inset),
                       forKey: "slot-width")
@@ -1622,6 +1667,10 @@ private final class CandidateScroller: NSScroller {
 
 /// A non-activating panel keeps clicks on a candidate in the original editing session.
 final class CandidateWindow: NSPanel {
+    static func trimStyles(critical: Bool) {
+        CandidateButton.trimStyles(critical: critical)
+    }
+
     struct Correction {
         let text: String
         let shortcut: String
@@ -1689,6 +1738,9 @@ final class CandidateWindow: NSPanel {
     private var previewSize = [NSLayoutConstraint]()
     private var onPick: ((Int) -> Void)?
     private var onHover: ((Int) -> Void)?
+    private var onCandidateMenu: ((Int, String) -> NSMenu?)?
+    private var editableSentence: String?
+    private var onSentenceMenu: ((Int) -> NSMenu?)?
     private var pointerAtRefresh: NSPoint?
     private var movingPress: (button: NSButton, word: String?, rect: NSRect)?
     private var selectionTime: TimeInterval = 0
@@ -1715,6 +1767,13 @@ final class CandidateWindow: NSPanel {
         let visible: NSRect
     }
     private var page: Page?
+    private var gridWidths = [CGFloat]()
+    private var gridLeading: CGFloat = 0
+    private var gridButtonCount = 0
+    #if AIME_CANDIDATE_AUDIT
+    private(set) var reusedCells = 0
+    private(set) var reusedGridFrames = 0
+    #endif
     private var frameTarget: NSRect?
     /// Paint only the visible, unnumbered labels when Core Animation needs
     /// the outgoing rows. Never force a synchronous display of the NSScrollView.
@@ -1978,7 +2037,60 @@ final class CandidateWindow: NSPanel {
         return nil
     }
 
+    // A context click uses the same moving cell as a normal click. Never
+    // open a menu for the final position of a label still sliding into view.
+    func candidateMenu(at windowPoint: NSPoint) -> NSMenu? {
+        guard isPresenting, let onCandidateMenu else { return nil }
+        if let sentence = editableSentence, let onSentenceMenu, lastDetailStyle == .aiSuggestion,
+           let manager = preview.layoutManager, let container = preview.textContainer,
+           let range = preview.string.range(of: sentence, options: .backwards) {
+            let local = preview.convert(windowPoint, from: nil)
+            if preview.visibleRect.contains(local) {
+                let origin = preview.textContainerOrigin
+                let point = NSPoint(x: local.x - origin.x, y: local.y - origin.y)
+                let glyph = manager.glyphIndex(for: point, in: container)
+                guard glyph < manager.numberOfGlyphs,
+                      manager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container).contains(point)
+                else { return nil }
+                let index = manager.characterIndexForGlyph(at: glyph)
+                let span = NSRange(range, in: preview.string)
+                guard NSLocationInRange(index, span) else { return nil }
+                let start = String.Index(utf16Offset: index - span.location, in: sentence)
+                return onSentenceMenu(sentence.distance(from: sentence.startIndex, to: start))
+            }
+        }
+        let point = background.convert(windowPoint, from: nil)
+        if animatingBounds || gridChange != nil || cardHeld {
+            let clip = background.layer?.presentation()?.bounds ?? gridChange?.bounds(at: CACurrentMediaTime())
+            if let clip, !clip.contains(point) { return nil }
+        }
+        let hit = rowIsMoving ? movingButton(at: point)?.button : background.hitTest(point)
+        guard let button = hit as? CandidateButton, buttons.indices.contains(button.tag),
+              buttons[button.tag] === button, let word = button.toolTip else { return nil }
+        return onCandidateMenu(button.tag, word)
+    }
+
+    func menuItem(_ title: String, enabled: Bool = true, perform: @escaping () -> Void) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: #selector(performMenuItem(_:)), keyEquivalent: "")
+        item.target = self
+        item.isEnabled = enabled
+        item.representedObject = perform
+        return item
+    }
+
+    @objc private func performMenuItem(_ item: NSMenuItem) {
+        guard isPresenting, item.isEnabled else { return }
+        (item.representedObject as? () -> Void)?()
+    }
+
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .rightMouseDown || (event.type == .leftMouseDown && event.modifierFlags.contains(.control)),
+           onCandidateMenu != nil {
+            if let menu = candidateMenu(at: event.locationInWindow) {
+                NSMenu.popUpContextMenu(menu, with: event, for: background)
+            }
+            return
+        }
         if event.type == .leftMouseUp, let press = movingPress {
             movingPress = nil
             releasePress()
@@ -2121,17 +2233,6 @@ final class CandidateWindow: NSPanel {
         background.updateSelectionPill(at: target, expanded: isExpandedLayout, animated: animated, reflow: reflow)
     }
 
-    private func reusableButton(at slot: Int) -> CandidateButton {
-        if slot < buttonPool.count {
-            let button = buttonPool[slot]
-            button.clearHover()
-            return button
-        }
-        let button = makeCandidateButton()
-        buttonPool.append(button)
-        return button
-    }
-
     private func makeCandidateButton() -> CandidateButton {
         // A titled push button computes a bezel and fitting size we never use.
         let button = CandidateButton(frame: .zero)
@@ -2220,7 +2321,7 @@ final class CandidateWindow: NSPanel {
         switch style {
         case .aiSuggestion:
             let local = detail.hasPrefix("本机 AI   ")
-            let title = local ? "✦  本机 AI 整句建议" : "✦  整句建议"
+            let title = local ? "✦  本机 AI 整句建议 · 右键改词" : "✦  整句建议"
             let line = NSMutableAttributedString(string: title, attributes: SuggestionStyle.badge(CandidateTheme.current.accent))
             let prefix = local ? "本机 AI   " : "AI   "
             if detail.hasPrefix(prefix), detail.hasSuffix("]"),
@@ -2712,7 +2813,9 @@ final class CandidateWindow: NSPanel {
               suggestionPending: Bool = false, prediction: Bool = false,
               correction: Correction? = nil, expandedColumns: Int? = nil,
               selectedSlot: Int = 0, onHover: ((Int) -> Void)? = nil,
-              onToggleGrid: (() -> Void)? = nil, onPick: @escaping (Int) -> Void) {
+              onToggleGrid: (() -> Void)? = nil, onCandidateMenu: ((Int, String) -> NSMenu?)? = nil,
+              editableSentence: String? = nil, onSentenceMenu: ((Int) -> NSMenu?)? = nil,
+              onPick: @escaping (Int) -> Void) {
         if lastDetailStyle == .explanation, background.layer?.animation(forKey: "copy-fade") != nil {
             background.layer?.removeAnimation(forKey: "copy-fade")
             background.setShadow(true)
@@ -2727,6 +2830,9 @@ final class CandidateWindow: NSPanel {
         // renew the callbacks and pointer guard, even if no drawing is needed.
         self.onPick = onPick
         self.onHover = onHover
+        self.onCandidateMenu = onCandidateMenu
+        self.editableSentence = editableSentence
+        self.onSentenceMenu = onSentenceMenu
         onCorrection = correction?.accept
         self.selectedSlot = words.isEmpty || selectedSlot < 0 ? -1 : min(selectedSlot, words.count - 1)
         pointerAtRefresh = NSEvent.mouseLocation
@@ -2753,9 +2859,15 @@ final class CandidateWindow: NSPanel {
                    columns: expanded ? columnCount : nil, prediction: prediction, toggle: showToggle,
                    hover: onHover != nil, visible: visible)
             : nil
-        if wasPresenting, let next, previousCaret == anchor, previousSlot == self.selectedSlot,
+        if wasPresenting, let next, previousCaret == anchor,
+           (previousSlot == self.selectedSlot || (next.columns == nil && buttons.indices.contains(self.selectedSlot))),
            level == wantedLevel, lastDetailStyle == detailStyle, lastDetailText == detail, next == page {
             for button in buttons where button.isHovered { button.clearHover() }
+            if previousSlot != self.selectedSlot {
+                let destination = self.selectedSlot
+                self.selectedSlot = previousSlot
+                setSelectedSlot(destination)
+            }
             if !detailStyle.isDictation { background.depth.reset(animated: false) }
             background.depth.setProcessing(detailStyle == .aiSuggestion && suggestionPending,
                                            fade: detailStyle == .aiSuggestion && !suggestionPending)
@@ -2777,6 +2889,9 @@ final class CandidateWindow: NSPanel {
         let reopening = isDismissing && detailStyle == .plain && detail == nil && !wasDetail &&
             !prediction && page?.prediction == false && sameAnchor
         movingPress = nil
+        let priorPage = wasPresenting && wasExpanded == expanded && previousColumns == columnCount &&
+            lastDetailStyle == detailStyle && page?.visible == visible && page?.hover == next?.hover &&
+            page?.prediction == next?.prediction && page?.toggle == next?.toggle ? page : nil
         page = next
 
         let previousMotion = widthMotion?.sample(at: CACurrentMediaTime())
@@ -2799,8 +2914,10 @@ final class CandidateWindow: NSPanel {
             return frame
         }()
 
-        NSLayoutConstraint.deactivate(fullWidthConstraints)
-        fullWidthConstraints.removeAll(keepingCapacity: true)
+        if !fullWidthConstraints.isEmpty {
+            NSLayoutConstraint.deactivate(fullWidthConstraints)
+            fullWidthConstraints.removeAll(keepingCapacity: true)
+        }
 
         let reduceMotion = CandidateMotion.reduceMotion
         let sameWord = buttons.indices.contains(previousSlot) &&
@@ -2876,16 +2993,40 @@ final class CandidateWindow: NSPanel {
 
         let previousRow = wasPresenting && !wasExpanded && !expanded && lastDetailStyle == .plain && detailStyle == .plain
             ? buttons.map(\.frame) : []
-        buttons.removeAll(keepingCapacity: true)
-        for (slot, word) in words.enumerated() {
+        // Keep the button array in ordinal order. Shape the viewport first
+        // when opening a grid on a later page. All widths are still known
+        // before showing it, so scrolling never changes the column edges.
+        if buttons.count != words.count {
+            while buttonPool.count < words.count { buttonPool.append(makeCandidateButton()) }
+            buttons = Array(buttonPool.prefix(words.count))
+        }
+        let first = expanded ? max(self.selectedSlot, 0) / columnCount * columnCount : 0
+        let firstEnd = expanded ? min(words.count, first + columnCount * 7) : words.count
+        for index in 0..<words.count {
+            let slot = first > 0 && index < firstEnd ? (first + index) % firstEnd : index
+            let word = words[words.startIndex + slot]
             let column = expanded ? slot % columnCount : slot
             let label = shortcuts[column]
-            let button = reusableButton(at: slot)
+            let button = buttons[slot]
+            button.clearHover()
+            let numbered = !expanded || slot / columnCount == max(0, self.selectedSlot) / columnCount
+            let annotation = annotations.flatMap { $0.indices.contains(slot) ? $0[slot] : nil }
+            let symbol = symbols.flatMap { $0.indices.contains(slot) ? $0[slot] : nil }
+            if let priorPage, priorPage.words.indices.contains(slot), priorPage.words[slot] == word,
+               button.shortcut == label, button.showsShortcut == numbered, button.annotation == annotation,
+               button.symbolName == symbol, button.buttonStyle == .candidate, !isCard,
+               expanded || button.widthLimit.constant == maxWidth {
+                if button.isCurrent != (slot == self.selectedSlot) { button.isCurrent = slot == self.selectedSlot }
+                #if AIME_CANDIDATE_AUDIT
+                reusedCells += 1
+                #endif
+                continue
+            }
             if button.tag != slot { button.tag = slot }
             button.shortcut = label
             button.isGridCell = expanded
-            button.symbolName = symbols.flatMap { $0.indices.contains(slot) ? $0[slot] : nil }
-            button.annotation = annotations.flatMap { $0.indices.contains(slot) ? $0[slot] : nil }
+            button.symbolName = symbol
+            button.annotation = annotation
 
             if detailStyle == .actionMenu {
                 button.buttonStyle = .actionMenu
@@ -2901,7 +3042,7 @@ final class CandidateWindow: NSPanel {
                 button.usesSharedSelectionPill = true
             }
 
-            button.showsShortcut = !expanded || slot / columnCount == max(0, self.selectedSlot) / columnCount
+            button.showsShortcut = numbered
             button.style(word: word, fonts: candidateFonts)
             button.isCurrent = slot == self.selectedSlot && button.buttonStyle != .primaryAction && button.buttonStyle != .secondaryAction
             if onHover == nil {
@@ -2913,7 +3054,6 @@ final class CandidateWindow: NSPanel {
                 }
             }
             if button.toolTip != word { button.toolTip = word }
-            buttons.append(button)
         }
         // Unused buttons leave the view tree, so nothing stale can be found or clicked.
         for button in buttonPool.dropFirst(buttons.count) where button.superview != nil {
@@ -2958,6 +3098,7 @@ final class CandidateWindow: NSPanel {
             grid.trailingInset = trailingInset
             layoutGrid(in: visible)
         } else if wasExpanded {
+            gridButtonCount = 0
             gridScroller.removeFromSuperview()
         }
 
@@ -3069,7 +3210,7 @@ final class CandidateWindow: NSPanel {
         if isCard, !row.isHidden, row.superview === stack {
             fullWidthConstraints.append(row.widthAnchor.constraint(equalTo: stack.widthAnchor))
         }
-        NSLayoutConstraint.activate(fullWidthConstraints)
+        if !fullWidthConstraints.isEmpty { NSLayoutConstraint.activate(fullWidthConstraints) }
 
         let size: NSSize
         if showsEmblem, detail == nil, correction == nil {
@@ -3149,12 +3290,15 @@ final class CandidateWindow: NSPanel {
         }
         caretOffset = !words.isEmpty && !expanded && detailStyle == .plain && !hasDetail
             ? (targetFrame.maxY <= anchor.minY ? 2.5 : -2.5) : 0
+        let stripStyle = caretOffset != 0 && !prediction ? CandidateMotion.stripStyle : .baseline
         if !wasPresenting {
             background.selectionMotion = nil
-            background.appear(caretOffset: caretOffset, resume: isDismissing ? { self.cancelDismissal() } : nil)
+            background.appear(caretOffset: caretOffset, style: stripStyle,
+                              resume: isDismissing ? { self.cancelDismissal() } : nil)
         }
         let resize = CandidateMotion.Resize(from: previousVisualFrame.width, to: targetFrame.width,
-                                             at: CACurrentMediaTime(), velocity: previousMotion?.velocity ?? 0)
+                                             at: CACurrentMediaTime(), velocity: previousMotion?.velocity ?? 0,
+                                             quickReveal: stripStyle != .baseline && cardWindow != nil)
         if relocates, !transitionGrid, !reduceMotion, let layer = background.layer {
             layer.removeAnimation(forKey: "pop-opacity")
             layer.removeAnimation(forKey: "strip-offset")
@@ -3238,7 +3382,7 @@ final class CandidateWindow: NSPanel {
                 let changed = buttons.count != previousRow.count ||
                     zip(buttons, previousRow).contains { $0.frame != $1 }
                 if changed {
-                    for (button, old) in zip(buttons, previousRow) {
+                    for (button, old) in zip(buttons, previousRow) where button.frame != old {
                         button.reflow(from: button.layer?.presentation()?.frame ?? old, using: resize)
                     }
                 }
@@ -3343,14 +3487,23 @@ final class CandidateWindow: NSPanel {
             let column = button.tag % columnCount
             widths[column] = min(maxWidth, max(widths[column], button.intrinsicContentSize.width))
         }
-        var left = grid.leadingInset
-        for (slot, button) in buttons.enumerated() {
-            let column = slot % columnCount
-            if column == 0 { left = grid.leadingInset }
-            let rect = NSRect(x: left, y: topInset + CGFloat(slot / columnCount) * pitch,
-                              width: widths[column], height: buttonHeight)
-            if button.frame != rect { button.frame = rect }
-            left += widths[column] + spacing
+        if gridWidths != widths || gridButtonCount != buttons.count || gridLeading != grid.leadingInset {
+            gridWidths = widths
+            gridLeading = grid.leadingInset
+            gridButtonCount = buttons.count
+            var left = grid.leadingInset
+            for (slot, button) in buttons.enumerated() {
+                let column = slot % columnCount
+                if column == 0 { left = grid.leadingInset }
+                let rect = NSRect(x: left, y: topInset + CGFloat(slot / columnCount) * pitch,
+                                  width: widths[column], height: buttonHeight)
+                if button.frame != rect { button.frame = rect }
+                left += widths[column] + spacing
+            }
+        } else {
+            #if AIME_CANDIDATE_AUDIT
+            reusedGridFrames += 1
+            #endif
         }
         let width = widths.reduce(padding + totalSpacing, +)
         let size = NSSize(width: width, height: CandidateGrid.totalHeight(forRows: rows))
@@ -3394,6 +3547,9 @@ final class CandidateWindow: NSPanel {
         movingPress = nil
         onPick = nil
         onHover = nil
+        onCandidateMenu = nil
+        editableSentence = nil
+        onSentenceMenu = nil
         onCorrection = nil
         onToggleGrid = nil
         if animated, isVisible, !CandidateMotion.reduceMotion, let layer = background.layer {
@@ -3429,6 +3585,7 @@ final class CandidateWindow: NSPanel {
         geometryLink?.invalidate()
         geometryLink = nil
         isExpandedLayout = false
+        gridButtonCount = 0
         page = nil
         hadDetailLayout = false
         if lastDetailText != nil {

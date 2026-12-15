@@ -103,7 +103,7 @@ enum ShortcutGesture: String, CaseIterable {
 }
 
 enum GestureAction: String, CaseIterable {
-    case convert, menu, dictate, reconvert
+    case convert, menu, dictate, reconvert, reopenCommit
     static let slotCount = 2
 
     var title: String {
@@ -112,12 +112,13 @@ enum GestureAction: String, CaseIterable {
         case .menu: return "动作菜单"
         case .dictate: return "听写"
         case .reconvert: return "反查重新组字"
+        case .reopenCommit: return "重选刚上屏的词"
         }
     }
 
     var allowedGestures: [ShortcutGesture] {
         switch self {
-        case .convert, .menu, .reconvert: return [.single, .double]
+        case .convert, .menu, .reconvert, .reopenCommit: return [.single, .double]
         case .dictate: return [.hold]
         }
     }
@@ -146,6 +147,9 @@ enum GestureAction: String, CaseIterable {
                 GestureBinding(key: ShortcutKey(kVK_ANSI_Grave, "`", modifiers: .command), gesture: .single),
                 GestureBinding(key: .unbound, gesture: .double)
             ]
+        case .reopenCommit:
+            return [GestureBinding(key: .unbound, gesture: .single),
+                    GestureBinding(key: .unbound, gesture: .double)]
         }
     }
 

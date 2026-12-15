@@ -14,6 +14,31 @@ struct PinyinTypoCorrection: Sendable {
         let word: String
         let wholeWord: Bool
         let confident: Bool
+
+        // Confidence already excludes valid syllable paths, possible single
+        // initials and weakly separated repairs. Keep unfinished keys intact.
+        func canLearn(_ input: String) -> Bool {
+            wholeWord && confident && (2...8).contains(word.count)
+                && !input.hasPrefix(spelling) && !spelling.hasPrefix(input)
+        }
+
+        /// A partial Rime row may already display the intended word because
+        /// its last syllable was abbreviated. Never eat a key *after* the
+        /// complete word, or reinterpret a still-growing spelling. For an
+        /// ambiguous repair, preserve any plausible next syllable as well.
+        func repairsAbbreviation(in input: String, remainder: String, table: SyllableTable) -> Bool {
+            guard wholeWord, !remainder.isEmpty, input.hasSuffix(remainder),
+                  !input.hasPrefix(spelling), !spelling.hasPrefix(input), !table.syllables.isEmpty else { return false }
+            if remainder.utf8.count == 1, !"aeiouv".contains(remainder) {
+                // Keep a new initial after a complete syllable or an
+                // abbreviated one (e.g. deng-l-y for 登录 + y).
+                let covered = Array(input.utf8.dropLast())
+                let edges = table.edges(covered).prefix
+                if edges[covered.count] || (covered.count > 0 && edges[covered.count - 1]) { return false }
+            }
+            if confident { return true }
+            return remainder.utf8.count > 1 && !table.syllables.contains { $0.hasPrefix(remainder) }
+        }
     }
 
     /// scripts/prepare-typo-index.py stores TSV byte offsets and frequencies.
@@ -158,8 +183,11 @@ struct PinyinTypoCorrection: Sendable {
                 // A missing final letter is usually an unfinished syllable, not an error.
                 if stop == end, code.utf8.starts(with: original) { return }
                 let fixed = whole ? code : String(decoding: bytes[..<start], as: UTF8.self) + code + String(decoding: bytes[stop...], as: UTF8.self)
-                // Leave all fuzzy pairs to the user's enabled Rime rules, including z/zh and in/ing.
-                guard PinyinLexicon.fuzzyCanonical(fixed, mask: mask) != canonical else { return }
+                // Fuzzy pairs (z/zh, in/ing, etc.) belong to Rime. An internal
+                // repeated key can instead collapse to the same fuzzy spelling
+                // even though the original has no valid syllable boundary.
+                let repeatedInside = whole && !valid && multiplier == 4 && !spelling.hasPrefix(code)
+                guard repeatedInside || PinyinLexicon.fuzzyCanonical(fixed, mask: mask) != canonical else { return }
                 let score = multiplier * entry.frequency
                 guard score > 0 else { return }
                 if let current = best {

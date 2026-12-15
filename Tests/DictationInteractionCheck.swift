@@ -102,6 +102,8 @@ enum DictationInteractionCheck {
         let target = CompositionTarget.trial(editor)
         let globe = ShortcutKey.globeKey.chord
         var copied: [String] = []
+        var clipboardRevision = 0
+        DictationHistory.shared.changeCount = { clipboardRevision }
         DictationHistory.shared.copy = { copied.append($0) }
         func hold() {
             let starts = mic.starts
@@ -295,6 +297,35 @@ enum DictationInteractionCheck {
         precondition(hostClient.lastReplacementRange == NSRange(location: NSNotFound, length: NSNotFound),
                      "听写上屏应使用 NSNotFound 替换当前选区，兼容不支持显式 replacementRange 的宿主")
         precondition(hostClient.text == "前语音上屏后", "系统宿主应正常替换选区并上屏")
+        let history = DictationHistory.shared.items, clipboard = copied
+        let count = try UsageStatistics(databaseURL: db).days().reduce(0) { $0 + $1.characters }
+        hold()
+        let stale = mic.send
+        TemporaryPrivacyMode.enabled = true
+        stale?(.final("切换前的录音"))
+        precondition(editor.string == "自定义" + committed)
+        hold(); release()
+        mic.send?(.final("私密听写"))
+        precondition(editor.string.contains("私密听写"))
+        hold()
+        mic.send?(.transcript(confirmed: "私密", partial: "片段"))
+        editor.composition.end(client: target, commit: false)
+        TemporaryPrivacyMode.enabled = false
+        mic.send?(.final("切换后的迟到结果"))
+        let after = try UsageStatistics(databaseURL: db).days().reduce(0) { $0 + $1.characters }
+        precondition(after == count && history == DictationHistory.shared.items && copied == clipboard,
+                     "临时隐私听写不能记入历史、统计或失焦时转存到剪贴板")
+        hold(); release()
+        editor.composition.end(client: target, commit: false)
+        clipboardRevision += 1
+        mic.send?(.final("失焦后又复制"))
+        precondition(copied == clipboard && DictationHistory.shared.items.first == "失焦后又复制")
+        let oldID = UUID(), newID = UUID()
+        DictationHistory.shared.begin(oldID)
+        DictationHistory.shared.begin(newID)
+        precondition(DictationHistory.shared.handOver("最新", original: "最新原文", id: newID, unchangedSince: clipboardRevision))
+        precondition(!DictationHistory.shared.handOver("过期", original: "过期原文", id: oldID, unchangedSince: clipboardRevision))
+        precondition(copied.last == "最新" && DictationHistory.shared.items.first == "最新")
         print("听写交互通过：长按、双槽位绑定、松手直接上屏、提早或迟到的识别、统计、取消、换焦点、AX超时容错、IMK替换范围兼容、继续输入及原有手势。")
     }
 }

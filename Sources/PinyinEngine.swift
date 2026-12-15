@@ -15,7 +15,7 @@ final class PinyinEngine {
         case imported(PinyinWord)
         /// A personal word whose reading continues the typed letters (qiaodan → 乔丹之石).
         case completion(PinyinWord)
-        case literal, emoji, radical, expansion
+        case literal, domain, emoji, radical, expansion
         case segment(String)
     }
     private let api = rime_get_api().pointee
@@ -35,10 +35,43 @@ final class PinyinEngine {
     private var menuAnnotations = [String?]()
     // Share the current list with its caller until the next query or selection.
     // Finishing the annotations must not discard a resumable Rime prefix.
-    private var menuSnapshot: (input: String, words: [String])?
+    private var menuSnapshot: (input: String, words: [String], editIndex: Int?)?
     // Only the current expansion may keep the preceding unselected Rime composition.
     private var expandingMenu = false
     private var pendingHints: IndexSet?
+    private(set) var technicalInput = false
+    private struct EditPage {
+        let input: String
+        let context: String
+        let following: String
+        let settings: PinyinCandidateSettings
+        let revision: PinyinLexicon.QueryRevision
+        let generation: UInt64
+        let model: NeuralReranker?
+        let words: [String]
+        let actions: [Candidate]
+        var labels: [String?]
+        var pendingHints: IndexSet?
+        let longest: Int
+        let correction: (input: String, match: PinyinTypoCorrection.Match?)?
+    }
+    // Selection can change Rime ranking in another focused client too.
+    private static let selectionGeneration = Mutex<UInt64>(0)
+    private var edits = [EditPage]()
+    private var replay: EditPage?
+    private var learnableRepair: (input: String, word: String)?
+    #if AIME_CORE_CHECK
+    private(set) var editHits = 0
+    #endif
+    #if AIME_CANDIDATE_AUDIT
+    private(set) var resolvedHintRows = 0
+    #endif
+
+    func endEdits() {
+        menuSnapshot?.editIndex = nil
+        edits.removeAll(keepingCapacity: true)
+        replay = nil
+    }
     #if AIME_CORE_CHECK
     private(set) var resumedMenuCount = 0
     #endif
@@ -56,11 +89,20 @@ final class PinyinEngine {
     private func resolveHints(in range: Range<Int>) {
         guard let pendingHints, pendingHints.intersects(integersIn: range), let menuSnapshot else { return }
         for part in pendingHints.rangeView(of: range) {
+            #if AIME_CANDIDATE_AUDIT
+            resolvedHintRows += part.count
+            #endif
             applyCorrectionHints(input: menuSnapshot.input, words: menuSnapshot.words, range: part, annotations: &menuAnnotations)
         }
         // A nil annotation is a completed lookup too.
         self.pendingHints?.remove(integersIn: range)
         if self.pendingHints?.isEmpty == true { self.pendingHints = nil }
+        // Only the active, cacheable menu owns this slot. A fresh query or
+        // expansion detaches it before the edit history can change.
+        if let index = menuSnapshot.editIndex {
+            edits[index].labels = menuAnnotations
+            edits[index].pendingHints = self.pendingHints
+        }
     }
     private var activeDictionary: PinyinDictionary?
     private var activeBaseSchema = ""
@@ -170,6 +212,18 @@ final class PinyinEngine {
 
     private static let fuzzySyllableMaps = Mutex<[Int: [String: [String]]]>([:])
 
+    // Discard derived data only. A displayed page, its Rime handles, and
+    // the user's edit history must survive a memory warning mid-composition.
+    static func trimSharedCaches(critical: Bool) {
+        englishPages.withLock { $0.removeAll() }
+        englishWordCache.withLock { $0.removeAll() }
+        fuzzySyllableMaps.withLock { if critical || $0.count > 1 { $0.removeAll() } }
+    }
+
+    func trimReadings(critical: Bool) {
+        correctionHints?.trimCaches(critical: critical)
+    }
+
     private static func fuzzySyllableMap(mask: Int) -> [String: [String]] {
         if let cached = fuzzySyllableMaps.withLock({ $0[mask] }) { return cached }
         let map = resourceRoot.flatMap { CompiledLexicons.loadGroups("FuzzySyllables/\(mask)", in: $0) }
@@ -275,12 +329,15 @@ final class PinyinEngine {
     convenience init() {
         let settings = PinyinLexicon.settingsURL
         self.init(resources: Bundle.main.resourceURL?.appendingPathComponent("Rime"),
-                  userDirectory: settings.deletingLastPathComponent().appendingPathComponent("Rime"), databaseURL: settings)
+                  userDirectory: settings.deletingLastPathComponent().appendingPathComponent("Rime"), databaseURL: settings,
+                  backgroundLearning: true)
     }
 
-    init(resources: URL?, userDirectory: URL, databaseURL: URL? = nil) {
+    init(resources: URL?, userDirectory: URL, databaseURL: URL? = nil, backgroundLearning: Bool = false) {
+        let domains = resources?.appendingPathComponent("domain-lexicons.sqlite3")
         lexicon = try? PinyinLexicon(url: databaseURL ?? userDirectory.appendingPathComponent("settings.sqlite3"),
-                                     domainDatabaseURL: resources?.appendingPathComponent("domain-lexicons.sqlite3"))
+                                     domainDatabaseURL: domains)
+        if backgroundLearning { lexicon?.enableBackgroundLearning(domainDatabaseURL: domains) }
         correctionHints = resources.map { PinyinCorrectionHints(databaseURL: $0.appendingPathComponent("pinyin-readings.sqlite3")) }
         Self.initialize(resources: resources, userDirectory: userDirectory)
         guard Self.initialized else { return }
@@ -404,6 +461,59 @@ final class PinyinEngine {
         return api.set_input(navigationSession, input) != 0
     }
 
+    /// A context click may refer to either end of a multi-character word.
+    /// Keep the original ordinals and composition untouched while inspecting it.
+    func sentenceAlternatives(_ sentence: String, at offset: Int, spelling: String) -> [(Range<Int>, [String])] {
+        let characters = Array(sentence)
+        guard characters.indices.contains(offset), characters.count <= 192 else { return [] }
+        let typed = lookupCode(for: spelling)
+        let readings = readingSyllables(of: sentence)
+        var groups = [(Range<Int>, [String])]()
+        for length in [2, 1, 3, 4] {
+            for start in max(0, offset - length + 1)...offset {
+                let range = start..<(start + length)
+                guard range.upperBound <= characters.count else { continue }
+                let word = String(characters[range])
+                guard word.unicodeScalars.allSatisfy(\.properties.isIdeographic),
+                      let sounds = readingSyllables(of: word), sounds.count == length else { continue }
+                var codes = [sounds.joined()]
+                if let readings, readings.count == characters.count {
+                    let left = readings[..<start].joined(), right = readings[range.upperBound...].joined()
+                    if typed.hasPrefix(left), typed.hasSuffix(right), typed.count > left.count + right.count {
+                        let actual = String(typed.dropFirst(left.count).dropLast(right.count))
+                        if actual != codes[0], actual.count <= length * 6 { codes.insert(actual, at: 0) }
+                    }
+                }
+                // A nasal ending can be the very mistake under correction.
+                if length == 2, sounds[0].hasSuffix("ang") {
+                    codes.append(String(sounds[0].dropLast()) + sounds[1])
+                }
+                var choices = [String](), seen: Set<String> = [word]
+                var visited = Set<String>()
+                for code in codes where visited.insert(code).inserted {
+                    let previous = choices.count
+                    var options = (try? lexicon?.words(for: code, limit: 5)) ?? []
+                    if prepareScratchSession(code, schema: candidateSettings.dictionary.schema) {
+                        _ = readCandidates(navigationSession, limit: 24) { term, _, rest in
+                            if rest?.isEmpty != false && term.count == length { options.append(term) }
+                            return true
+                        }
+                    }
+                    for option in options where option.count == length && !seen.contains(option) {
+                        guard option.unicodeScalars.allSatisfy(\.properties.isIdeographic),
+                              readingSyllables(of: option)?.joined() == code else { continue }
+                        seen.insert(option)
+                        choices.append(option)
+                        if choices.count == 12 || choices.count - previous == 6 { break }
+                    }
+                    if choices.count == 12 { break }
+                }
+                if !choices.isEmpty { groups.append((range, choices)) }
+            }
+        }
+        return groups
+    }
+
     /// Immutable query result. The host keeps a presentation generation
     /// separately since several pages can share the same query.
     struct Menu {
@@ -418,15 +528,59 @@ final class PinyinEngine {
 
     /// Normal typing and expansion share one host entry. Defer annotations
     /// until IMK has accepted the mark and the host knows the visible range.
-    func menu(for input: String, context: String, expanding: Bool = false) -> Menu {
+    func menu(for input: String, context: String, following: String = "", expanding: Bool = false,
+              reuse: Bool = true) -> Menu {
         let limit = expanding ? 90 : initialCandidateLimit
-        let words = candidates(for: input, limit: limit, context: context, expanding: expanding, deferHints: true)
+        let cacheable = reuse && !expanding && (5...192).contains(input.utf8.count)
+            && context.utf8.count <= 2048 && following.utf8.count <= 1024
+        if !reuse { endEdits() }
+        if cacheable, let index = edits.lastIndex(where: { $0.input == input }), case let entry = edits[index],
+           entry.context == context, entry.following == following, entry.settings == currentSettings,
+           entry.generation == Self.selectionGeneration.withLock({ $0 }),
+           entry.revision == lexicon?.queryRevision(recheck: true),
+           entry.model === (entry.settings.neuralRerankEnabled ? Self.neuralReranker() : nil) {
+            // Reuse only the value snapshot. A Rime ordinal is never submitted
+            // to a session that has since composed a different spelling.
+            candidateSettings = entry.settings
+            menuReranker = entry.model
+            displayed = entry.actions
+            menuAnnotations = entry.labels
+            maxLocalCandidateLength = entry.longest
+            menuSnapshot = (input, entry.words, index)
+            pendingHints = entry.pendingHints
+            technicalInput = false
+            lastCorrection = entry.correction
+            replay = entry
+            #if AIME_CORE_CHECK
+            editHits += 1
+            #endif
+            return Menu(entry.words, canExpand: entry.words.count == limit)
+        }
+        let words = candidates(for: input, limit: limit, context: context, following: following,
+                               expanding: expanding, deferHints: true)
+        if cacheable, menuSnapshot != nil, !words.isEmpty, words.count == displayed.count,
+           let revision = lexicon?.queryRevision() {
+            prefetchRemainders(Array(displayed.indices))
+            if displayed.allSatisfy({ if case .rime(_, _, nil) = $0 { return false }; return true }) {
+                edits.removeAll { $0.input == input }
+                if edits.count >= 12 { edits.removeFirst() }
+                menuSnapshot?.editIndex = edits.count
+                edits.append(EditPage(input: input, context: context, following: following, settings: candidateSettings,
+                                      revision: revision, generation: Self.selectionGeneration.withLock { $0 },
+                                      model: menuReranker, words: words, actions: displayed, labels: menuAnnotations,
+                                      pendingHints: pendingHints, longest: maxLocalCandidateLength,
+                                      correction: lastCorrection?.input == input ? lastCorrection : nil))
+            }
+        }
         return Menu(words, canExpand: !expanding && words.count == limit)
     }
 
-    func candidates(for input: String, limit: Int, context: String = "", expanding: Bool = false,
-                    deferHints: Bool = false) -> [String] {
-        let previous = expanding ? menuSnapshot : nil
+    func candidates(for input: String, limit: Int, context: String = "", following: String = "",
+                    expanding: Bool = false, deferHints: Bool = false) -> [String] {
+        let previous = expanding && replay == nil ? menuSnapshot : nil
+        replay = nil
+        learnableRepair = nil
+        technicalInput = false
         menuSnapshot = nil
         pendingHints = nil
         menuAnnotations.removeAll(keepingCapacity: true)
@@ -442,6 +596,16 @@ final class PinyinEngine {
         // In shuangpin v/u are the zh/sh initials and rq/sj/xq are ordinary codes, so the full-pinyin
         // shortcuts (v calculator, u radical lookup, date words) switch off.
         let fullPinyinShortcuts = !candidateSettings.scheme.isShuangpin
+
+        if fullPinyinShortcuts, InputExpansions.isTechnicalToken(input, completePinyin: Self.isFullPinyin) {
+            // A path, identifier or version is one literal selection. It must
+            // never reach Rime's key interpreter, learning or the AI scheduler.
+            technicalInput = true
+            displayed = [.expansion]
+            menuAnnotations = [nil]
+            maxLocalCandidateLength = 0
+            return [input]
+        }
 
         // V-mode: Chinese numerals, RMB financial uppercase & math calculator.
         if fullPinyinShortcuts, InputExpansions.isVModeInput(input) {
@@ -465,12 +629,14 @@ final class PinyinEngine {
         var annotations = Array<String?>(repeating: nil, count: words.count)
 
         applyNeuralRerank(input: input, context: context, words: &words, annotations: &annotations)
+        applyContextChoices(input: input, context: context, following: following, words: &words, annotations: &annotations)
         if fullPinyinShortcuts, candidateSettings.offlineCorrectionEnabled, limit >= 2,
-           let correction = offlineCorrection(for: input) {
+           (4...64).contains(input.utf8.count), input.utf8.allSatisfy({ (97...122).contains($0) }),
+           allowsCorrection(of: input, words: words), let correction = offlineCorrection(for: input) {
             mergeCorrection(correction, input: input, context: context, limit: limit, words: &words, annotations: &annotations)
         }
         func finishMenu(_ result: [String], _ labels: [String?]) -> [String] {
-            if !result.isEmpty { menuSnapshot = (input, result) }
+            if !result.isEmpty { menuSnapshot = (input, result, nil) }
             menuAnnotations = labels
             if candidateSettings.pinyinCorrectionHintEnabled, !result.isEmpty {
                 if deferHints {
@@ -651,6 +817,46 @@ final class PinyinEngine {
         }
     }
 
+    /// Resolve the source only on a context click. A composed sentence may
+    /// contain a personal completion. In that case edit its stored word,
+    /// never the synthetic sentence or a guessed abbreviation.
+    struct CandidateInfo: Equatable {
+        let source: String
+        let entry: PinyinWord?
+    }
+
+    func candidateInfo(at index: Int, input: String, text: String) -> CandidateInfo? {
+        guard displayed.indices.contains(index), !input.isEmpty else { return nil }
+        if let menuSnapshot {
+            guard menuSnapshot.input == input, menuSnapshot.words.indices.contains(index),
+                  menuSnapshot.words[index] == text else { return nil }
+        } else if !isNonLearning(at: index) { return nil }
+        func info(_ source: String, _ code: String? = nil) -> CandidateInfo {
+            let key = code.flatMap { !$0.isEmpty && $0.utf8.allSatisfy({ (97...122).contains($0) }) ? $0 : nil }
+            return CandidateInfo(source: source, entry: key.map { PinyinWord(text: text, code: $0) })
+        }
+        func standardCode(rest: String) -> String? {
+            guard input.hasSuffix(rest) else { return nil }
+            let typed = lookupCode(for: String(input.dropLast(rest.count)))
+            return correctionHints?.standardCode(for: text, typedCode: typed) ?? readingSyllables(of: text)?.joined()
+        }
+        switch displayed[index] {
+        case .imported(let word): return CandidateInfo(source: "个人词库", entry: word)
+        case .completion(let word): return CandidateInfo(source: "个人词补全", entry: word)
+        case .rime(let sid, let ordinal, _):
+            guard let row = preview(session: sid, index: ordinal), text.hasSuffix(row.word) else { return nil }
+            if sid == englishSession { return info("英文词库", text.lowercased()) }
+            let source = text == row.word ? (sid == fuzzySession ? "万象拼音 · 模糊音" : "万象拼音") : "中英混排"
+            return info(source, standardCode(rest: row.suffix))
+        case .segment(let rest): return info("组合与纠错", standardCode(rest: rest))
+        case .domain: return info("专业词库", lookupCode(for: input))
+        case .literal: return text == input ? info("原始拼写") : info("中英混排", standardCode(rest: ""))
+        case .emoji: return info("Emoji")
+        case .radical: return info("拆字反查")
+        case .expansion: return info("快捷输入")
+        }
+    }
+
     /// Only reconsider an exact reading from the same batch of ordinary candidates. Never
     /// turn a spelling correction, abbreviation or completion into a second, different guess.
     func homophones(for input: String, in words: [String]) -> [String] {
@@ -665,6 +871,79 @@ final class PinyinEngine {
             if alternatives.count == 5 { break }
         }
         return alternatives
+    }
+
+    /// Limit both learning and promotion to whole words with the exact typed
+    /// reading. Mixed text, alternate spellings, repairs and suffixes stay put.
+    private func exactChoice(at index: Int, term: String, code: String) -> Bool {
+        guard (2...4).contains(term.count), term.unicodeScalars.allSatisfy(\.properties.isIdeographic),
+              !code.isEmpty else { return false }
+        switch displayed[index] {
+        case .imported(let word): return word.code == code && word.text == term
+        case .rime(let source, _, _):
+            return source != englishSession && readingSyllables(of: term)?.joined() == code
+        default: return false
+        }
+    }
+
+    private func applyContextChoices(input: String, context: String, following: String,
+                                     words: inout [String], annotations: inout [String?]) {
+        guard candidateSettings.neuralRerankEnabled, words.count >= 2,
+              !context.isEmpty || !following.isEmpty, !input.contains(where: \.isUppercase),
+              (2...4).contains(words[0].count) else { return }
+        // Never promote a system word over an imported word, nor change an
+        // explicitly pinned reading. Read the pin only when a pair could win.
+        let learned = candidateSettings.followupCorrectionEnabled && !following.isEmpty
+            ? (try? lexicon?.followupScores(context: context, following: following)) ?? [:] : [:]
+        let scores = learned.isEmpty ? (try? lexicon?.contextScores(after: context)) ?? [:] : learned
+        let right = String(following.prefix(6).prefix { $0.unicodeScalars.allSatisfy(\.properties.isIdeographic) })
+        let considerRight = menuReranker != nil && right.count >= 2
+        guard !scores.isEmpty || considerRight else { return }
+        let code = lookupCode(for: input)
+        guard exactChoice(at: 0, term: words[0], code: code), menuRemainder(after: 0) == "" else { return }
+        let personal: Bool
+        switch displayed[0] {
+        case .imported(let word):
+            guard !scores.isEmpty, (try? lexicon?.candidateRecord(word).pinned) == false else { return }
+            personal = true
+        default: personal = false
+        }
+        func eligible(_ i: Int) -> Bool {
+            guard words[i].count == words[0].count else { return false }
+            switch displayed[i] {
+            case .imported where personal, .rime where !personal: break
+            default: return false
+            }
+            return exactChoice(at: i, term: words[i], code: code) && menuRemainder(after: i) == ""
+        }
+        func promote(_ slot: Int) {
+            words.swapAt(0, slot)
+            displayed.swapAt(0, slot)
+            annotations.swapAt(0, slot)
+        }
+        if !scores.isEmpty {
+            let remembered = words.indices.compactMap { i -> (Int, Double)? in
+                guard let score = scores[words[i]], i == 0 || eligible(i) else { return nil }
+                return (i, score)
+            }.sorted { $0.1 > $1.1 }
+            if let best = remembered.first,
+               best.1 - (remembered.dropFirst().first?.1 ?? 0) >= 0.75 {
+                if best.0 != 0 { promote(best.0) }
+                if !learned.isEmpty { return }
+            }
+        }
+        guard considerRight, !personal, let model = menuReranker else { return }
+        // Only rescore existing exact homophones. The right context belongs
+        // to the host document, never to the composing text or a remote call.
+        var slots = [Int]()
+        for i in words.indices.dropFirst().prefix(17) where eligible(i) {
+            slots.append(i)
+            if slots.count == 5 { break }
+        }
+        guard !slots.isEmpty, let preferred = model.preferredHomophone(
+            context: context, original: words[0], alternatives: slots.map { words[$0] }, following: right
+        ), let chosen = slots.first(where: { words[$0] == preferred }) else { return }
+        promote(chosen)
     }
 
     private func applyNeuralRerank(input: String, context: String, words: inout [String], annotations: inout [String?]) {
@@ -757,6 +1036,12 @@ final class PinyinEngine {
         return match
     }
 
+    /// Only an explicitly selected, dictionary-backed whole-word repair
+    /// can train a spelling preference. Model output never enters this path.
+    func confirmsTypo(_ input: String, term: String) -> Bool {
+        learnableRepair?.input == input && learnableRepair?.word == term
+    }
+
     /// Used for decoding only. Marked text, ranges, undo and candidate selection always use the original keys.
     func correctedPinyinForDecoding(_ spelling: String) -> String {
         guard candidateSettings.offlineCorrectionEnabled, !candidateSettings.scheme.isShuangpin,
@@ -768,16 +1053,21 @@ final class PinyinEngine {
         return correction.spelling
     }
 
-    private func mergeCorrection(_ correction: PinyinTypoCorrection.Match, input: String, context: String, limit: Int,
-                                 words: inout [String], annotations: inout [String?]) {
-        // Never repurpose an imported word, professional term or an existing segment as a repair.
-        for (word, action) in zip(words, displayed) {
-            switch action {
-            case .imported, .completion, .segment: return
-            case .literal where word != input: return
+    // Test eligibility before invoking the typo index and NSSpellChecker.
+    // A mixed, personal or segmented candidate protects the whole menu.
+    private func allowsCorrection(of input: String, words: [String]) -> Bool {
+        for i in displayed.indices {
+            switch displayed[i] {
+            case .imported, .completion, .segment, .domain: return false
+            case .literal where words[i] != input: return false
             default: break
             }
         }
+        return true
+    }
+
+    private func mergeCorrection(_ correction: PinyinTypoCorrection.Match, input: String, context: String, limit: Int,
+                                 words: inout [String], annotations: inout [String?]) {
         var word = correction.word
         if !correction.wholeWord {
             guard prepareScratchSession(correction.spelling, schema: candidateSettings.baseSchema),
@@ -786,15 +1076,23 @@ final class PinyinEngine {
             word = result.word
         }
         guard limit >= 3 || words.isEmpty || words.first == input else { return }
-        let promote = correction.wholeWord && correction.spelling.utf8.count == input.utf8.count
-            && stronglyPrefersCorrection(word, over: words.first, input: input, context: context)
-        let slot = promote ? 0 : min(2, words.count, max(1, limit - 2))
+        let remembered = correction.canLearn(input) && (try? lexicon?.prefersTypo(input, term: word)) == true
+        let promote = remembered || (correction.wholeWord && correction.spelling.utf8.count == input.utf8.count
+            && stronglyPrefersCorrection(word, over: words.first, input: input, context: context))
+        var slot = promote ? 0 : min(2, words.count, max(1, limit - 2))
         if let existing = words.firstIndex(of: word) {
-            guard existing > 0, (existing >= 5 || promote), let suffix = menuRemainder(after: existing) else { return }
-            // Keep a prefix that was already offered. A duplicate prefix found
-            // only beyond the initial list must not displace a full repair or
-            // give it an unrelated Rime suffix when the grid opens.
-            guard suffix.isEmpty || existing >= initialCandidateLimit else { return }
+            guard existing > 0, let suffix = menuRemainder(after: existing) else { return }
+            if suffix.isEmpty {
+                guard existing >= 5 || promote else { return }
+            } else if existing < initialCandidateLimit {
+                // Preserve the default action and ordinary segmentation. Give
+                // an explicitly selected repair its full spelling even when
+                // Rime also offered that word as a much shorter abbreviation.
+                guard correction.repairsAbbreviation(in: input, remainder: suffix, table: Self.syllableTable) else { return }
+                if existing < 5 && !promote { slot = min(existing, limit - 2) }
+            }
+            // A duplicate found only in the expanded list must retain the
+            // whole-word action and position it had on the first page.
             words.remove(at: existing)
             let action = displayed.remove(at: existing)
             displayed.insert(suffix.isEmpty ? action : .segment(""), at: slot)
@@ -803,6 +1101,7 @@ final class PinyinEngine {
             displayed.insert(.segment(""), at: slot)
         }
         words.insert(word, at: slot)
+        if correction.canLearn(input) { learnableRepair = (input, word) }
         // The reading must cover the whole corrected spelling, so only annotate the word that converts all of it.
         let reading = candidateSettings.pinyinCorrectionHintEnabled && word.count <= 8
             ? correctionHints?.standardReading(for: word, coveredInput: correction.spelling, fuzzyMask: 0) : nil
@@ -892,7 +1191,7 @@ final class PinyinEngine {
             // The keystrokes this candidate converts; separators are kept so shuangpin pairs stay aligned.
             let rest: String
             switch displayed[index] {
-            case .literal, .emoji, .radical, .expansion, .completion:
+            case .literal, .domain, .emoji, .radical, .expansion, .completion:
                 continue
             case .imported:
                 rest = ""
@@ -918,7 +1217,7 @@ final class PinyinEngine {
               displayed.indices.allSatisfy({ i in
                   if case .rime(let source, let ordinal, _) = displayed[i] { return source == session && ordinal == i }
                   return false
-              }), (try? lexicon?.personalWordIndex().entries.isEmpty) == true,
+              }), (try? lexicon?.personalWordIndex().isEmpty) == true,
               let raw = api.get_input(session), String(cString: raw) == input else { return nil }
         let remaining = limit - prefix.count
         guard let filter = NativeCandidateRows(excluding: prefix, batch: remaining) else { return nil }
@@ -1043,14 +1342,70 @@ final class PinyinEngine {
         return words
     }
 
+    private static func isFullPinyin(_ text: Substring) -> Bool {
+        syllableTable.index?.covers(text) == true
+    }
+
+    func acceptsTechnicalKey(_ key: String, after input: String) -> Bool {
+        guard !candidateSettings.scheme.isShuangpin, key.utf8.count == 1 else { return false }
+        if input.isEmpty { return key == "/" || key == "~" || key == "$" || key == "_" }
+        if key == ":", InputExpansions.schemes.contains(input.lowercased()) { return true }
+        if technicalInput {
+            if input.contains(" ") || input.contains("://") {
+                return key.utf8.first.map { (33...126).contains($0) } == true
+            }
+            if key == ":" { return input.first == "." || input.contains("/") }
+            return "/._-@+~".contains(key) || key.first?.isNumber == true
+        }
+        if key == "@" { return input.utf8.allSatisfy { (65...90).contains($0) || (97...122).contains($0) } }
+        if key == "." || key == "+" {
+            return input.utf8.count >= 2 && !input.contains("'") && !Self.isFullPinyin(input[...])
+        }
+        if key == "_" { return true }
+        if key == "/" { return !Self.isFullPinyin(input[...]) }
+        return false
+    }
+
+    private func latinNames(in input: String, digit: Bool = false,
+                            snapshot: PinyinLexicon.PersonalWordIndex? = nil) -> (names: [PinyinMixedMatch], acceptsDigit: Bool) {
+        guard !candidateSettings.scheme.isShuangpin, (3...192).contains(input.utf8.count),
+              let table = Self.syllableTable.index, let lexicon else { return ([], false) }
+        let personal = snapshot ?? (try? lexicon.personalWordIndex(lookup: lookupCode(for: input)))
+        guard personal?.latinNames != nil || !candidateSettings.domains.isEmpty else { return ([], false) }
+        return NativeLatinNames.query(input, syllables: table, personal: personal?.latinNames,
+                                      domains: lexicon.domainNames(enabled: candidateSettings.domains), digit: digit)
+    }
+
+    func acceptsNameDigit(_ digit: String, after input: String) -> Bool {
+        latinNames(in: input + digit, digit: true).acceptsDigit
+    }
+
+    func nameHints(for input: String) -> [String] {
+        var seen = Set<String>()
+        return Array(latinNames(in: input).names.map(\.text).filter { seen.insert($0).inserted }.prefix(3))
+    }
+
     private func localCandidates(for input: String, limit: Int) -> [String] {
         let domains = candidateSettings.domains
+        let snapshot = try? lexicon?.personalWordIndex(lookup: lookupCode(for: input))
         // Mixed professional-term matching aligns full-pinyin readings with keystrokes; not in shuangpin.
         let matches = domains.isEmpty || candidateSettings.scheme.isShuangpin ? []
             : (try? lexicon?.mixedMatches(in: input, enabled: domains, syllables: Self.syllables)) ?? []
-        let mixed = mixedCandidates(for: input, matches: matches, limit: limit)
+        var mixed = mixedCandidates(for: input, matches: matches, limit: limit)
+        let names = latinNames(in: input, snapshot: snapshot).names
+        if !names.isEmpty, !names.allSatisfy({ name in matches.contains { $0.range.contains(name.range) } }) {
+            mixed += mixedCandidates(for: input, matches: names, limit: limit)
+        }
         // Restore the full composition last. Rime candidate actions refer to its live session.
-        let base = baseCandidates(for: input, limit: limit)
+        let base: [String]
+        if input.utf8.contains(where: { (48...57).contains($0) }) {
+            // Sending digits to a live Rime session would select an unrelated row.
+            displayed = [.literal]
+            maxLocalCandidateLength = 0
+            base = [input]
+        } else {
+            base = baseCandidates(for: input, limit: limit, snapshot: snapshot)
+        }
         let baseActions = displayed
         guard limit > 0 else { return [] }
         let termCode = domains.isEmpty ? "" : (candidateSettings.scheme.isShuangpin ? lookupCode(for: input) : input)
@@ -1107,7 +1462,7 @@ final class PinyinEngine {
             } else {
                 let offset = i - layout.mixed_end
                 words.append(offset == terms.count ? input : terms[offset])
-                actions.append(.literal)
+                actions.append(offset == terms.count ? .literal : .domain)
             }
         }
         displayed = actions
@@ -1135,7 +1490,11 @@ final class PinyinEngine {
         guard cursor > input.startIndex else { return [] }
         let tail = suffix(from: cursor)
         if tail.isEmpty { return Array(partials.reversed()) }
-        let endings = baseCandidates(for: tail, limit: min(9, limit))
+        var endings = baseCandidates(for: tail, limit: min(9, limit))
+        if menuReranker != nil, endings.count >= 2 {
+            var labels = [String?](repeating: nil, count: endings.count)
+            applyNeuralRerank(input: tail, context: prefix, words: &endings, annotations: &labels)
+        }
         var finished = [(String, String)]()
         for (i, word) in endings.enumerated() where word != tail {
             if let rest = menuRemainder(after: i), tail.hasSuffix(rest) {
@@ -1146,9 +1505,9 @@ final class PinyinEngine {
         return Array(finished.prefix(1)) + partials.reversed() + finished.dropFirst()
     }
 
-    private func baseCandidates(for input: String, limit: Int) -> [String] {
+    private func baseCandidates(for input: String, limit: Int, snapshot: PinyinLexicon.PersonalWordIndex? = nil) -> [String] {
         guard limit > 0, input.contains(where: { $0.isUppercase }) else {
-            return plainCandidates(for: input, limit: limit)
+            return plainCandidates(for: input, limit: limit, snapshot: snapshot)
         }
         // Preserve standalone English words, including mixed-case names such as iPhone.
         if Self.isEnglishWord(input[...]) {
@@ -1260,10 +1619,10 @@ final class PinyinEngine {
         return valid
     }
 
-    private func plainCandidates(for input: String, limit: Int) -> [String] {
+    private func plainCandidates(for input: String, limit: Int, snapshot: PinyinLexicon.PersonalWordIndex? = nil) -> [String] {
         // Check for external changes once per lookup. The tail, exact and prefix
         // matches must all come from the same revision of the personal lexicon.
-        let index = input.isEmpty || limit <= 0 ? nil : try? lexicon?.personalWordIndex()
+        let index = input.isEmpty || limit <= 0 ? nil : snapshot ?? (try? lexicon?.personalWordIndex(lookup: lookupCode(for: input)))
         let tails = personalTailCandidates(for: input, limit: limit, in: index)
         var words = rimeAndPersonalCandidates(for: input, limit: limit, in: index)
         guard !tails.isEmpty else { return words }
@@ -1293,7 +1652,7 @@ final class PinyinEngine {
     /// or more characters after a head. Other matches follow the first ordinary candidate.
     private func personalTailCandidates(for input: String, limit: Int,
                                         in index: PinyinLexicon.PersonalWordIndex?) -> [(text: String, word: PinyinWord, leads: Bool)] {
-        guard limit > 1, let index, !index.entries.isEmpty else { return [] }
+        guard limit > 1, let index, !index.isEmpty else { return [] }
         let shuangpin = decoder
         let raw = Array(input.lowercased().utf8)
         // Key positions in the raw input, skipping separators.
@@ -1407,7 +1766,7 @@ final class PinyinEngine {
         words.reserveCapacity(capacity)
         displayed.reserveCapacity(capacity)
         var code = ""
-        if let index, !index.entries.isEmpty {
+        if let index, !index.isEmpty {
             code = shuangpin == nil
                 ? (input.utf8.contains(39) ? input.replacingOccurrences(of: "'", with: "") : input)
                 : lookupCode(for: input)
@@ -1589,7 +1948,8 @@ final class PinyinEngine {
     func remainder(after index: Int) -> String? {
         guard displayed.indices.contains(index) else { return nil }
         if case .segment(let rest) = displayed[index] { return rest }
-        guard case .rime(let source, let rimeIndex, _) = displayed[index] else { return "" }
+        guard case .rime(let source, let rimeIndex, let saved) = displayed[index] else { return "" }
+        if replay != nil { return saved }
         let current = preview(session: source, index: rimeIndex)
         if source == englishSession, let menuSnapshot,
            current?.word != menuSnapshot.words[index] || current?.suffix != "" {
@@ -1612,17 +1972,35 @@ final class PinyinEngine {
         return (String(cString: selected), suffix)
     }
 
-    func select(_ index: Int) -> String? {
+    func select(_ index: Int, learningAfter context: String? = nil) -> String? {
+        if let page = replay {
+            guard page.words.indices.contains(index), let covered = remainder(after: index) else { return nil }
+            let words = candidates(for: page.input, limit: initialCandidateLimit, context: page.context,
+                                   following: page.following, deferHints: true)
+            guard words.indices.contains(index), words[index] == page.words[index],
+                  remainder(after: index) == covered else {
+                displayed.removeAll()
+                endEdits()
+                return nil
+            }
+        }
         guard let rest = remainder(after: index) else { return nil }
+        endEdits()
+        Self.selectionGeneration.withLock { $0 &+= 1 }
         switch displayed[index] {
         case .imported(let word), .completion(let word):
             try? lexicon?.learn(word)
-        case .literal, .segment, .emoji, .radical, .expansion: break
+        case .literal, .domain, .segment, .emoji, .radical, .expansion: break
         case .rime(let source, let rimeIndex, _):
             guard api.select_candidate(source, rimeIndex) != 0 else { return nil }
             if source == englishSession { Self.englishPages.withLock { $0.removeAll(keepingCapacity: true) } }
             var commit = ai_rime_commit()
             if api.get_commit(source, &commit) != 0 { _ = api.free_commit(&commit) }
+        }
+        if let context, rest.isEmpty, candidateSettings.neuralRerankEnabled,
+           let menuSnapshot, menuSnapshot.words.indices.contains(index),
+           exactChoice(at: index, term: menuSnapshot.words[index], code: lookupCode(for: menuSnapshot.input)) {
+            try? lexicon?.recordContextChoice(after: context, term: menuSnapshot.words[index])
         }
         menuSnapshot = nil
         pendingHints = nil
@@ -1749,11 +2127,36 @@ extension PinyinEngine {
         return raw
     }
 
+    /// A scheduling hint only. An incomplete syllable can still be a valid
+    /// abbreviation, so never use this to reject a local conversion.
+    func endsOnSyllable(_ input: String) -> Bool {
+        let boundary = input.lastIndex { !$0.isLowercase && $0 != ";" }
+        let tail = input[(boundary.map { input.index(after: $0) } ?? input.startIndex)...]
+        guard !tail.isEmpty else { return false }
+        if candidateSettings.scheme.isShuangpin { return decoder?.decode(String(tail))?.isComplete == true }
+        return Self.syllableTable.index?.covers(tail) == true
+    }
+
     /// Keep the same Latin boundaries as ordinary candidates. Never send shuangpin keys as full pinyin.
     func sentenceSegments(_ input: String) -> [(text: String, literal: Bool)] {
         guard !input.isEmpty, input.utf8.count <= 192,
               candidateSettings.scheme.isShuangpin || !Self.isEnglishWord(input[...]) else { return [] }
         var parts = [(text: String, literal: Bool)]()
+        let names = latinNames(in: input).names
+        if !names.isEmpty {
+            var cursor = input.startIndex
+            func appendPinyin(until end: String.Index) {
+                let code = input[cursor..<end].trimmingCharacters(in: CharacterSet(charactersIn: "'"))
+                if !code.isEmpty { parts.append((code, false)) }
+            }
+            for name in names {
+                appendPinyin(until: name.range.lowerBound)
+                parts.append((name.text, true))
+                cursor = name.range.upperBound
+            }
+            appendPinyin(until: input.endIndex)
+            return parts.contains(where: { !$0.literal }) ? parts : []
+        }
         let expanded = candidateSettings.scheme.isShuangpin ? input : recognizingAbbreviation(in: input)
         var rest = expanded[...]
         while let first = rest.first {

@@ -82,6 +82,16 @@ def invoke(job, iteration):
         raise SystemExit("Output mismatch in " + str(base))
     if not (run / (job + "-reference.json")).exists():
         save(run / (job + "-reference.json"), checks)
+    if job == "warm":
+        # CoreWarm captures the host state after each timed key. Its empty
+        # client is reset between words, so one marked UTF-16 unit is a start.
+        durations = next(m["samples_ns"] for m in obj["metrics"] if m["scene"] == "warm")
+        states = [s for s in checks if "marked" in s]
+        if len(states) != len(durations) or any(s["marked"][1] <= 0 for s in states):
+            raise SystemExit("Missing marked range in timed host samples")
+        for first, scene in [(True, "warm_first"), (False, "warm_continuation")]:
+            times = [t for t, s in zip(durations, states) if (s["marked"][1] == 1) == first]
+            obj["metrics"].append(dict(scene=scene, samples_ns=times))
     obj["sha256"] = hashlib.sha256(json.dumps(checks, sort_keys=True).encode()).hexdigest()
     obj["verified"] = len(checks)
     save(base.with_suffix(".json"), obj)

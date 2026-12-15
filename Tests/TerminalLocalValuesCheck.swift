@@ -32,6 +32,17 @@ struct TerminalLocalValuesCheck {
         precondition(TerminalLocalValues.load(.paths, directory: root.path, pid: getpid()).paths.isEmpty)
         precondition(TerminalLocalValues.load(.paths, directory: cwd, pid: -1).paths.isEmpty)
         precondition(TerminalLocalValues.load(.paths, directory: cwd + "/..", pid: getpid()).paths.isEmpty)
+        var snapshot: TerminalLocalValues.Snapshot?
+        func filtered(_ source: TerminalCompletionRules.Source) -> TerminalCompletionRules.LocalValues {
+            TerminalLocalValues.load(source, directory: cwd, pid: getpid(), snapshot: &snapshot)
+        }
+        precondition(filtered(.paths).paths == ["file.txt", "src/"] && snapshot != nil)
+        precondition(filtered(.directories).directories == ["src/"])
+        try files.createDirectory(at: project.appendingPathComponent("test"), withIntermediateDirectories: false)
+        precondition(filtered(.directories).directories == ["src/", "test/"])
+        try files.removeItem(at: project.appendingPathComponent("test"))
+        precondition(filtered(.directories).directories == ["src/"])
+        precondition(TerminalLocalValues.load(.paths, directory: cwd, pid: -1, snapshot: &snapshot).paths.isEmpty && snapshot == nil)
         let peer = Process()
         peer.executableURL = URL(fileURLWithPath: "/bin/sleep")
         peer.arguments = ["5"]
@@ -45,6 +56,9 @@ struct TerminalLocalValuesCheck {
         let manifest = #"{"scripts":{"build":"not executed","start:dev":"true","bad\nname":"test","invalid":123}}"#
         try write("package.json", manifest)
         precondition(load(.scripts).scripts == ["build", "start:dev"])
+        precondition(filtered(.scripts).scripts == ["build", "start:dev"])
+        try write("package.json", manifest.replacingOccurrences(of: "build", with: "serve"))
+        precondition(filtered(.scripts).scripts == ["serve", "start:dev"])
         try write("package.json", """
         {"dependencies":{"scripts":{"nested":"ignored"}},"scripts":{
             "null":null,"number":1,"array":["ignored"],"object":{"key":"value"},"flag":true,

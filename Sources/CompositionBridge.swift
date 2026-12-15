@@ -43,6 +43,8 @@ final class CompositionBridge {
 
     func reconvert(_ keys: String) -> Bool { apply(AIME_RECONVERT, text: keys) == .edit }
 
+    func insertCommandSpace() -> Bool { apply(AIME_COMMAND_SPACE) == .edit }
+
     func delete(backward: Bool) -> Bool { apply(backward ? AIME_BACKSPACE : AIME_DELETE) == .edit }
 
     func move(left: Bool, boundary: Int?) -> Change {

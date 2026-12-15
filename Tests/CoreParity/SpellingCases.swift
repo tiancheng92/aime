@@ -101,6 +101,8 @@ enum SpellingCases {
                   actual.suffix.count == bytes.count + 1, actual.prefix[0], actual.suffix[bytes.count] else {
                 fatalError("Syllable boundary mismatch for \(code), table size \(syllables.count)")
             }
+            let embedded = ("前" + code + "后").dropFirst().dropLast()
+            precondition(index.covers(embedded) == actual.prefix[bytes.count])
             if syllables.contains(code[...]) { precondition(actual.prefix[bytes.count]) }
             if actual.prefix[bytes.count] { precondition(!actual.suffix.dropLast().contains(true)) }
             if code.hasPrefix("xxx"), syllables.contains(code.dropFirst(3)) { precondition(actual.suffix[3]) }
@@ -110,7 +112,7 @@ enum SpellingCases {
             }
         }
         for code in ["", "Ni", "a1", "xi'an", "lü", "a\0b"] {
-            guard index.edges(Array(code.utf8)) == nil else {
+            guard !index.covers(code[...]), index.edges(Array(code.utf8)) == nil else {
                 fatalError("Accepted invalid spelling \(code.debugDescription)")
             }
         }

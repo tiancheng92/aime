@@ -964,6 +964,12 @@ private enum AICheck {
         MockAI.reply = #"{"segments":[{"source":"Swift","text":"Swift"}]}"#
         let english = try await service.convert(spelling: "Swift", before: "", after: "", candidates: [])
         precondition(english == "Swift")
+        MockAI.reply = #"{"segments":[{"source":"jiancha","text":"检查"},{"source":"devflow","text":"DevFlow"},{"source":"aime","text":"AIME"},{"source":"clickhouse","text":"ClickHouse"},{"source":"k8s","text":"K8s"}]}"#
+        _ = try await service.convert(spelling: "jianchadevflowaimeclickhousek8s", before: "", after: "", candidates: [],
+                                      names: ["UnrelatedName", "DevFlow", "AIME", "ClickHouse", "K8s"])
+        let prompt = try MockAI.fields().text
+        let names = try JSONSerialization.jsonObject(with: Data(prompt.utf8)) as! [String: Any]
+        precondition(names["names"] as? [String] == ["DevFlow", "AIME", "ClickHouse"] && !prompt.contains("UnrelatedName"))
         for invalid in [
             "你", #"{"segments":[]}"#, #"{"segments":[{"source":"n","text":"你"}]}"#,
             #"{"segments":[{"source":"ni","text":""}]}"#,

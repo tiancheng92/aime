@@ -13,18 +13,43 @@ enum AbbreviationAudit {
 /// One keyboard layout on one personal lexicon snapshot. IDs refer to the
 /// original entry order, even after a learn moves an entry up the ranked list.
 final class NativeAbbreviationIndex {
-    private typealias Entry = PinyinLexicon.PersonalWordIndex.Entry
+    typealias Entry = PinyinLexicon.PersonalWordIndex.Entry
     private let slots: [Entry]
-    private let handle: UnsafeMutableRawPointer
-    private let originalRank: UInt64
+    private final class Storage {
+        let handle: UnsafeMutableRawPointer
+        init(_ handle: UnsafeMutableRawPointer) { self.handle = handle }
+        deinit { aime_abbr_free(handle) }
+    }
+    private let storage: Storage
+    private let changes: PinyinLexicon.PersonalWordIndex.Changes
+    private var delta: NativeAbbreviationIndex?
+    private let syllables: Set<Substring>
+    private let decoder: ShuangpinDecoder?
+
+    func setDelta(_ snapshot: PinyinLexicon.PersonalWordIndex?) {
+        delta = snapshot.flatMap { NativeAbbreviationIndex(source: $0, syllables: syllables, decoder: decoder) }
+    }
 
     struct Hit {
         let start: Int
-        let words: [PinyinWord]
+        let entries: [Entry]
+        var words: [PinyinWord] { entries.map(\.word) }
     }
 
+    init(sharing template: NativeAbbreviationIndex, changes: PinyinLexicon.PersonalWordIndex.Changes) {
+        slots = template.slots
+        storage = template.storage
+        self.changes = changes
+        syllables = template.syllables
+        decoder = template.decoder
+    }
+
+    #if AIME_CORE_CHECK
+    var sharedStorageID: ObjectIdentifier { ObjectIdentifier(storage) }
+    #endif
+
     init?(source: PinyinLexicon.PersonalWordIndex, syllables: Set<Substring>, decoder: ShuangpinDecoder?) {
-        guard aime_core_abi_version() == 1, source.entries.count <= Int32.max, !syllables.isEmpty else { return nil }
+        guard aime_core_abi_version() == 1, source.base.count <= Int32.max, !syllables.isEmpty else { return nil }
         // The syllable set also includes readings the layout cannot type. Keep
         // these for longest-first splitting, then reject any unmappable unit.
         func packed(_ string: some StringProtocol) -> UInt32? {
@@ -46,7 +71,7 @@ final class NativeAbbreviationIndex {
                 } else { keys.append(0) }
             } else { keys.append(reading) }
         }
-        let entries = source.entries
+        let entries = source.base
         var bytes = [UInt8](), offsets: [UInt32] = [0], counts = [UInt8]()
         bytes.reserveCapacity(entries.count * 12)
         offsets.reserveCapacity(entries.count + 1)
@@ -64,25 +89,46 @@ final class NativeAbbreviationIndex {
         }
         guard let result = aime_abbr_create(bytes, bytes.count, offsets, offsets.count, counts,
                                              readings, keys, readings.count) else { return nil }
-        handle = result
+        storage = Storage(result)
         slots = entries
-        originalRank = source.rankRevision
+        changes = source.changes
+        self.syllables = syllables
+        self.decoder = decoder
+        if let added = source.delta { setDelta(added) }
         #if AIME_CORE_CHECK
         AbbreviationAudit.record("build")
         #endif
     }
 
-    deinit { aime_abbr_free(handle) }
 
     /// A miss is a hit at the end of the input. nil indicates an invalid response.
     func longest(_ keys: [UInt8], starts: ArraySlice<UInt32>, rank: UInt64, limit: Int) -> Hit? {
-        let miss = Hit(start: keys.count, words: [])
+        var remaining = starts
+        while !remaining.isEmpty {
+            guard let base = first(keys, starts: remaining, rank: rank, limit: limit) else { return nil }
+            let other = delta?.first(keys, starts: remaining, rank: rank, limit: limit)
+            let start = min(base.start, other?.start ?? keys.count)
+            let a = base.start == start ? base.entries : []
+            let b = other?.start == start ? other?.entries ?? [] : []
+            if !a.isEmpty || !b.isEmpty || start == keys.count {
+                if b.isEmpty { return Hit(start: start, entries: a) }
+                if a.isEmpty { return Hit(start: start, entries: b) }
+                return Hit(start: start, entries: Array((a + b).sorted { $0.precedes($1) }.prefix(limit)))
+            }
+            // All matching base IDs at this boundary were deleted.
+            remaining = remaining.drop(while: { $0 <= start })
+        }
+        return Hit(start: keys.count, entries: [])
+    }
+
+    private func first(_ keys: [UInt8], starts: ArraySlice<UInt32>, rank: UInt64, limit: Int) -> Hit? {
+        let miss = Hit(start: keys.count, entries: [])
         guard !starts.isEmpty, !slots.isEmpty, limit > 0 else { return miss }
-        let rerank = rank != originalRank
+        let rerank = rank != 0
         var start = UInt32.max
         func query(_ output: UnsafeMutableBufferPointer<UInt32>) -> Int {
             starts.withUnsafeBufferPointer {
-                Int(aime_abbr_lookup(handle, keys, keys.count, $0.baseAddress, $0.count, &start,
+                Int(aime_abbr_lookup(storage.handle, keys, keys.count, $0.baseAddress, $0.count, &start,
                                      output.baseAddress, output.count, rerank ? 1 : 0))
             }
         }
@@ -98,7 +144,7 @@ final class NativeAbbreviationIndex {
             for id in ids {
                 guard id < slots.count, previous == nil || id > previous! else { return nil }
                 previous = id
-                let entry = slots[Int(id)]
+                guard let entry = changes.current(slots[Int(id)]) else { continue }
                 if !rerank { best.append(entry); continue }
                 // Only the top few are needed, even for thousands of identical abbreviations.
                 if best.count == limit {
@@ -107,7 +153,7 @@ final class NativeAbbreviationIndex {
                 }
                 best.insert(entry, at: best.firstIndex { entry.precedes($0) } ?? best.count)
             }
-            return Hit(start: Int(start), words: best.map(\.word))
+            return Hit(start: Int(start), entries: best)
         }
         return withUnsafeTemporaryAllocation(of: UInt32.self, capacity: capacity) { small in
             let n = query(small)

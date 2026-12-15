@@ -93,6 +93,7 @@ final class PinyinSettingsPane: NSObject {
     private let predictionCountMenu = NSPopUpButton()
     private let predictionHint = SettingsLayout.caption("")
     private lazy var clearHabitsButton = NSButton(title: "清除…", target: self, action: #selector(clearPredictionHabits))
+    private lazy var clearChoicesButton = NSButton(title: "清除选词偏好…", target: self, action: #selector(clearContextChoices))
     private lazy var neuralRerankToggle = NSButton(checkboxWithTitle: "上下文神经重排", target: self, action: #selector(changeNeuralRerank))
     private let learningCount = NSTextField(string: "3")
     private var savedDictionary = PinyinDictionary.wanxiang
@@ -290,8 +291,13 @@ final class PinyinSettingsPane: NSObject {
         SettingsLayout.group("拼音与整句", symbol: "character.cursor.ibeam", tint: .systemBlue, in: left,
                              rows: [schemeRow, sentenceRow, sentenceHint], separated: false, rowSpacing: 10, spacingAfter: 17)
 
-        neuralRerankToggle.toolTip = "使用内置知意 CoreML 模型结合光标前文实时优化候选顺序，完全离线运行于 Apple 神经网络引擎。"
-        let rerankRow = SettingsLayout.toggleRow(neuralRerankToggle, detail: "根据前文在本机优化候选顺序。")
+        neuralRerankToggle.toolTip = "知意模型在本机结合前后文重排候选。手动选词时只记录前两个汉字、所选短词、次数和日期。关闭后停止学习和使用偏好，已有记录保留。"
+        clearChoicesButton.controlSize = .small
+        clearChoicesButton.setAccessibilityLabel("清除选词偏好")
+        let ranking = SettingsLayout.toggleRow(neuralRerankToggle, detail: "本机学习短词对，关闭后停用。")
+        let rerankRow = NSStackView(views: [ranking, clearChoicesButton])
+        rerankRow.alignment = .top
+        rerankRow.spacing = 6
         let correctionRow = SettingsLayout.toggleRow(correctionToggle, detail: "拼音打错时，在本机尝试纠正并推荐候选。")
         let hintRow = SettingsLayout.toggleRow(correctionHintToggle, detail: "在候选词旁标出读音，例如「角色 jué sè」。")
         let followupRow = SettingsLayout.toggleRow(followupCorrectionToggle, detail: "在本机结合后文检查刚上屏的同音词，确认后才替换。")
@@ -747,6 +753,26 @@ final class PinyinSettingsPane: NSObject {
         let habits = (try? store?.predictionHabitCount()) ?? 0
         clearHabitsButton.title = habits > 0 ? "清除 \(habits) 条…" : "清除…"
         clearHabitsButton.isEnabled = store != nil && habits > 0
+        clearChoicesButton.isEnabled = ((try? store?.contextChoiceCount()) ?? 0) > 0
+    }
+
+    @objc private func clearContextChoices() {
+        guard let store, let window = clearChoicesButton.window, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "清除选词偏好？"
+        alert.informativeText = "删除本机学习的上下文选词、后文纠错及个人错拼偏好，包括确认次数和日期。个人词库、置顶和下一词预测习惯保留。"
+        alert.addButton(withTitle: "清除")
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            do {
+                let removed = try store.clearContextChoices()
+                messageText = "已清除 \(removed) 条选词偏好。"
+            } catch {
+                messageText = error.localizedDescription
+            }
+            updatePredictionControls()
+        }
     }
 
     @objc private func clearPredictionHabits() {
@@ -910,6 +936,20 @@ final class PinyinSettingsPane: NSObject {
         } else if !preview.words.isEmpty {
             summary += "\n" + preview.words.prefix(5).map(\.text).joined(separator: "、")
         }
+        summary += "\n现有 \(preview.unchanged.count) 条保留原权重，文件内重复 \(preview.inFileDuplicates) 条。不会移除其他词条。"
+        let list = NSScrollView(frame: NSRect(x: 0, y: 0, width: 360, height: 144))
+        list.hasVerticalScroller = true
+        let details = NSTextView(frame: list.contentView.bounds)
+        details.isEditable = false
+        details.isVerticallyResizable = true
+        details.autoresizingMask = [.width]
+        details.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        details.string = (preview.words.map { "+  \($0.text)\t\($0.code)" }
+            + preview.unchanged.map { "=  \($0.text)\t\($0.code)" }
+            + preview.invalidLines.map { "!  第 \($0) 行无效" }).joined(separator: "\n")
+        details.setAccessibilityLabel("词库导入差异")
+        list.documentView = details
+        alert.accessoryView = list
         alert.informativeText = summary
         alert.addButton(withTitle: canSave ? "确认导入" : "关闭")
         if canSave { alert.addButton(withTitle: "取消") }

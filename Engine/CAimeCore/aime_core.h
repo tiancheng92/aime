@@ -28,7 +28,8 @@ typedef struct AimePreedit {
 } AimePreedit;
 enum {
     AIME_RESET = 0, AIME_INSERT, AIME_RECONVERT, AIME_BACKSPACE, AIME_DELETE,
-    AIME_LEFT, AIME_RIGHT, AIME_SYLLABLE_LEFT, AIME_SYLLABLE_RIGHT, AIME_CHOOSE
+    AIME_LEFT, AIME_RIGHT, AIME_SYLLABLE_LEFT, AIME_SYLLABLE_RIGHT, AIME_CHOOSE,
+    AIME_COMMAND_SPACE
 };
 void *aime_composition_create(void);
 void aime_composition_free(void *handle);
@@ -306,6 +307,20 @@ void aime_personal_free(void *handle);
  * Supply capacity writable IDs disjoint from inputs, or NULL for capacity 0. */
 int32_t aime_personal_lookup(const void *handle, const uint8_t *code, size_t len,
                             uint8_t mode, uint32_t *out, size_t capacity);
+
+/* Match names in 3..192 lowercase ASCII keys, digits and apostrophes.
+ * Each nullable dictionary is an aime_personal_create snapshot of names.
+ * Results have exclusive byte ends and IDs in the originating snapshot.
+ * In digit mode, input ends in a digit. Return 1 to compose that key or 0
+ * for ordinary selection, without touching out. Handles stay live and
+ * output storage is disjoint. Errors: -1 invalid, -2 capacity, -3 internal. */
+typedef struct {
+    uint8_t start, end, domain;
+    uint32_t id;
+} AimeLatinHit;
+int32_t aime_latin_matches(const void *syllables, const void *personal,
+                          const void *domains, const uint8_t *input, size_t len,
+                          uint8_t digit, AimeLatinHit *out, size_t capacity);
 
 /* Copy an immutable abbreviation snapshot. offsets contains n+1 nondecreasing
  * offsets from 0 to len, counts has n bytes (2..12 units, 0 skips the row).

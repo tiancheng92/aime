@@ -48,6 +48,7 @@ enum LoginSelectionCheck {
         // Secure input can last much longer than the previous three-second window.
         state = atLock(mode)
         precondition(state.unlock(at: 10))
+        precondition(state.recoveryStatus == "等待桌面就绪")
         precondition(!state.unlock(at: 12) && state.retryDelay(at: 10.1) == 0.1)
         precondition(!state.observe(source: abc, desktopReady: false, sourceChanged: true))
         precondition(state.canContinue(at: 55, lastInputAt: 9) && state.retryDelay(at: 55) == 0.5)
@@ -55,6 +56,7 @@ enum LoginSelectionCheck {
         precondition(state.awaitingDesktop, "输入源暂不可选时应保留恢复机会")
         precondition(state.observe(source: abc, desktopReady: true, sourceChanged: false))
         let first = state.requestID
+        precondition(state.recoveryStatus.contains("正在恢复"))
         precondition(!state.unlock(at: 60) && state.isCurrent(first))
         precondition(!state.canContinue(at: 10 + UnlockSelection.maxWait, lastInputAt: 9))
         precondition(!state.canContinue(at: 56, lastInputAt: 55), "AIME 已收到输入后不能再次选择")
@@ -65,6 +67,7 @@ enum LoginSelectionCheck {
         state.complete(first, restored: true)
         precondition(state.isCurrent(second), "过期回调不能结束新的请求")
         state.complete(second, restored: true)
+        precondition(state.recoveryStatus == "已恢复 AIME")
         precondition(!state.restoring && !state.observe(source: mode, desktopReady: true, sourceChanged: false))
 
         // A successful recovery is the remembered choice for the next lock.
@@ -76,6 +79,7 @@ enum LoginSelectionCheck {
             state.complete(state.requestID, restored: false)
         }
         precondition(!state.restoring, "当前应用拒绝恢复时不得持续重试")
+        precondition(state.recoveryStatus.contains("未能恢复"))
 
         state = atLock(mode)
         state.unlock()

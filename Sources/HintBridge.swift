@@ -22,22 +22,31 @@ enum NativeHints {
     /// returned annotations are UTF-8, each prefixed by its byte length.
     static func batch(_ requests: [Request], mask: Int, table: Data, annotations: inout [String?]) -> Bool {
         guard compatible, (1...256).contains(requests.count), (0...2047).contains(mask) else { return false }
-        var packet = [UInt8]()
-        packet.reserveCapacity(requests.count * 24)
+        var size = 0
         for request in requests {
             let word = request.word.utf8, input = request.input.utf8
             guard annotations.indices.contains(request.index), (1...32).contains(word.count),
                   (1...192).contains(input.count) else { return false }
-            packet.append(UInt8(word.count))
-            packet.append(UInt8(input.count))
-            packet.append(request.force ? 1 : 0)
-            packet.append(contentsOf: word)
-            packet.append(contentsOf: input)
+            size += 3 + word.count + input.count
         }
-        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: requests.count * 128) { out in
+        // A single bounded scratch region, split into non-overlapping input
+        // and output slices. Neither pointer escapes the synchronous batch.
+        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: size + requests.count * 128) { scratch in
+            guard let packet = scratch.baseAddress else { return false }
+            var cursor = packet
+            for request in requests {
+                let word = request.word.utf8, input = request.input.utf8
+                cursor[0] = UInt8(word.count)
+                cursor[1] = UInt8(input.count)
+                cursor[2] = request.force ? 1 : 0
+                _ = UnsafeMutableBufferPointer(start: cursor + 3, count: word.count).initialize(from: word)
+                _ = UnsafeMutableBufferPointer(start: cursor + 3 + word.count, count: input.count).initialize(from: input)
+                cursor += 3 + word.count + input.count
+            }
+            let out = UnsafeMutableBufferPointer(rebasing: scratch[size...])
             let length = table.withUnsafeBytes { bytes in
                 Int(aime_hints_batch(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count,
-                                     packet, packet.count, requests.count, UInt32(mask), out.baseAddress, out.count))
+                                     packet, size, requests.count, UInt32(mask), out.baseAddress, out.count))
             }
             guard (requests.count...out.count).contains(length) else { return false }
             var pos = 0

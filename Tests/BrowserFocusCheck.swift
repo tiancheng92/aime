@@ -3,6 +3,11 @@ import Foundation
 @main
 struct BrowserFocusCheck {
     static func main() {
+        precondition(InputFocus.pollInterval(idle: 0, browser: false, confirmed: true) == 0.45)
+        precondition(InputFocus.pollInterval(idle: 20, browser: true, confirmed: true) == 0.45)
+        precondition(InputFocus.pollInterval(idle: 20, browser: false, confirmed: false) == 0.45)
+        let idleRate = InputFocus.pollInterval(idle: 20, browser: false, confirmed: true)
+        precondition(idleRate > 0.45 && idleRate < 0.85)
         let viewer: [String: Any] = ["CFBundleTypeRole": "Viewer", "LSItemContentTypes": ["public.html"]]
         let editor: [String: Any] = ["CFBundleTypeRole": "Editor", "CFBundleTypeExtensions": ["html"]]
         precondition(InputFocus.browserCandidate(http: true, https: true, documents: []))
