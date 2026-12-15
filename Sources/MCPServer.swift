@@ -4,12 +4,20 @@ import Foundation
 /// Lets AI agents (Claude Code, Codex, Cursor, Antigravity, etc.) generate, import,
 /// search, and manage AIME's personal and domain lexicons directly.
 final class MCPServer {
-    static let supportedProtocolVersions = ["2025-06-18", "2025-03-26", "2024-11-05"]
-    static let defaultProtocolVersion = "2025-03-26"
+    static let protocolVersion = "2026-07-28"
+    private static let legacyVersions = ["2025-06-18", "2025-03-26", "2024-11-05"]
+    private static let supportedVersions = [protocolVersion] + legacyVersions
+    private static let capabilities = ["tools": ["listChanged": false], "prompts": ["listChanged": false]]
+    private static let instructions = "AIME 是 macOS 原生智能中文输入法。你可以使用 import_words 批量为用户导入游戏装备、专有名词或领域词库（例如《暗黑破坏神4》装备与词缀名），写入后无需重启输入法即可立即生效。若不确定多音字读音，请显式传入准确的纯小写无声调拼音 code（ü 用 v 表示，如 lv），否则省略 code 时将自动生成普通话拼音。"
 
     private let databaseURL: URL
     private let domainDatabaseURL: URL?
     private let version: String
+    private var legacyInitialized = false
+
+    private var serverInfo: [String: String] {
+        ["name": "aime", "title": "AIME 输入法词库服务", "version": version]
+    }
 
     init(databaseURL: URL = PinyinLexicon.settingsURL,
          domainDatabaseURL: URL? = PinyinLexicon.bundledDomains,
@@ -135,72 +143,106 @@ final class MCPServer {
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return encodeJSON(errorResponse(id: NSNull(), code: -32700, message: "Parse error: invalid JSON"))
         }
-        let id = object["id"]
-        let isNotification = id == nil
+        // A notification must never dispatch a mutating tool or initialize a legacy session.
+        guard let id = object["id"] else { return nil }
+        guard object["jsonrpc"] as? String == "2.0",
+              id is String || (id is Int && CFGetTypeID(id as CFTypeRef) != CFBooleanGetTypeID()) else {
+            return encodeJSON(errorResponse(id: NSNull(), code: -32600, message: "Invalid Request"))
+        }
+        func failure(_ code: Int, _ message: String, data: [String: Any]? = nil) -> String {
+            encodeJSON(errorResponse(id: id, code: code, message: message, data: data))
+        }
         guard let method = object["method"] as? String else {
-            return isNotification ? nil : encodeJSON(errorResponse(id: id ?? NSNull(), code: -32600, message: "Invalid Request: missing method"))
+            return failure(-32600, "Invalid Request: missing method")
         }
         let params = object["params"] as? [String: Any] ?? [:]
+        let meta = params["_meta"] as? [String: Any]
+        let requested = meta?["io.modelcontextprotocol/protocolVersion"]
+        let clientCapabilities = meta?["io.modelcontextprotocol/clientCapabilities"]
+
+        // Only pre-2026 clients negotiate via initialize. Shared stdio requests
+        // supply their own version and capabilities, even without discovery.
+        if method == "initialize", requested == nil, clientCapabilities == nil {
+            let offered = params["protocolVersion"] as? String
+            let negotiated = offered.flatMap { Self.legacyVersions.contains($0) ? $0 : nil } ?? "2025-03-26"
+            legacyInitialized = true
+            return encodeJSON(successResponse(id: id, result: [
+                "protocolVersion": negotiated, "capabilities": Self.capabilities,
+                "serverInfo": serverInfo, "instructions": Self.instructions
+            ]))
+        }
+        let modern = !legacyInitialized || method == "server/discover" || requested != nil || clientCapabilities != nil
+        if modern {
+            guard let requested = requested as? String, clientCapabilities is [String: Any] else {
+                return failure(-32602, "Expected protocolVersion and clientCapabilities in params._meta")
+            }
+            guard requested == Self.protocolVersion else {
+                return failure(-32022, "Unsupported protocol version",
+                               data: ["requested": requested, "supported": Self.supportedVersions])
+            }
+        }
+
+        func success(_ result: [String: Any], cacheable: Bool = false) -> String {
+            var result = result
+            if modern {
+                result["resultType"] = "complete"
+                result["_meta"] = ["io.modelcontextprotocol/serverInfo": serverInfo]
+                if cacheable {
+                    result["ttlMs"] = 0
+                    result["cacheScope"] = "private"
+                }
+            }
+            return encodeJSON(successResponse(id: id, result: result))
+        }
 
         switch method {
-        case "initialize":
-            let requested = params["protocolVersion"] as? String
-            let negotiated = requested.flatMap { Self.supportedProtocolVersions.contains($0) ? $0 : nil }
-                ?? Self.defaultProtocolVersion
-            let result: [String: Any] = [
-                "protocolVersion": negotiated,
-                "capabilities": [
-                    "tools": ["listChanged": false],
-                    "prompts": ["listChanged": false]
-                ],
-                "serverInfo": [
-                    "name": "aime",
-                    "title": "AIME 输入法词库服务",
-                    "version": version
-                ],
-                "instructions": "AIME 是 macOS 原生智能中文输入法。你可以使用 import_words 批量为用户导入游戏装备、专有名词或领域词库（例如《暗黑破坏神4》装备与词缀名），写入后无需重启输入法即可立即生效。若不确定多音字读音，请显式传入准确的纯小写无声调拼音 code（ü 用 v 表示，如 lv），否则省略 code 时将自动生成普通话拼音。"
-            ]
-            return isNotification ? nil : encodeJSON(successResponse(id: id!, result: result))
-
-        case "notifications/initialized", "notifications/cancelled":
-            return nil
+        case "server/discover":
+            return success(["supportedVersions": Self.supportedVersions, "capabilities": Self.capabilities,
+                            "instructions": Self.instructions], cacheable: true)
 
         case "ping":
-            return isNotification ? nil : encodeJSON(successResponse(id: id!, result: [:]))
+            return success([:])
 
         case "tools/list":
-            return isNotification ? nil : encodeJSON(successResponse(id: id!, result: ["tools": Self.toolDefinitions()]))
+            return success(["tools": Self.toolDefinitions()], cacheable: true)
 
         case "tools/call":
             guard let name = params["name"] as? String else {
-                return isNotification ? nil : encodeJSON(errorResponse(id: id!, code: -32602, message: "Missing tool name"))
+                return failure(-32602, "Missing tool name")
+            }
+            guard Self.toolNames.contains(name) else {
+                return failure(-32602, "Unknown tool: \(name)")
+            }
+            guard params["arguments"] == nil || params["arguments"] is [String: Any] else {
+                return failure(-32602, "Expected an arguments object")
             }
             let args = params["arguments"] as? [String: Any] ?? [:]
-            let result = executeTool(name: name, arguments: args)
-            return isNotification ? nil : encodeJSON(successResponse(id: id!, result: result))
+            return success(executeTool(name: name, arguments: args))
 
         case "prompts/list":
-            return isNotification ? nil : encodeJSON(successResponse(id: id!, result: ["prompts": Self.promptDefinitions()]))
+            return success(["prompts": Self.promptDefinitions()], cacheable: true)
 
         case "prompts/get":
             guard let name = params["name"] as? String else {
-                return isNotification ? nil : encodeJSON(errorResponse(id: id!, code: -32602, message: "Missing prompt name"))
+                return failure(-32602, "Missing prompt name")
             }
             let args = params["arguments"] as? [String: Any] ?? [:]
             if let prompt = buildPrompt(name: name, arguments: args) {
-                return isNotification ? nil : encodeJSON(successResponse(id: id!, result: prompt))
+                return success(prompt)
             }
-            return isNotification ? nil : encodeJSON(errorResponse(id: id!, code: -32602, message: "Unknown prompt: \(name)"))
+            return failure(-32602, "Unknown prompt: \(name)")
 
         case "resources/list":
-            return isNotification ? nil : encodeJSON(successResponse(id: id!, result: ["resources": []]))
+            return success(["resources": []], cacheable: true)
 
         default:
-            return isNotification ? nil : encodeJSON(errorResponse(id: id!, code: -32601, message: "Method not found: \(method)"))
+            return failure(-32601, "Method not found: \(method)")
         }
     }
 
     // MARK: - Tool Definitions
+
+    private static let toolNames = Set(toolDefinitions().compactMap { $0["name"] as? String })
 
     static func toolDefinitions() -> [[String: Any]] {
         [
@@ -553,8 +595,10 @@ final class MCPServer {
         ["jsonrpc": "2.0", "id": id, "result": result]
     }
 
-    private func errorResponse(id: Any, code: Int, message: String) -> [String: Any] {
-        ["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": message]]
+    private func errorResponse(id: Any, code: Int, message: String, data: [String: Any]? = nil) -> [String: Any] {
+        var error: [String: Any] = ["code": code, "message": message]
+        error["data"] = data
+        return ["jsonrpc": "2.0", "id": id, "error": error]
     }
 
     private func encodeJSON(_ object: Any, pretty: Bool = false) -> String {

@@ -392,8 +392,18 @@ flowchart TD
 claude mcp add aime -- "$HOME/Library/Input Methods/AIME.app/Contents/MacOS/AIME" --mcp
 
 # Codex CLI
-codex mcp add aime -- "$HOME/Library/Input Methods/AIME.app/Contents/MacOS/AIME" --mcp
+codex mcp add aime --env CODEX_MCP_PROTOCOL_VERSION=2026-07-28 -- "$HOME/Library/Input Methods/AIME.app/Contents/MacOS/AIME" --mcp
 ```
+
+#### 在 Codex 中共享连接
+
+AIME 支持 [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) 的 `server/discover` 和逐请求版本校验，也保留旧客户端的 `initialize` 握手。可在「设置 → MCP 接入」点击「自检 MCP」确认版本和工具数量。
+
+在支持连接共享的 Codex 中，运行 `codex features list` 查看 `mcp_connection_sharing`。若已关闭，可执行 `codex features enable mcp_connection_sharing` 开启。
+
+要让同一 Codex 进程中不同项目的会话复用一个 AIME 服务，请用设置页的 Codex TOML 配置更新 `~/.codex/config.toml`。已通过上方命令注册的用户只需在 `[mcp_servers.aime]` 下添加 `cwd = "/"`，保留现有的 `command`、`args` 和 `env`。AIME 按用户目录定位词库，工作目录不影响词库路径。
+
+配置在重新连接后生效。各会话仍使用同一份个人词库，导入、删词和专业词库开关会影响所有会话。
 
 #### 6 个工具和 1 个提示词
 

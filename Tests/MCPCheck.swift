@@ -20,6 +20,66 @@ enum MCPCheck {
         String(decoding: try! JSONSerialization.data(withJSONObject: object), as: UTF8.self)
     }
 
+    static func request(_ method: String, id: String, client: String, params: [String: Any] = [:],
+                        version: String = "2026-07-28") -> String {
+        var params = params
+        params["_meta"] = [
+            "io.modelcontextprotocol/protocolVersion": version,
+            "io.modelcontextprotocol/clientCapabilities": [:],
+            "io.modelcontextprotocol/clientInfo": ["name": client, "version": "1"]
+        ] as [String: Any]
+        return encode(["jsonrpc": "2.0", "id": id, "method": method, "params": params])
+    }
+
+    static func checkSharedRequests(databaseURL: URL) {
+        let server = MCPServer(databaseURL: databaseURL, domainDatabaseURL: nil, version: "test")
+        func response(_ line: String) -> [String: Any] { decodeJSON(server.handleRequestLine(line)!) }
+
+        // Discovery is optional. A different client can discover and send calls on this same pipe.
+        for method in ["tools/list", "server/discover", "prompts/list", "resources/list", "ping"] {
+            let reply = response(request(method, id: method, client: method == "tools/list" ? "A" : "B"))
+            precondition(reply["id"] as? String == method)
+            let result = reply["result"] as! [String: Any]
+            precondition(result["resultType"] as? String == "complete")
+            let meta = result["_meta"] as! [String: Any]
+            let info = meta["io.modelcontextprotocol/serverInfo"] as! [String: String]
+            precondition(info["name"] == "aime" && info["version"] == "test")
+            if method != "ping" {
+                precondition(result["ttlMs"] as? Int == 0 && result["cacheScope"] as? String == "private")
+            }
+            if method == "server/discover" {
+                let versions = result["supportedVersions"] as! [String]
+                let caps = result["capabilities"] as! [String: Any]
+                precondition(versions.first == "2026-07-28" && versions.contains("2025-06-18"))
+                precondition(caps["tools"] != nil && caps["prompts"] != nil && result["instructions"] != nil)
+            }
+        }
+
+        // Invalid envelopes and one-way messages must not reach the lexicon.
+        let call: [String: Any] = ["name": "import_words", "arguments": ["words": [["text": "不应写入"]]]]
+        let unknown = response(request("tools/call", id: "missing", client: "A", params: ["name": "unknown"]))
+        precondition((unknown["error"] as? [String: Any])?["code"] as? Int == -32602)
+        let badVersion = response(request("tools/call", id: "bad", client: "B", params: call, version: "2099-01-01"))
+        let error = badVersion["error"] as! [String: Any]
+        let data = error["data"] as! [String: Any]
+        precondition(badVersion["id"] as? String == "bad" && error["code"] as? Int == -32022)
+        precondition(data["requested"] as? String == "2099-01-01" && (data["supported"] as? [String])?.first == "2026-07-28")
+        var malformed = decodeJSON(request("tools/call", id: "bad", client: "A", params: call))
+        malformed["id"] = nil
+        precondition(server.handleRequestLine(encode(malformed)) == nil)
+        malformed["id"] = 7
+        for meta in [[:], ["io.modelcontextprotocol/protocolVersion": "2026-07-28"],
+                     ["io.modelcontextprotocol/clientCapabilities": [:]]] as [[String: Any]] {
+            var params = call
+            params["_meta"] = meta
+            malformed["params"] = params
+            precondition((response(encode(malformed))["error"] as? [String: Any])?["code"] as? Int == -32602)
+        }
+        precondition(!FileManager.default.fileExists(atPath: databaseURL.path))
+        let valid = response(request("tools/list", id: "again", client: "A"))
+        precondition(((valid["result"] as? [String: Any])?["tools"] as? [[String: Any]])?.count == 6)
+    }
+
     static func main() throws {
         // 1. Pinyin normalization & auto-generation
         precondition(MCPServer.normalizePinyinCode("xie jiao zhi guan") == "xiejiaozhiguan")
@@ -41,17 +101,27 @@ enum MCPCheck {
         try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: temp) }
         let dbURL = temp.appendingPathComponent("settings.sqlite3")
-
-        let server = MCPServer(databaseURL: dbURL, domainDatabaseURL: domainDB, version: "0.4.0 (37)")
+        checkSharedRequests(databaseURL: dbURL)
 
         // 2. Protocol handshake & metadata
-        let initResp = decodeJSON(server.handleRequestLine(encode([
-            "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": ["protocolVersion": "2025-06-18", "capabilities": [:], "clientInfo": ["name": "test", "version": "1"]]
-        ]))!)
-        let initResult = initResp["result"] as! [String: Any]
-        precondition(initResult["protocolVersion"] as? String == "2025-06-18")
-        precondition((initResult["serverInfo"] as? [String: Any])?["name"] as? String == "aime")
+        func legacyServer(_ offered: String) -> MCPServer {
+            let legacy = MCPServer(databaseURL: dbURL, domainDatabaseURL: domainDB, version: "0.4.0 (37)")
+            let initResp = decodeJSON(legacy.handleRequestLine(encode([
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": ["protocolVersion": offered, "capabilities": [:], "clientInfo": ["name": "test", "version": "1"]]
+            ]))!)
+            let initResult = initResp["result"] as! [String: Any]
+            // The modern version can never be negotiated via the legacy handshake.
+            let expected = offered == "2026-07-28" ? "2025-03-26" : offered
+            precondition(initResult["protocolVersion"] as? String == expected)
+            precondition(initResult["resultType"] == nil && initResult["_meta"] == nil)
+            precondition((initResult["serverInfo"] as? [String: Any])?["name"] as? String == "aime")
+            return legacy
+        }
+        _ = legacyServer("2024-11-05")
+        _ = legacyServer("2025-03-26")
+        _ = legacyServer("2026-07-28")
+        let server = legacyServer("2025-06-18")
 
         precondition(server.handleRequestLine(encode(["jsonrpc": "2.0", "method": "notifications/initialized"])) == nil)
         let pingResp = decodeJSON(server.handleRequestLine(encode(["jsonrpc": "2.0", "id": 2, "method": "ping"]))!)
@@ -219,10 +289,11 @@ enum MCPCheck {
             proc.standardError = FileHandle.nullDevice
             try proc.run()
             let script = [
-                encode(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": "2025-03-26", "capabilities": [:], "clientInfo": ["name": "cli-test", "version": "1"]]]),
-                encode(["jsonrpc": "2.0", "method": "notifications/initialized"]),
-                encode(["jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": ["name": "import_words", "arguments": ["words": [["text": "末日使者", "weight": 88]]]]]),
-                encode(["jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": ["name": "get_lexicon_info", "arguments": [:]]])
+                request("server/discover", id: "discover", client: "A"),
+                request("tools/call", id: "write", client: "A", params: [
+                    "name": "import_words", "arguments": ["words": [["text": "末日使者", "weight": 88]]]
+                ]),
+                request("tools/call", id: "read", client: "B", params: ["name": "get_lexicon_info", "arguments": [:]])
             ].joined(separator: "\r\n \n")
             // A large notification spans reads. A split multibyte sequence
             // and a final request without LF must both survive framing.
@@ -240,6 +311,11 @@ enum MCPCheck {
                 .split(separator: "\n")
                 .map(String.init)
             precondition(lines.count == 3, "stdout 应只包含 3 条纯净 JSON-RPC 响应，实际 \(lines.count) 条")
+            for (line, id) in zip(lines, ["discover", "write", "read"]) {
+                let reply = decodeJSON(line)
+                precondition(reply["id"] as? String == id)
+                precondition((reply["result"] as? [String: Any])?["resultType"] as? String == "complete")
+            }
             let info = toolPayload(lines[2])
             precondition(!info.isError && info.json?["personal_word_count"] as? Int == 1)
             let subLexicon = try PinyinLexicon(url: subDB, domainDatabaseURL: nil)
@@ -247,6 +323,6 @@ enum MCPCheck {
             precondition(subWords == ["末日使者"])
         }
 
-        print("MCP 服务检查通过：协议握手、自动注音、批量导入/去重/改权/删词、领域词库控制及 stdio 子进程端到端验收。")
+        print("MCP 服务检查通过，覆盖 2026-07-28 共享连接、旧版握手、自动注音、词库读写和领域词库控制。")
     }
 }

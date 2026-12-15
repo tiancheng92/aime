@@ -22,7 +22,7 @@ final class MCPSettingsPane: NSView {
             case .claudeCode:
                 return "推荐在终端直接执行下方命令注册，或将 JSON 写入 ~/.claude.json / 项目 .mcp.json。"
             case .codex:
-                return "推荐在终端执行下方命令注册，或将 TOML 配置追加到 ~/.codex/config.toml。"
+                return "跨项目共享连接请使用下方 TOML 更新 ~/.codex/config.toml。注册命令适用于同一工作目录内的会话。"
             case .cursor:
                 return "将下方 JSON 写入 ~/.cursor/mcp.json（全局生效）或项目根目录 .cursor/mcp.json。"
             case .generic:
@@ -36,7 +36,7 @@ final class MCPSettingsPane: NSView {
             case .claudeCode:
                 return "claude mcp add aime -- \"\(escaped)\" --mcp"
             case .codex:
-                return "codex mcp add aime -- \"\(escaped)\" --mcp"
+                return "codex mcp add aime --env CODEX_MCP_PROTOCOL_VERSION=\(MCPServer.protocolVersion) -- \"\(escaped)\" --mcp"
             case .cursor, .generic:
                 return nil
             }
@@ -61,6 +61,8 @@ final class MCPSettingsPane: NSView {
                 [mcp_servers.aime]
                 command = "\(escaped)"
                 args = ["--mcp"]
+                cwd = "/"
+                env = { CODEX_MCP_PROTOCOL_VERSION = "\(MCPServer.protocolVersion)" }
                 """
             case .claudeCode, .cursor, .generic:
                 let escaped = executablePath
@@ -360,22 +362,28 @@ final class MCPSettingsPane: NSView {
 
     @objc private func runHealthCheck() {
         let server = MCPServer(databaseURL: databaseURL, domainDatabaseURL: domainDatabaseURL)
-        let initReq = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"aime-self-check","version":"1.0"}}}"#
-        let listReq = #"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#
-        guard let initResp = server.handleRequestLine(initReq),
-              let listResp = server.handleRequestLine(listReq),
-              let initData = initResp.data(using: .utf8),
-              let initJSON = try? JSONSerialization.jsonObject(with: initData) as? [String: Any],
-              let initResult = initJSON["result"] as? [String: Any],
-              let protocolVersion = initResult["protocolVersion"] as? String,
-              let listData = listResp.data(using: .utf8),
-              let listJSON = try? JSONSerialization.jsonObject(with: listData) as? [String: Any],
-              let listResult = listJSON["result"] as? [String: Any],
-              let tools = listResult["tools"] as? [[String: Any]] else {
+        let protocolVersion = MCPServer.protocolVersion
+        func request(_ method: String, id: Int) -> [String: Any]? {
+            let meta: [String: Any] = [
+                "io.modelcontextprotocol/protocolVersion": protocolVersion,
+                "io.modelcontextprotocol/clientCapabilities": [:],
+                "io.modelcontextprotocol/clientInfo": ["name": "aime-self-check", "version": "1.0"]
+            ]
+            let rpc: [String: Any] = ["jsonrpc": "2.0", "id": id, "method": method, "params": ["_meta": meta]]
+            guard let data = try? JSONSerialization.data(withJSONObject: rpc),
+                  let reply = server.handleRequestLine(String(decoding: data, as: UTF8.self)),
+                  let json = try? JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any],
+                  let result = json["result"] as? [String: Any],
+                  result["resultType"] as? String == "complete" else { return nil }
+            return result
+        }
+        guard let versions = request("server/discover", id: 1)?["supportedVersions"] as? [String],
+              versions.contains(protocolVersion),
+              let tools = request("tools/list", id: 2)?["tools"] as? [[String: Any]], !tools.isEmpty else {
             statusIcon.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: nil)?
                 .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
             statusIcon.contentTintColor = .systemRed
-            feedbackLabel.stringValue = "MCP 自检失败，请检查词库读写权限。"
+            feedbackLabel.stringValue = "MCP 自检失败，无法确认协议版本或获取工具列表。"
             return
         }
         statusIcon.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)?

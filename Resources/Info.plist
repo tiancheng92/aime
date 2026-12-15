@@ -9,8 +9,8 @@
   <key>CFBundleExecutable</key><string>AIME</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleShortVersionString</key><string>1.0.9</string>
-  <key>CFBundleVersion</key><string>77</string>
+  <key>CFBundleShortVersionString</key><string>1.0.10</string>
+  <key>CFBundleVersion</key><string>78</string>
   <key>LSMinimumSystemVersion</key><string>27.0</string>
   <key>LSUIElement</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>

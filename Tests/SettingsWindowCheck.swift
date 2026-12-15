@@ -990,16 +990,20 @@ enum SettingsWindowCheck {
                 precondition(board.string(forType: .string)?.contains("\"mcpServers\"") == true)
                 fixture.selectClient(.codex)
                 copyCLI.performClick(nil)
-                precondition(board.string(forType: .string)?.contains("codex mcp add aime") == true)
+                precondition(board.string(forType: .string)?.contains("codex mcp add aime --env CODEX_MCP_PROTOCOL_VERSION=2026-07-28 -- ") == true)
                 copyConfig.performClick(nil)
                 precondition(board.string(forType: .string)?.contains("[mcp_servers.aime]") == true)
+                precondition(board.string(forType: .string)?.contains(#"cwd = "/""#) == true)
+                precondition(board.string(forType: .string)?.contains(#"env = { CODEX_MCP_PROTOCOL_VERSION = "2026-07-28" }"#) == true)
                 fixture.selectClient(.cursor)
                 copyConfig.performClick(nil)
                 precondition(board.string(forType: .string)?.contains("--mcp") == true)
                 copyPrompt.performClick(nil)
                 precondition(board.string(forType: .string)?.contains("暗黑破坏神4") == true)
                 health.performClick(nil)
-                precondition(controls.compactMap { $0 as? NSTextField }.contains { $0.stringValue.contains("MCP 自检通过") })
+                precondition(controls.compactMap { $0 as? NSTextField }.contains {
+                    $0.stringValue.contains("MCP 自检通过（协议 2026-07-28，已就绪 6 个工具）")
+                })
             case "使用统计":
                 let table = page.compactMap { $0 as? NSTableView }.first { $0.accessibilityLabel() == "每日使用统计" }!
                 precondition(table.numberOfRows >= 1 && table.tableColumns.map(\.title) == [
