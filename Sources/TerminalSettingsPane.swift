@@ -60,10 +60,10 @@ final class TerminalSettingsPane: NSView {
         script.setAccessibilityLabel("Zsh 终端配置命令")
         SettingsLayout.group("Zsh 集成", symbol: "chevron.left.forwardslash.chevron.right", tint: .systemIndigo,
                              in: column, rows: [
-            SettingsLayout.caption("在本机 Zsh 中运行这一行，即可加载焦点上报和命令补全。长期使用请放在 ~/.zshrc 末尾，已有两行旧配置时可直接替换。"),
+            SettingsLayout.caption("在本机 Zsh 中运行这一行，或放在 ~/.zshrc 末尾。旧版两行配置不含 AI 动作，可用这一行替换。"),
             terminalCommandBox(script),
             SettingsLayout.caption("输入 bat 后按 Tab，按 Shift + Tab 切换路径和参数。用 Tab 或 ↓ 选下一项，↑ 选上一项，回车补入，Esc 取消。选择目录后可继续补全下一级。没有候选时沿用原有补全。"),
-            SettingsLayout.caption("AIME 在本机处理编辑行、光标和目录。只读提示可能读取远端回显。命令不会上传或保存。")
+            SettingsLayout.caption("补全在本机处理，只读提示可能读取远端回显。主动执行 AI 动作时，AIME 读取本机 Zsh 可编辑行，只将目标文字发给模型。")
         ], separated: false, trailing: copyButton, rowSpacing: 9, spacingAfter: 8)
         column.addArrangedSubview(status)
         status.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
@@ -170,7 +170,7 @@ final class TerminalHelpView: NSStackView {
         var guide: String {
             switch self {
             case .zsh:
-                return "这行命令同时加载焦点上报和补全，只需加到 ~/.zshrc 末尾一次。\n焦点按键已被占用时，仅跳过焦点上报。\n开启补全后，AIME 在本机处理编辑行、光标和目录。"
+                return "将这行命令放在 ~/.zshrc 末尾。按键冲突时跳过焦点上报。\n本机 Zsh 的 AI 动作无需开启补全，不支持 SSH 或全屏终端程序。\n检测到失焦、光标移动或原文变化时取消替换。"
             case .bash:
                 return "在使用默认 Emacs 键位的交互式 Bash 中运行即可试用。\n长期启用请加到 ~/.bashrc 末尾。登录 Shell 也需加载该文件。\nBash 3.2 会临时调整回车等按键，已自定义 Ctrl-X 组合时建议跳过。"
             case .fish:

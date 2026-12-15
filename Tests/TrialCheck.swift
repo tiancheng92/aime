@@ -168,6 +168,7 @@ enum TrialCheck {
         testCandidateDepth()
         testIMKContextReads()
         testIMKKeyReads()
+        try testTerminalEditLine()
         var imkResult: Result<Void, Error>?
         Task { @MainActor in
             do {
@@ -1904,6 +1905,65 @@ enum TrialCheck {
         defer { mockSecureInput.withLock { $0 = false } }
         precondition(target.context(around: caret) == ("", "") && client.contextReads.isEmpty)
         precondition(target.anchor() == nil && client.contextReads.isEmpty)
+    }
+
+    static func testTerminalEditLine() throws {
+        for prefix in ["", "du -sh ", "echo \"", "echo '🧪e\u{301} "] {
+            let suffix = prefix.hasSuffix("\"") ? "\" tail" : prefix.contains("'") ? "'" : ""
+            let typed = "lansedafeiyu"
+            let line = TerminalEditLine(left: prefix + typed, right: suffix)!
+            let source = try line.source(.precedingSentence)
+            precondition(source.original == typed && source.selection.location == line.left.utf16.count)
+            precondition(source.range == NSRange(location: prefix.utf16.count, length: typed.utf16.count))
+            let edit = try line.replacing(source, with: "蓝色大肥鱼")
+            precondition(edit.line.left == prefix + "蓝色大肥鱼" && edit.line.right == suffix)
+            precondition(edit.start == prefix.unicodeScalars.count && edit.count == typed.unicodeScalars.count)
+            let second = try edit.line.replacing(edit.line.source(.precedingSentence), with: "蓝色大飞鱼")
+            let restored = try second.line.replacing(second.line.source(.precedingSentence), with: typed)
+            precondition(restored.line == line)
+            precondition((try? edit.line.replacing(source, with: "旧结果")) == nil)
+            if prefix == "du -sh " { precondition((try? line.source(.paragraph)) == nil) }
+        }
+        let phrase = TerminalEditLine(left: "echo \"我们今天", right: "去公园吗？\" keep")!
+        let quoted = try phrase.source(.paragraph)
+        precondition(quoted.original == "我们今天去公园吗？")
+        let translated = try phrase.replacing(quoted, with: "Shall we go to the park today?")
+        precondition(translated.line.left == "echo \"Shall we go to the park today?" && translated.line.right == "\" keep")
+        let english = TerminalEditLine(left: "I'm glad you're here!", right: "")!
+        let prose = try english.source(.paragraph)
+        precondition(prose.original == english.left)
+        let shortened = try english.replacing(prose, with: "We're here!")
+        precondition(shortened.line.left == "We're here!")
+        let contractions = TerminalEditLine(left: "I'm here. You're here", right: " too.")!
+        let sentenceWithApostrophe = try contractions.source(.sentence)
+        let edited = try contractions.replacing(sentenceWithApostrophe, with: "We're here too.")
+        precondition(edited.line.left == "I'm here. We're here too.")
+        let singleQuoted = TerminalEditLine(left: "echo 'hello", right: "'")!
+        let argument = try singleQuoted.source(.precedingSentence)
+        precondition((try? singleQuoted.replacing(argument, with: "We're here")) == nil)
+        let sentence = try TerminalEditLine(left: "上一句。今天", right: "去公园。下一句。")!.source(.sentence)
+        precondition(sentence.original == "今天去公园。")
+        let accent = TerminalEditLine(left: "cafe\u{301}", right: " end")!
+        let old = try accent.source(.precedingSentence)
+        let replacement = try accent.replacing(old, with: "咖啡")
+        precondition(replacement.count == 5 && replacement.line.right == " end")
+        let normalized = TerminalEditLine(left: "café", right: " end")!
+        precondition(normalized != accent)
+        let moved = TerminalEditLine(left: "", right: accent.left + accent.right)!
+        precondition((try? moved.replacing(old, with: "新")) == nil)
+        let forged = PolishSource(selection: old.selection, range: old.range, original: "café")
+        precondition((try? accent.replacing(forged, with: "新")) == nil)
+        for (left, right) in [("echo --to", "ken value"), ("lansedafeiyu", " --password value"),
+                              ("zip -P\"example", "\""), ("zip -pvalue", ""), ("example --pass", "\"word\""),
+                              ("echo ", "https://example.com"), ("echo", "\nnext"), ("a\t", "b"),
+                              ("echo ", "\u{1b}"), ("a", "\u{2028}"), ("a", String(repeating: "中", count: 654))] {
+            precondition(TerminalEditLine(left: left, right: right) == nil)
+        }
+        for unsafe in ["", " ", "a\nb", "a\rb", "a\u{1b}", "a;b", "a&&b", "a|b", "a>b", "$(a)",
+                       "`a`", "a\\b", "a\"b", "!!", "*.txt", "rm -fr", String(repeating: "中", count: 654)] {
+            precondition((try? phrase.replacing(quoted, with: unsafe)) == nil)
+        }
+        print("终端动作的可编辑行、句段、换词恢复、Unicode 偏移和危险输入拦截检查通过。")
     }
 
     static func testIMKSentenceWithoutLength() async throws {

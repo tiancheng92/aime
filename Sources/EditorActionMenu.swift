@@ -80,6 +80,10 @@ final class EditorActionMenu {
     private var selection: NSRange?
     private var source: PolishSource?
     private var sourceContext: (before: String, after: String)?
+    private let resolveTerminal: @MainActor (CompositionTarget) -> TerminalEdits?
+    private var terminal: TerminalEdits?
+    private var terminalAnchor: TerminalEdits.Anchor?
+    private var terminalLine: TerminalEditLine?
     private var conversion: Conversion?
     private var recent: RecentInput?
     private var correction: Correction?
@@ -94,7 +98,9 @@ final class EditorActionMenu {
     var isVisible: Bool { panel?.isVisible == true }
 
     init(settings: ShortcutSettings, service: AIService, engine: PinyinEngine, pasteboard: NSPasteboard,
-         actions: AIActionStore = .shared) {
+         actions: AIActionStore = .shared,
+         resolveTerminal: @escaping @MainActor (CompositionTarget) -> TerminalEdits? = TerminalEdits.forClient) {
+        self.resolveTerminal = resolveTerminal
         self.actionStore = actions
         self.pasteboard = pasteboard
         self.settings = settings
@@ -159,6 +165,9 @@ final class EditorActionMenu {
         panel?.dismiss()
         display = .closed
         selection = nil
+        terminal = nil
+        terminalAnchor = nil
+        terminalLine = nil
         target = nil
         focusedElement = nil
         trialStorage = nil
@@ -285,6 +294,9 @@ final class EditorActionMenu {
                 return false
             }
         }
+        if let terminal {
+            return terminal.current == terminalAnchor && !TemporaryPrivacyMode.enabled
+        }
         if let source {
             return target.isCurrent(source, allowTransientTimeout: allowTransientTimeout,
                                     expectedContext: checkFocus ? sourceContext : nil)
@@ -299,10 +311,7 @@ final class EditorActionMenu {
     }
 
     func open(in client: CompositionTarget) {
-        let initial = client.selection
-        afterHostKey(in: client) { menu in
-            guard client.selection == initial else { menu.close(); return }
-            guard menu.prepare(in: client) else { return }
+        startAction(in: client) { menu in
             menu.actionSettings = menu.actionStore.load()
             menu.display = .menu
             menu.draw()
@@ -311,10 +320,19 @@ final class EditorActionMenu {
 
     func directConvert(in client: CompositionTarget) {
         if case .waiting = display, target?.isSameClient(as: client) == true, stillCurrent() { return }
+        startAction(in: client) { $0.run(.convert, in: client) }
+    }
+
+    private func startAction(in client: CompositionTarget, _ action: @escaping (EditorActionMenu) -> Void) {
+        if case .verifyingWrite = display { return }
         let initial = client.selection
-        afterHostKey(in: client) { menu in
-            guard client.selection == initial else { menu.close(); return }
-            if menu.prepare(in: client) { menu.run(.convert, in: client) }
+        // IMK can keep reporting (0, 0) across an edit or a change of pane.
+        let prompt = TerminalEdits.shared.current
+        let generation = TerminalEdits.shared.inputGeneration
+        afterHostKey(in: client, awaitRedraw: prompt == nil && AppInputModeSession.terminalFocused) { menu in
+            guard client.selection == initial, generation == TerminalEdits.shared.inputGeneration,
+                  prompt == nil || prompt == TerminalEdits.shared.current else { menu.close(); return }
+            if menu.prepare(in: client) { action(menu) }
         }
     }
 
@@ -355,6 +373,14 @@ final class EditorActionMenu {
         focusedElement = client.focusedElement
         if case .trial(let view) = client { trialStorage = view.textStorage }
         selection = client.selection
+        let next = resolveTerminal(client)
+        if terminal !== next || terminalAnchor != next?.current {
+            conversion = nil
+            terminalLine = nil
+        }
+        terminal = next
+        terminalAnchor = terminal?.current
+        if conversion == nil { terminalLine = nil }
         source = nil
         sourceContext = nil
         if watch == nil {
@@ -569,11 +595,13 @@ final class EditorActionMenu {
         }
     }
 
-    private func afterHostKey(in client: CompositionTarget, _ action: @escaping (EditorActionMenu) -> Void) {
+    private func afterHostKey(in client: CompositionTarget, awaitRedraw: Bool = false,
+                              _ action: @escaping (EditorActionMenu) -> Void) {
         guard case .system = client else { action(self); return }
         // The host cannot answer an AX focus query while waiting for its IMK key callback.
         work?.cancel()
         work = Task { @MainActor [weak self] in
+            if awaitRedraw { await TerminalEdits.shared.awaitRedraw() }
             guard let self, !Task.isCancelled else { return }
             action(self)
         }
@@ -614,12 +642,21 @@ final class EditorActionMenu {
     private func restoreOriginal(in client: CompositionTarget) {
         guard target?.isSameClient(as: client) == true, stillCurrent(checkFocus: true),
               let round = conversion, let last = round.results.last else { close(); return }
+        if terminal != nil {
+            let input = convertedSource(last, in: client, location: round.location)
+            writeTerminal(input, value: round.original)
+            return
+        }
         client.insert(round.original, replacing: NSRange(location: round.location, length: last.utf16.count))
         forgetEdits()
         close()
     }
 
     private func replace(_ input: PolishSource, with value: String, in client: CompositionTarget, dictationID: UUID? = nil) {
+        if terminal != nil {
+            writeTerminal(input, value: value)
+            return
+        }
         display = .verifyingWrite
         draw()
         work = Task { @MainActor [weak self] in
@@ -646,19 +683,48 @@ final class EditorActionMenu {
     private func run(_ action: Action, in client: CompositionTarget,
                      dictation: (source: PolishSource, id: UUID, domains: Set<PinyinDomain>)? = nil) {
         work?.cancel()
+        // Dictation has its own verified document offsets. Never apply those
+        // offsets to a shell or read the command line on its behalf.
+        if terminal != nil, dictation != nil { close(); return }
+        if let terminal, terminalLine == nil {
+            guard let anchor = terminalAnchor, terminal.current == anchor, anchor.host == hostPID || hostPID == nil else {
+                showMessage("未确认当前终端输入。请在加载了 AIME 集成的本机 Zsh 中移动光标或输入文字后重试。")
+                return
+            }
+            display = .waiting
+            pendingActionTitle = title(of: action)
+            panel?.dismiss()
+            updateTransientKeys()
+            work = Task { @MainActor [weak self] in
+                guard let self, !Task.isCancelled, stillCurrent(checkFocus: true) else { return }
+                do {
+                    let line = try await terminal.read(anchor)
+                    guard !Task.isCancelled, stillCurrent(checkFocus: true) else { return }
+                    terminalLine = line
+                    work = nil
+                    run(action, in: client)
+                } catch {
+                    terminalFailure(error)
+                }
+            }
+            return
+        }
         do {
             let input: PolishSource
             if action == .convert, let round = conversion, let last = round.results.last {
-                input = PolishSource(selection: client.selection,
-                                     range: NSRange(location: round.location, length: last.utf16.count), original: last)
+                input = convertedSource(last, in: client, location: round.location)
             } else {
-                conversion = nil
-                if action == .convert, let typed = recentSource(in: client) { input = typed }
+                // A failed secondary action must not discard the last
+                // confirmed terminal replacement or its restore shortcut.
+                if terminalLine == nil { conversion = nil }
+                if let terminalLine { input = try terminalLine.source(scope(of: action)) }
+                else if action == .convert, let typed = recentSource(in: client) { input = typed }
                 else if let dictation { input = dictation.source }
                 else { input = try client.actionSource(scope(of: action)) }
             }
             source = input
-            let context = client.context(for: input)
+            // Shell arguments, paths and terminal output are never model context.
+            let context = terminal == nil ? client.context(for: input) : (before: "", after: "")
             sourceContext = context
             if action == .convert {
                 if var round = conversion {
@@ -692,10 +758,13 @@ final class EditorActionMenu {
                     switch action {
                     case .convert:
                         guard var round = conversion else { return }
-                        let batch = try await service.convertTextCandidates(round.original, before: round.before, after: round.after,
+                        var batch = try await service.convertTextCandidates(round.original, before: round.before, after: round.after,
                                                                            fuzzyGroups: round.fuzzyGroups, excluding: round.results,
                                                                            lexicon: engine.lexicon)
                         guard !Task.isCancelled, stillCurrent(checkFocus: true) else { return }
+                        if let terminalLine {
+                            batch.removeAll { (try? terminalLine.replacing(input, with: $0.text)) == nil }
+                        }
                         guard let next = batch.first else {
                             round.exhausted = true
                             conversion = round
@@ -750,7 +819,56 @@ final class EditorActionMenu {
         draw()
     }
 
+    private func convertedSource(_ last: String, in client: CompositionTarget, location: Int) -> PolishSource {
+        let caret = terminalLine.map { NSRange(location: $0.left.utf16.count, length: 0) } ?? client.selection
+        return PolishSource(selection: caret, range: NSRange(location: location, length: last.utf16.count), original: last)
+    }
+
+    private func terminalFailure(_ error: Error) {
+        guard !Task.isCancelled else { return }
+        if error is TerminalEdits.Timeout {
+            // The socket invalidated this revision. Never reuse it for a
+            // retry, but show the error if the same field is still active.
+            terminalAnchor = nil
+            terminalLine = nil
+            conversion = nil
+        }
+        guard stillCurrent(checkFocus: true) else { close(); return }
+        showMessage(error.localizedDescription)
+    }
+
+    private func writeTerminal(_ input: PolishSource, value: String, round: Conversion? = nil) {
+        guard let terminal, let anchor = terminalAnchor, let line = terminalLine else { close(); return }
+        display = .verifyingWrite
+        draw()
+        work = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            guard stillCurrent(checkFocus: true) else { close(); return }
+            do {
+                let (updated, result) = try await terminal.replace(input, with: value, on: line, at: anchor)
+                guard !Task.isCancelled else { return }
+                terminalAnchor = updated
+                terminalLine = result
+                guard stillCurrent(checkFocus: true) else { close(); return }
+                forgetEdits()
+                guard var round else { close(); return }
+                // Consume a candidate only after the same ZLE prompt confirms the edit.
+                round.results.append(value)
+                conversion = round
+                source = nil
+                display = .closed
+                draw()
+            } catch {
+                terminalFailure(error)
+            }
+        }
+    }
+
     private func apply(_ candidate: AITextCandidate, round: Conversion, input: PolishSource, in client: CompositionTarget) {
+        if terminal != nil {
+            writeTerminal(input, value: candidate.text, round: round)
+            return
+        }
         var round = round
         if let length = client.length, length >= NSMaxRange(input.range) {
             correction = Correction(candidate: candidate, client: client, storage: trialStorage, focus: focusedElement,

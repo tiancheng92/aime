@@ -62,7 +62,7 @@ final class TerminalShell: @unchecked Sendable {
         .appendingPathComponent("Library/Caches/io.github.tiancheng92.inputmethod.aime/Shell")
     static let shared = TerminalShell(directory: defaultDirectory)
 
-    // The two sockets never accept each other's protocol. A new prompt gets
+    // The sockets never accept each other's protocol. A new prompt gets
     // a fresh identity even if the kernel immediately reuses the descriptor.
     struct Peer: Equatable, Sendable {
         let id: UUID
@@ -70,13 +70,15 @@ final class TerminalShell: @unchecked Sendable {
         let pid: pid_t
     }
     typealias Receiver = @Sendable (Peer, String?) -> Void
-    private let receiveCompletion: Receiver?
+    enum Channel: String { case completion, edit }
+    private let channel: Channel?
+    private let receiveFrame: Receiver?
     private var peers: [Int32: Peer] = [:]
     private var completionMode: String?
 
     private let directory: URL
-    private var path: String { directory.appendingPathComponent(receiveCompletion == nil ? "focus.sock" : "completion.sock").path }
-    // Both listeners may be enabled in one settings update. Serialize creation
+    private var path: String { directory.appendingPathComponent("\(channel?.rawValue ?? "focus").sock").path }
+    // Multiple listeners may be enabled in one settings update. Serialize creation
     // of their shared private directory, including application of its mode.
     private static let serviceQueue = DispatchQueue(label: "io.github.tiancheng92.inputmethod.aime.shell", qos: .userInitiated)
     private let queue = TerminalShell.serviceQueue
@@ -90,9 +92,10 @@ final class TerminalShell: @unchecked Sendable {
     private var pending: [Int32: [UInt8]] = [:]
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
-    init(directory: URL, receiveCompletion: Receiver? = nil) {
+    init(directory: URL, channel: Channel = .completion, receiveFrame: Receiver? = nil) {
+        self.channel = receiveFrame == nil ? nil : channel
         self.directory = directory
-        self.receiveCompletion = receiveCompletion
+        self.receiveFrame = receiveFrame
     }
 
     private func sendFrame(_ message: String, to fd: Int32) {
@@ -111,7 +114,7 @@ final class TerminalShell: @unchecked Sendable {
     func setEnabled(_ enabled: Bool, automatic: Bool = false) {
         queue.async { [self] in
             guard enabled else { stop(); return }
-            if receiveCompletion != nil {
+            if channel == .completion {
                 let mode = automatic ? "MODE\tAUTO" : "MODE\tTAB"
                 if completionMode != mode {
                     completionMode = mode
@@ -142,8 +145,8 @@ final class TerminalShell: @unchecked Sendable {
         guard dir >= 0 else { return }
         var info = stat()
         guard fstat(dir, &info) == 0, info.st_uid == getuid(), info.st_mode & 0o077 == 0 else { close(dir); return }
-        if receiveCompletion != nil {
-            let lock = openat(dir, "completion.lock", O_CREAT | O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
+        if let channel {
+            let lock = openat(dir, "\(channel.rawValue).lock", O_CREAT | O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
             close(dir)
             guard lock >= 0 else { return }
             dir = lock
@@ -203,7 +206,7 @@ final class TerminalShell: @unchecked Sendable {
             close(fd)
             return
         }
-        if receiveCompletion != nil {
+        if receiveFrame != nil {
             var on: Int32 = 1
             guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout.size(ofValue: on))) == 0
             else { close(fd); return }
@@ -227,12 +230,12 @@ final class TerminalShell: @unchecked Sendable {
         var buffer = pending.removeValue(forKey: fd) ?? []
         for byte in scratch.prefix(count) {
             if byte == 10 {
-                if let receiveCompletion, let peer = peers[fd] {
+                if let receiveFrame, let peer = peers[fd] {
                     guard !buffer.isEmpty, let frame = String(bytes: buffer, encoding: .utf8) else {
                         disconnect(fd)
                         return
                     }
-                    receiveCompletion(peer, frame)
+                    receiveFrame(peer, frame)
                     buffer.removeAll(keepingCapacity: true)
                     continue
                 }
@@ -248,7 +251,7 @@ final class TerminalShell: @unchecked Sendable {
                     return
                 }
                 buffer.removeAll(keepingCapacity: true)
-            } else if receiveCompletion != nil ? (buffer.count < Self.frameLimit && (byte == 9 || byte >= 32))
+            } else if receiveFrame != nil ? (buffer.count < Self.frameLimit && (byte == 9 || byte >= 32))
                                                : (buffer.count < 5 && (65...90).contains(byte)) {
                 buffer.append(byte)
             } else {
@@ -260,7 +263,7 @@ final class TerminalShell: @unchecked Sendable {
     }
 
     private func disconnect(_ fd: Int32) {
-        if let peer = peers.removeValue(forKey: fd) { receiveCompletion?(peer, nil) }
+        if let peer = peers.removeValue(forKey: fd) { receiveFrame?(peer, nil) }
         reports.withLock { $0.close(fd) }
         readers.removeValue(forKey: fd)?.cancel()
         pending[fd] = nil

@@ -7,6 +7,18 @@
 () {
     emulate -L zsh
     [[ $1 != --aime-completion-only ]] || return 0
+    # A previously sourced version already registered this widget. Refresh
+    # its function without taking over bindings installed by other plugins.
+    _aime_focus_key() {
+        emulate -L zsh
+        if (( ${+functions[_aime_edit_focus]} )); then _aime_edit_focus "$KEYS"; fi
+        (( _aime_focus_fd >= 0 )) || return 0
+        case $KEYS in
+            $'\e[I') _aime_focus_send IN  || _aime_focus_finish ;;
+            $'\e[O') _aime_focus_send OUT || _aime_focus_finish ;;
+        esac
+        return 0
+    }
     (( ! ${+functions[_aime_focus_start]} )) || return 0
     zmodload zsh/net/socket zsh/system zsh/zselect 2>/dev/null || return 0
     (( ${+functions[add-zle-hook-widget]} )) || autoload -Uz +X add-zle-hook-widget || return 0
@@ -66,16 +78,6 @@
         return 0
     }
 
-    _aime_focus_key() {
-        emulate -L zsh
-        (( _aime_focus_fd >= 0 )) || return 0
-        case $KEYS in
-            $'\e[I') _aime_focus_send IN  || _aime_focus_finish ;;
-            $'\e[O') _aime_focus_send OUT || _aime_focus_finish ;;
-        esac
-        return 0
-    }
-
     zle -N _aime_focus_key
     for map in main emacs viins vicmd; do
         bindkey -M "$map" $'\e[I' _aime_focus_key $'\e[O' _aime_focus_key
@@ -87,6 +89,211 @@
     autoload -Uz add-zsh-hook
     add-zsh-hook preexec _aime_focus_finish
     add-zsh-hook zshexit _aime_focus_finish
+} "${1-}"
+
+# Explicit text actions use their own per-prompt connection. Redraws only
+# advertise a revision. Never send terminal output, history or a directory.
+() {
+    emulate -L zsh
+    [[ $1 != --aime-(focus|completion)-only && -o multibyte ]] || return 0
+    (( ! ${+functions[_aime_edit_start]} )) || return 0
+    zmodload zsh/net/socket zsh/system zsh/zselect zsh/langinfo zsh/datetime 2>/dev/null || return 0
+    [[ ${langinfo[CODESET]:u} == UTF-8 ]] || return 0
+    (( ${+functions[add-zle-hook-widget]} )) || autoload -Uz +X add-zle-hook-widget || return 0
+    autoload -Uz add-zsh-hook
+    typeset -g _aime_edit_socket="$HOME/Library/Caches/io.github.tiancheng92.inputmethod.aime/Shell/edit.sock"
+    typeset -gi _aime_edit_fd=-1 _aime_edit_rev=0 _aime_edit_cursor=0 _aime_edit_focused=1
+    typeset -gi _aime_edit_live=0 _aime_edit_writable=0
+    typeset -g _aime_edit_buffer='' _aime_edit_rx=''
+    typeset -gF _aime_edit_retry=0
+
+    _aime_edit_finish() {
+        emulate -L zsh
+        (( ZSH_SUBSHELL == 0 )) || return 0
+        if (( _aime_edit_fd >= 0 )); then
+            zle -F $_aime_edit_fd 2>/dev/null
+            exec {_aime_edit_fd}>&-
+            _aime_edit_fd=-1
+        fi
+        _aime_edit_buffer='' _aime_edit_rx='' _aime_edit_cursor=0
+        _aime_edit_rev=0 _aime_edit_live=0 _aime_edit_writable=0
+        return 0
+    }
+
+    _aime_edit_send() {
+        emulate -L zsh
+        unsetopt multibyte
+        setopt localtraps
+        trap '' PIPE
+        local -a reply
+        local frame="$1"$'\n' written
+        if ! { zselect -t 0 -w $_aime_edit_fd &&
+               syswrite -o $_aime_edit_fd -c written -- "$frame" 2>/dev/null &&
+               (( written == ${#frame} )); }; then
+            _aime_edit_finish
+        fi
+        return 0
+    }
+
+    _aime_edit_focus() {
+        case $1 in
+            $'\e[O')
+                _aime_edit_focused=0 _aime_edit_live=0 _aime_edit_writable=0 _aime_edit_buffer=''
+                (( _aime_edit_fd < 0 )) || _aime_edit_send OUT ;;
+            $'\e[I')
+                if (( ! _aime_edit_focused )); then
+                    _aime_edit_buffer=$BUFFER _aime_edit_cursor=$CURSOR _aime_edit_focused=1
+                fi ;;
+        esac
+    }
+
+    _aime_edit_connect() {
+        emulate -L zsh
+        local dir=${_aime_edit_socket:h} sock=$_aime_edit_socket REPLY
+        unsetopt multibyte
+        (( ${#sock} <= 103 )) || return 0
+        [[ -O $dir && ! -L $dir && -S $sock && -O $sock && ! -L $sock ]] || return 0
+        (( _aime_edit_retry = EPOCHREALTIME + 0.5 ))
+        zsocket "$sock" 2>/dev/null || return 0
+        sysopen -rw -o cloexec,nonblock -u _aime_edit_fd "/dev/fd/$REPLY" 2>/dev/null
+        exec {REPLY}>&-
+        (( _aime_edit_fd >= 0 )) || return 0
+        # AIME may have been selected after line-init. Restore focus events
+        # for this prompt too, without taking over another plugin's bindings.
+        if (( ${+functions[_aime_focus_start]} )); then
+            # The focus socket is send-only. Readability means the previous
+            # listener closed while AIME was not the selected input source.
+            local -a reply
+            if (( _aime_focus_fd < 0 )) || zselect -t 0 -r $_aime_focus_fd; then
+                _aime_focus_start
+            fi
+        fi
+        zle -F -w $_aime_edit_fd zle-aime-edit-read || _aime_edit_finish
+        return 0
+    }
+
+    _aime_edit_changed() {
+        emulate -L zsh
+        (( ZSH_SUBSHELL == 0 )) || return 0
+        # A focus-out during a listener restart can disable reporting before
+        # the matching focus-in. A fresh prompt connection still requires
+        # a new host key before the input method can use it.
+        if (( ! _aime_edit_focused )); then
+            (( _aime_edit_fd < 0 && _aime_focus_fd < 0 )) || return 0
+            _aime_edit_focused=1
+        fi
+        [[ $CONTEXT == start ]] || return 0
+        if (( _aime_edit_fd < 0 )); then
+            (( EPOCHREALTIME >= _aime_edit_retry )) || return 0
+            [[ -S $_aime_edit_socket ]] || return 0
+            _aime_edit_connect
+            (( _aime_edit_fd >= 0 )) || return 0
+        fi
+        [[ $BUFFER == "$_aime_edit_buffer" && $CURSOR == "$_aime_edit_cursor" ]] && return 0
+        _aime_edit_buffer=$BUFFER _aime_edit_cursor=$CURSOR _aime_edit_live=1 _aime_edit_writable=0
+        _aime_edit_send $'EDIT\t'"$((++_aime_edit_rev))"
+    }
+
+    _aime_edit_start() {
+        emulate -L zsh
+        (( ZSH_SUBSHELL == 0 )) || return 0
+        _aime_edit_finish
+        _aime_edit_focused=1 _aime_edit_retry=0
+        _aime_edit_changed
+    }
+
+    # Match both sides of the caret together before sending a line. Mirror
+    # TerminalEditLine's size limit and allow ZWJ in emoji sequences.
+    _aime_edit_safe() {
+        setopt localoptions
+        unsetopt multibyte
+        (( ${#1} <= 1960 )) || return 1
+        setopt multibyte
+        local raw=${1//$'\u200d'/}
+        local text=" ${raw:l} "
+        [[ -n ${raw//[[:space:]]/} && $raw != *[[:cntrl:][:INVALID:][:INCOMPLETE:]$'\u2028\u2029']* &&
+           $text != *(password|passwd|passphrase|token|secret|credential|authorization|bearer|cookie|sshpass)* &&
+           $text != *((api|private|access)[-_\ ]#key|session[-_\ ]#id|密钥|密码|口令|令牌|凭据|私钥|验证码)* &&
+           $text != *' '(sudo|su|ssh|mysql[a-z]#|mariadb|mongo|mongosh|redis-cli|valkey-cli|sqlcmd|curl|wget|login|auth|security|export|env|config|configure)' '* &&
+           $text != *[-\ /].(env|ssh)* && $text != *[=@]* && $text != *:[^\ ]* &&
+           $text != *' '-[puh]* &&
+           $text != *' '--(auth|env|env-file|from-literal|user|username|header|pass|set|key|config|cert)[\ \"\']* &&
+           $text != *(sk-|gh[pousr]_|github_pat_|xox[baprs]-|akia|asia|aiza|eyj)[a-z0-9_-](#c8,)* &&
+           $text != *[a-z0-9_+/-](#c32,)* && $text != *[a-f0-9](#c16,)* && $text != *[0-9](#c8,)* ]]
+    }
+
+    _aime_edit_request() {
+        local rev=$2 id=$3
+        (( _aime_edit_focused && _aime_edit_live )) || return 1
+        [[ $rev == "$_aime_edit_rev" && $BUFFER == "$_aime_edit_buffer" && $CURSOR == "$_aime_edit_cursor" &&
+           $CONTEXT == start && -z $PREBUFFER && ${langinfo[CODESET]:u} == UTF-8 &&
+           $KEYMAP == (main|emacs|viins|zle-aime-tab|zle-aime-menu) && ${_aime_menu:-0} == 0 &&
+           ${REGION_ACTIVE:-0} == 0 && ${#BUFFER} -lt 2048 ]] || return 1
+        if [[ $1 == READ && $# == 3 ]]; then
+            _aime_edit_safe "$BUFFER" || return 1
+            local text=$'TEXT\t'"$rev"$'\t'"$id"$'\t'"$LBUFFER"$'\t'"$RBUFFER"
+            unsetopt multibyte
+            (( ${#text} < 2048 )) || return 1
+            _aime_edit_writable=1
+            _aime_edit_send "$text"
+            return 0
+        fi
+        # Numeric fields are untrusted. Never use them in an arithmetic
+        # expression or array offset until after validating every digit.
+        [[ $1 == WRITE && $# == 7 && $_aime_edit_writable == 1 &&
+           $4 == (0|[1-9][0-9]#) && $5 == [1-9][0-9]# && ${#4} -le 4 && ${#5} -le 4 &&
+           $7 == [1-9][0-9](#c12) && -n $6 ]] || return 1
+        local -i start=$4 end=$(( $4 + $5 ))
+        (( end <= ${#BUFFER} )) || return 1
+        local updated=${BUFFER:0:$start}$6${BUFFER:$end}
+        _aime_edit_safe "$updated" || return 1
+        local -i position=$(( start + ${#6} ))
+        # Do not replay a queued write when a busy ZLE widget finally returns.
+        (( EPOCHREALTIME * 1000 < $7 )) || return 1
+        BUFFER=$updated CURSOR=$position
+        _aime_edit_buffer=$BUFFER _aime_edit_cursor=$CURSOR
+        _aime_edit_send $'DONE\t'"$((++_aime_edit_rev))"$'\t'"$id"
+        zle -R
+        return 0
+    }
+
+    _aime_edit_reply() {
+        emulate -L zsh
+        setopt extendedglob multibyte
+        local -a fields=("${(@ps:\t:)1}")
+        [[ $fields[3] == [1-9][0-9]# && ${#fields[3]} -le 10 ]] || return 0
+        _aime_edit_request "${fields[@]}" || _aime_edit_send $'DENY\t'"$fields[3]"
+    }
+
+    _aime_edit_read() {
+        emulate -L zsh
+        (( ZSH_SUBSHELL == 0 )) && [[ $1 == "$_aime_edit_fd" ]] || return 0
+        local chunk frame
+        unsetopt multibyte
+        if ! sysread -i "$1" -s 2048 -t 0 chunk 2>/dev/null; then
+            _aime_edit_finish
+            return 0
+        fi
+        _aime_edit_rx+=$chunk
+        while [[ $_aime_edit_rx == *$'\n'* ]]; do
+            frame=${_aime_edit_rx%%$'\n'*}
+            _aime_edit_rx=${_aime_edit_rx#*$'\n'}
+            (( ${#frame} < 2048 )) || { _aime_edit_finish; return 0; }
+            _aime_edit_reply "$frame"
+        done
+        (( ${#_aime_edit_rx} < 2048 )) || _aime_edit_finish
+        return 0
+    }
+
+    local action
+    for action in read start changed finish; do
+        zle -N "zle-aime-edit-$action" "_aime_edit_$action"
+    done
+    add-zle-hook-widget line-init zle-aime-edit-start
+    add-zle-hook-widget line-pre-redraw zle-aime-edit-changed
+    add-zle-hook-widget line-finish zle-aime-edit-finish
+    add-zsh-hook preexec _aime_edit_finish
+    add-zsh-hook zshexit _aime_edit_finish
 } "${1-}"
 
 # AIME sees simple, supported command lines only while listening locally.

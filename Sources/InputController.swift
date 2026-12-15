@@ -34,6 +34,7 @@ final class AppInputModeSession {
         focus.onSupportChanged = { [weak session] id in session?.browserSupportChanged(in: id) }
         focus.onConfirmedContext = { [weak session] id, context in session?.focusChanged(in: id, to: context) }
         focus.onTerminalFocusLost = { [weak session] in
+            TerminalEdits.shared.invalidate()
             if session?.completion.enabled == true { TerminalCompletion.shared.cancel() }
         }
         guard !CommandLine.arguments.contains("--trial") else { return session }
@@ -78,6 +79,7 @@ final class AppInputModeSession {
     private var terminalMode: AppInputMode?
     private var terminalManual: AppInputMode?
     private var inTerminal = false
+    static var terminalFocused: Bool { running?.inTerminal == true }
     private var terminalWindow: TerminalWindow?
     var hasTerminalRule: Bool { terminalMode != nil }
     private var completion = PinyinLexicon.TerminalCompletionSettings()
@@ -254,6 +256,9 @@ final class AppInputModeSession {
         let changed: @MainActor @Sendable () -> Void = { [weak self] in
             guard let self else { return }
             self.sourceSelected = Self.isInputSourceSelected()
+            // Command-line actions are independent of the completion and language settings.
+            TerminalShell.shared.setEnabled(self.sourceSelected)
+            TerminalEdits.shared.setEnabled(self.sourceSelected)
             if !self.sourceSelected, let id = InputSourceSetup.currentSourceID { self.previousSourceID = id }
             let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
             self.updateModeHotKey()
@@ -274,6 +279,7 @@ final class AppInputModeSession {
 
     func foregroundChanged(to host: AppInputHost) {
         CompositionTarget.KeyReads.invalidate()
+        if managesGestures { TerminalEdits.shared.invalidate() }
         if managesGestures && completion.enabled { TerminalCompletion.shared.cancel() }
         // A visit can end even when the user never types in the intervening application.
         if host != activeHost { activeHost = nil }
@@ -303,7 +309,6 @@ final class AppInputModeSession {
         let options = sourceSelected ? (try? store?.terminalCompletionSettings()) ?? .init() : .init()
         if terminalMode != mode || completion != options {
             if managesGestures {
-                TerminalShell.shared.setEnabled(mode != nil || options.enabled)
                 TerminalCompletion.shared.configure(options)
             }
             completion = options
@@ -581,7 +586,10 @@ private final class InputControllerCore {
 
     func detach() {
         CompositionTarget.KeyReads.invalidate()
-        if Self.active === self { TerminalCompletion.shared.cancel() }
+        if Self.active === self {
+            TerminalCompletion.shared.cancel()
+            TerminalEdits.shared.invalidate()
+        }
         AppInputModeSession.shared.discardPendingGlobeEvents()
         globe = GlobeKeyState()
         composition.cancelGestures()
@@ -623,6 +631,9 @@ private final class InputControllerCore {
         let before = composition.inputMode
         let filtering = AppInputModeSession.shared.terminalCompletionActive && TerminalCompletion.shared.isEditing
         let handled = composition.handle(event, client: client, terminalMenuActive: filtering, probeReads: reads)
+        if event.type == .keyDown, !handled {
+            TerminalEdits.shared.noteInput(in: targetHost?.bundleID, at: Self.lastInputAt)
+        }
         if composition.inputMode != before, let targetHost {
             AppInputModeSession.shared.toggled(to: composition.inputMode, in: targetHost)
         }

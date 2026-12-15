@@ -150,6 +150,8 @@ private final class InteractionModel: URLProtocol, @unchecked Sendable {
                     else if previous.count == 1 {
                         value = #"{"segments":[{"source":"gongshi","text":"工时"}],"alternatives":[[{"source":"gongshi","text":"公示"}],[{"source":"gongshi","text":"共识"}]]}"#
                     } else { value = #"{"segments":[],"alternatives":[]}"# }
+                } else if object["excluding"] != nil, text == "lansedafeiyu" {
+                    value = #"{"segments":[{"source":"lanse","text":"蓝色"},{"source":"dafeiyu","text":"大肥鱼"}]}"#
                 } else if object["excluding"] != nil, text == "wolaiceshiyixia" {
                     value = #"{"segments":[{"source":"wolai","text":"我来"},{"source":"ceshi","text":"测试"},{"source":"yixia","text":"一下"}]}"#
                 } else if let _ = object["excluding"], text.lowercased() == "devflow" {
@@ -246,6 +248,146 @@ private enum AIInteractionCheck {
             return detail.contains(converted) && detail.contains("Tab")
         }
         return InteractionModel.calls[count]
+    }
+
+    /// Run the real action menu, model client and ZLE editing protocol together.
+    /// Only the foreground application and HTTP responses are simulated.
+    static func checkTerminalActions(editor: NSTextView, settings: ShortcutSettings, service: AIService,
+                                     engine: PinyinEngine, clipboard: NSPasteboard, actions: AIActionStore) async throws {
+        // Darwin's sockaddr_un has room for 103 bytes. Keep the temporary HOME short.
+        let files = FileManager.default
+        let home = URL(fileURLWithPath: "/tmp/aime-\(UUID().uuidString.prefix(12))")
+        try files.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? files.removeItem(at: home) }
+        let directory = home.appendingPathComponent("Library/Caches/io.github.tiancheng92.inputmethod.aime/Shell")
+        let bundle = "test.terminal"
+        let edits = TerminalEdits(directory: directory, foreground: { (getpid(), bundle) })
+        let focus = TerminalShell(directory: directory)
+        focus.setEnabled(true)
+        edits.setEnabled(true)
+        defer { edits.shutdown(); focus.shutdown() }
+        try await wait("终端编辑服务未启动") {
+            files.fileExists(atPath: directory.appendingPathComponent("edit.sock").path)
+        }
+        let shell = Process(), pipe = Pipe()
+        shell.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        shell.arguments = ["-B", "-c", """
+        import os, select, sys
+        from pathlib import Path
+        sys.path.insert(0, str(Path("Tests").resolve()))
+        from TerminalShellCheck import Shell, EDIT_SOURCE
+        home = Path(sys.argv[1])
+        with Shell(home) as term:
+            term.prompt(EDIT_SOURCE)
+            (home / "ready").touch()
+            while True:
+                readable, _, _ = select.select([0, term.fd], [], [])
+                # Drain redraws like a real terminal, or ZLE eventually blocks
+                # on its PTY before it can acknowledge the next edit.
+                if term.fd in readable and not os.read(term.fd, 8192): break
+                if 0 in readable:
+                    data = os.read(0, 4096)
+                    if not data: break
+                    os.write(term.fd, data)
+        """, home.path]
+        shell.standardInput = pipe
+        try shell.run()
+        let input = pipe.fileHandleForWriting
+        defer { try? input.close(); shell.waitUntilExit() }
+        try await wait("隔离 Zsh 未加载编辑集成") { files.fileExists(atPath: home.appendingPathComponent("ready").path) }
+        let menu = EditorActionMenu(settings: settings, service: service, engine: engine, pasteboard: clipboard,
+                                    actions: actions, resolveTerminal: { _ in edits })
+        defer { menu.close() }
+        editor.string = ""
+        let client = CompositionTarget.trial(editor)
+        func type(_ text: String) async throws {
+            menu.close()
+            edits.noteInput(in: bundle, at: ProcessInfo.processInfo.systemUptime)
+            // An empty standard editor is intentional. All text belongs to the PTY.
+            try input.write(contentsOf: Data(("\u{1}\u{b}\u{1b}[200~" + text + "\u{1b}[201~").utf8))
+            try await wait("没有绑定刚编辑的 Zsh 提示符") { edits.current != nil }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        func checkLine(_ left: String, _ right: String = "") async throws {
+            guard let anchor = edits.current else { throw CheckFailure("终端编辑会话意外失效") }
+            let actual = try await edits.read(anchor)
+            try expect(actual.left == left && actual.right == right && editor.string.isEmpty,
+                       "终端内容或光标不符，预期 \(left)｜\(right)，实际 \(actual.left)｜\(actual.right)")
+        }
+        func pick(_ code: Int) throws {
+            menu.open(in: client)
+            let chord = ShortcutKey.chord(code: code, modifiers: [])
+            try expect(menu.handlePreviewShortcut(chord, in: client), "终端动作菜单未接受快捷键")
+        }
+        func changed(_ action: () throws -> Void) async throws {
+            let original = edits.current
+            try action()
+            try await wait("终端未确认替换") { edits.current != nil && edits.current != original }
+            try await Task.sleep(for: .milliseconds(20))
+            try expect(panel == nil, "终端替换后未关闭等待卡")
+        }
+
+        try await type("lansedafeiyu")
+        try await changed { menu.directConvert(in: client) }
+        try await checkLine("蓝色大肥鱼")
+        try await type("du -sh lansedafeiyu")
+        try await changed { menu.directConvert(in: client) }
+        try await checkLine("du -sh 蓝色大肥鱼")
+        try expect(InteractionModel.calls.last?.user.contains("du -sh") == false, "发送了无关的命令前缀")
+        let sent = InteractionModel.calls.count
+        try pick(kVK_ANSI_2)
+        try await wait("不应将整个命令当作段落润色") { detail.contains("安全处理") }
+        try expect(InteractionModel.calls.count == sent, "把命令当作段落提交了")
+        try await changed { try pick(kVK_ANSI_0) }
+        try await checkLine("du -sh lansedafeiyu")
+        try await type("gongshi")
+        try await changed { try pick(kVK_ANSI_1) }
+        try await checkLine("公式")
+        try await changed { menu.directConvert(in: client) }
+        try await checkLine("工时")
+        try await changed { try pick(kVK_ANSI_4) }
+        try await checkLine("working hours")
+
+        try await type("echo \"LGTM\"")
+        let untouched = edits.current
+        try pick(kVK_ANSI_3)
+        try await wait("终端未显示只读解释") { detail.contains("评审通过") }
+        try expect(untouched == edits.current, "解释改写了终端")
+        try await checkLine("echo \"LGTM\"")
+        try expect(menu.handlePreviewShortcut(ShortcutKey(kVK_Return, "↩").chord, in: client)
+                   && clipboard.string(forType: .string) == "表示评审通过。", "解释内容未能复制")
+        try await checkLine("echo \"LGTM\"")
+        try await type("echo \"ready\"")
+        try await changed { try pick(kVK_ANSI_4) }
+        try await checkLine("echo \"可发布", "\"")
+        try await type("嗯我们明天明天下午三点见")
+        try await changed { try pick(kVK_ANSI_2) }
+        try await checkLine("我们明天下午三点见。")
+
+        // Neither a stale explanation nor a translation may follow the user
+        // to a different caret or pane, even when IMK always reports (0,0).
+        for code in [kVK_ANSI_3, kVK_ANSI_4] {
+            for leave in [false, true] {
+                let text = "stale" + (leave ? "pane" : "caret")
+                try await type(text)
+                let original = edits.current
+                InteractionModel.holdNextReply()
+                try pick(code)
+                try await wait("未收到终端动作请求") { InteractionModel.isReplyHeld }
+                try input.write(contentsOf: Data((leave ? "\u{1b}[O" : "\u{2}").utf8))
+                try await wait("终端没有撤销旧快照") { edits.current != original }
+                InteractionModel.releaseReply()
+                try await Task.sleep(for: .milliseconds(310))
+                try expect(panel == nil && editor.string.isEmpty, "过期的终端动作仍展示结果或写回")
+                if leave {
+                    try input.write(contentsOf: Data("\u{1b}[I".utf8))
+                    try await Task.sleep(for: .milliseconds(30))
+                } else {
+                    try await checkLine(String(text.dropLast()), "t")
+                }
+            }
+        }
+        print("隔离 Zsh 通过转换、换词、恢复、润色、只读解释与复制、双向翻译、移动光标和切换焦点丢弃旧结果。")
     }
 
     static func run() async throws {
@@ -1592,6 +1734,11 @@ private enum AIInteractionCheck {
             print("离线组句、预测与按键透传通过，本机优先可手动增强，云端优先仅在重试耗尽后回退本机。")
         }
         try await checkOffline()
+        try await checkTerminalActions(editor: editor, settings: shortcuts,
+                                       service: AIService(settings: policy, session: URLSession(configuration: http),
+                                                          throttle: AIRequestThrottle(limit: 1000)),
+                                       engine: engine, clipboard: clipboard,
+                                       actions: AIActionStore(databaseURL: temp.appendingPathComponent("actions.sqlite3")))
         print("听写原文立即上屏，自动润色仅替换本次转写，继续编辑与超时均保留原文。")
         print("最近听写与切走后复制的内容均为润色后的文字，润色失败保留原文。")
         print("中英文动作菜单、原地转换与换词、只读解释、双向翻译直接替换及取消通过")

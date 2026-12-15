@@ -108,6 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         if !trialOnly {
+            TerminalEdits.shared.shutdown()
             TerminalCompletion.shared.shutdown()
             TerminalShell.shared.shutdown()
             CapsLockMapping.shared.update(enabled: false)

@@ -873,7 +873,7 @@ extension CompositionTarget {
     private static let trailingAbbreviation = try! NSRegularExpression(pattern:
         #"\b(?:(?i:(?:[a-z]\.){2,}|(?:mr|mrs|ms|dr|prof|sr|jr|vs|etc)\.)|[A-Z]\.)$"#)
 
-    private static func sentenceRange(in text: NSString, paragraph: NSRange, at position: Int) throws -> NSRange {
+    static func sentenceRange(in text: NSString, paragraph: NSRange, at position: Int) throws -> NSRange {
         var first = paragraph.location
         var end = NSMaxRange(paragraph)
         func considerBoundary(_ boundary: Int) {

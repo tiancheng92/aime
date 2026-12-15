@@ -9,7 +9,10 @@ enum TemporaryPrivacyMode {
     static var enabled = false {
         didSet {
             if oldValue != enabled {
-                if enabled { InputPerformance.setEnabled(false) }
+                if enabled {
+                    InputPerformance.setEnabled(false)
+                    TerminalEdits.shared.invalidate()
+                }
                 NotificationCenter.default.post(name: changed, object: nil)
             }
         }
@@ -1198,6 +1201,11 @@ final class PinyinComposition {
         reset(keepingEdits: true, animateDismissal: animateDismissal)
         let insertionTicket = version
         if clearingMark { target.mark("", caret: 0) }
+        if case .system(let host) = target, !text.isEmpty, !privateInput {
+            let bundle = host.bundleIdentifier()
+            TerminalEdits.shared.noteInput(in: bundle?.isEmpty == false ? bundle : NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+                                           at: ProcessInfo.processInfo.systemUptime)
+        }
         target.insert(text)
         let inserted = text
         if !privateInput, !isPrivate, !clearingMark, target.allowsAssistance {
