@@ -935,6 +935,10 @@ grep -m 1 'zhen-feather-' "$HOME/Library/Input Methods/AIME.app/Contents/Resourc
 
 [sign.sh](scripts/sign.sh) 首次运行时在登录钥匙串创建 `AI Pinyin Local Code Signing` 自签名证书（RSA 3072，有效期约 10 年），用于签署 `AIME.app`、内置动态库和焦点上报程序。脚本不会将证书加入系统信任。首次使用私钥时，钥匙串可能请求授权。构建产物仅供本机使用，其他 Mac 请从源码构建。
 
+主程序和终端焦点上报程序均开启强化运行时。只有主程序使用 [AIME.entitlements](Resources/AIME.entitlements) 声明听写所需的音频输入权限，并关闭运行时动态库验证。本机自签名证书没有 Team ID，启用默认库验证会阻止 Rime 和 Octagram 加载。该例外适用于主进程加载的所有动态库。构建和安装仍会校验整个应用包的签名。
+
+正式构建未启用 App Sandbox。沙盒会改变设置和个人词库的默认位置，限制 MCP 访问容器外的词库，也会影响终端焦点上报和当前目录补全。
+
 后续构建会复用同一签名身份。若更换证书，可能需要在「系统设置 → 隐私与安全性」重新授予辅助功能、麦克风和语音识别权限。若遇到「钥匙串已有同名证书，但缺少可用的私钥」，先在「钥匙串访问」核对该证书与配套私钥，优先恢复原有签名身份。
 
 </details>
@@ -968,6 +972,8 @@ grep -m 1 'zhen-feather-' "$HOME/Library/Input Methods/AIME.app/Contents/Resourc
 ---
 
 ## 开源许可与致谢
+
+AIME 自有代码采用 [MIT 许可证](LICENSE)。第三方代码、数据、模型和素材仍遵循各自的许可条款。
 
 第三方引擎、插件、词库和模型的来源及版本见 [Sources.txt](Engine/Licenses/Sources.txt)，许可声明见 [Engine/Licenses/](Engine/Licenses/)。
 

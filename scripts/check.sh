@@ -11,19 +11,33 @@ checks=$(mktemp -d)
 trap 'rm -rf "$checks"' EXIT
 # App-level checks must use a bundle linked with the current header, even if
 # Swift test processes would link successfully against a freshly built library.
-python3 -B - "$app/Contents/MacOS/AIME" <<'PYCORE'
+python3 -B - "$app" <<'PYCORE'
 from pathlib import Path
+import plistlib
 import re
 import subprocess
 import sys
 
+app = Path(sys.argv[1])
+subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], check=True)
+for target in (app, app / "Contents/Helpers/aime-focus"):
+    signature = subprocess.run(["/usr/bin/codesign", "-dv", "--entitlements", "-", "--xml", target],
+                               check=True, capture_output=True)
+    if b"(runtime)" not in signature.stderr:
+        sys.exit(f"{target.name} 未开启强化运行时。")
+    expected = plistlib.loads(Path("Resources/AIME.entitlements").read_bytes()) if target == app else {}
+    if (plistlib.loads(signature.stdout) if signature.stdout else {}) != expected:
+        sys.exit(f"{target.name} 签名权限不符。")
+print("应用和终端助手的强化运行时与签名权限检查通过。")
+
+binary = app / "Contents/MacOS/AIME"
 header = Path("Engine/CAimeCore/aime_core.h").read_text()
 required = set(re.findall(r"\b(aime_\w+)\(", header))
-symbols = subprocess.check_output(["xcrun", "nm", "-gjU", sys.argv[1]], text=True)
+symbols = subprocess.check_output(["xcrun", "nm", "-gjU", binary], text=True)
 linked = set(re.findall(r"^_(aime_\w+)$", symbols, re.MULTILINE))
 if not required or required != linked:
     sys.exit(f"应用与 Rust 接口不一致，请重新构建。缺少 {sorted(required-linked)}，多出 {sorted(linked-required)}")
-if re.search(rb"AIME_[A-Z]+_BACKEND", Path(sys.argv[1]).read_bytes()):
+if re.search(rb"AIME_[A-Z]+_BACKEND", binary.read_bytes()):
     sys.exit("应用仍含旧的运行时后端切换开关。")
 print(f"Rust 静态链接检查通过，共 {len(linked)} 个接口。")
 PYCORE

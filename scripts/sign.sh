@@ -39,12 +39,12 @@ if [[ -z "$fingerprint" ]]; then
 fi
 [[ "$fingerprint" =~ ^[0-9A-Fa-f]{40}$ ]] || { echo 'AIME 签名身份缺失或不唯一。' >&2; exit 1; }
 
-sign() { /usr/bin/codesign --force --sign "$fingerprint" --keychain "$keychain" --timestamp=none "$1"; }
+sign() { /usr/bin/codesign --force --sign "$fingerprint" --keychain "$keychain" --timestamp=none --options runtime "$@"; }
 if [[ -d "$app/Contents/Frameworks" ]]; then
     while IFS= read -r -d '' lib; do sign "$lib"; done < <(find "$app/Contents/Frameworks" -type f -name '*.dylib' -print0)
 fi
 if [[ -f "$app/Contents/Helpers/aime-focus" ]]; then
     sign "$app/Contents/Helpers/aime-focus"
 fi
-sign "$app"
+sign --entitlements Resources/AIME.entitlements "$app"
 /usr/bin/codesign --verify --deep --strict "$app"

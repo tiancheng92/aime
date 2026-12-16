@@ -47,6 +47,7 @@ if [[ -n "${AIME_ENGINE_FROM:-}" ]]; then
 else
     scripts/prepare-engine.sh "$app"
 fi
+cp LICENSE "$app/Contents/Resources/Licenses/AIME.txt"
 # Use the same Rime build and schema IDs for packaged and custom fuzzy layouts.
 rime="$app/Contents/Resources/Rime"
 frameworks="$app/Contents/Frameworks"
