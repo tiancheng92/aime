@@ -765,7 +765,7 @@ test -r "$HOME/Library/Input Methods/AIME.app/Contents/Resources/aime-focus.fish
 - 在「设置 → 通用」开启「登录后自动选用 AIME」。内置 `SMAppService` 登录项通过 `--select-at-login` 在登录后选用 AIME。
 - 如果**锁屏或休眠**前正在用 AIME，解锁后 AIME 最多等待 2 分钟。安全输入结束、前台应用获得键盘焦点且 AIME 可用后，才会尝试从 ABC 恢复，或重新连接已选中的 AIME。期间切换应用会加快检查。
 - 锁屏前使用其他输入源时，AIME 不会主动切换。解锁后检测到你手动换了输入源、AIME 已收到按键或再次锁屏，都会停止本轮恢复。安全输入期间系统可能临时切到 ABC，这时 AIME 只等待。
-- AIME 激活且绑定了 `中/英` 手势时，`CapsLockMapping` 会按键盘设备临时将 Caps Lock 映射为 `F20`。切出 AIME 或正常退出时尝试恢复原映射。若手势与系统冲突，可在「系统设置 → 键盘 → 文本输入 → 编辑」关闭「使用中/英键切换上次使用的拉丁输入法」。
+- AIME 激活且绑定了 `中/英` 手势时，会为每把键盘临时将 Caps Lock 映射为 `F20`。Mac 唤醒或外接键盘重新接入后，AIME 会自动补回丢失的映射。切出 AIME 或正常退出时尝试恢复原映射。若手势与系统冲突，可在「系统设置 → 键盘 → 文字输入 → 编辑」关闭「使用大写锁定键切换上次所用的拉丁输入法和当前输入法」。
 
 <details>
 <summary>焦点判断与输入源恢复的实现</summary>

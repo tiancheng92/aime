@@ -123,12 +123,38 @@ enum GestureCheck {
         precondition(NSArray(array: first).isEqual(to: [other, mapped]) && NSArray(array: second).isEqual(to: [mapped]))
         first.append(added)
         owner = nil
-        let restarted = CapsLockMapping(defaults: defaults, keyboards: { keyboards })
+        final class Devices { var connected: [CapsLockMapping.Keyboard] = [] }
+        let devices = Devices()
+        devices.connected = keyboards
+        let restarted = CapsLockMapping(defaults: defaults, keyboards: { devices.connected })
         restarted.update(enabled: false)
         precondition(NSArray(array: first).isEqual(to: [other, userCaps, added]) && second.isEmpty)
         restarted.update(enabled: true)
+
+        // Wake can clear the mapping without changing the keyboard's registry ID.
+        first = [other, added]
+        second = []
+        allowWrite = false
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        wait(0.3)
+        precondition(restarted.errorMessage != nil && NSArray(array: second).isEqual(to: [mapped]))
+        allowWrite = true
+        restarted.update(enabled: true)
+        precondition(restarted.errorMessage == nil && NSArray(array: first).isEqual(to: [other, added, mapped]))
+        restarted.update(enabled: false)
+        precondition(NSArray(array: first).isEqual(to: [other, added, userCaps]) && second.isEmpty)
+
+        // Reconnect with a new registry ID and restore the original binding on the first keyboard.
+        devices.connected = [keyboards[0]]
+        restarted.update(enabled: true)
+        first = custom
+        devices.connected.append(CapsLockMapping.Keyboard(id: "3", read: { second }, write: { second = $0; return true }))
+        wait(3.2)
+        precondition(NSArray(array: first).isEqual(to: active) && NSArray(array: second).isEqual(to: [mapped]))
         let newCaps = [src: CapsLockMapping.caps, dst: 0x7000000E7]
         first = [other, newCaps]
+        restarted.update(enabled: true)
+        precondition(NSArray(array: first).isEqual(to: [other, newCaps]))
         restarted.update(enabled: false)
         precondition(NSArray(array: first).isEqual(to: [other, newCaps]) && second.isEmpty)
         print("快捷手势、冲突、关闭绑定和原有键盘映射的合并恢复检查通过。")
