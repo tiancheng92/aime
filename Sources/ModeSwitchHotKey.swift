@@ -153,6 +153,12 @@ struct GlobeKeyState {
     private var chord = false
     private var lastTimestamp: TimeInterval = 0
 
+    func isRedundantRelease(_ event: NSEvent) -> Bool {
+        guard !isDown, event.type == .flagsChanged || event.type == .keyUp,
+              case .up? = Input(event) else { return false }
+        return true
+    }
+
     mutating func consume(_ event: NSEvent) -> Edge? {
         guard let input = Input(event) else { return nil }
         return consume(input, at: event.timestamp)

@@ -39,6 +39,13 @@ def prepare(source: Path, destination: Path) -> None:
 def pack(root: Path) -> None:
     """Group by first character. Big-endian suffixes sort in dictionary order."""
     path = (root / "prediction-words.sqlite3").resolve()
+    output = root / "prediction-words.bin"
+    if not path.exists():
+        # An engine reused from a signed bundle only has the runtime table.
+        data = output.read_bytes()
+        if not data.startswith(b"AIMEPRD1") or sha256(data[:-32]).digest() != data[-32:]:
+            raise ValueError("Invalid packed prediction words")
+        return
     offsets = [0] * (0xa000 - 0x4e00 + 1)
     rows = bytearray()
     db = sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)
@@ -55,7 +62,7 @@ def pack(root: Path) -> None:
     if offsets[-1] < 10_000:
         raise ValueError("Incomplete prediction word database")
     data = b"AIMEPRD1" + struct.pack(f"<{len(offsets)}I", *offsets) + rows
-    (root / "prediction-words.bin").write_bytes(data + sha256(data).digest())
+    output.write_bytes(data + sha256(data).digest())
 
 
 if __name__ == "__main__":

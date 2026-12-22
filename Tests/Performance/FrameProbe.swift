@@ -75,7 +75,11 @@ private enum FrameProbe {
     private static func render() async throws {
         let args = CommandLine.arguments
         let resources = URL(fileURLWithPath: args[2])
-        let home = FileManager.default.temporaryDirectory
+        // Foundation can ignore the script's TMPDIR on macOS. Never share a test lexicon across runs.
+        let files = FileManager.default
+        let home = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? files.removeItem(at: home) }
         let db = home.appendingPathComponent("settings.sqlite3")
         let engine = PinyinEngine(resources: resources, userDirectory: home.appendingPathComponent("Rime"),
                                   databaseURL: db, backgroundLearning: true)

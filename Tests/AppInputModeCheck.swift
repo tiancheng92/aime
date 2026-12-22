@@ -61,6 +61,13 @@ struct AppInputModeCheck {
     static func checkAccessoryFocusAssistance() {
         var focusLookups = 0
         func keyboardFocus() -> String { focusLookups += 1; return "lab.deskpet.whale" }
+        for id in [nil, ""] as [String?] {
+            precondition(CompositionTarget.allowsSystemAssistance(
+                hostBundleID: id, secureInput: false,
+                frontmostBundleID: keyboardFocus(), keyFocusBundleID: keyboardFocus()
+            ))
+        }
+        precondition(focusLookups == 0)
         // Normal foreground app matches frontmostApplication.
         precondition(CompositionTarget.allowsSystemAssistance(
             hostBundleID: "com.apple.TextEdit", secureInput: false,

@@ -601,6 +601,12 @@ private final class InputControllerCore {
     }
 
     func handle(_ event: NSEvent, host: IMKTextInput) -> Bool {
+        // IMK may echo Fn-up inside the session tap's stopRecording. Attaching again
+        // invalidates the in-flight selection read before globe.consume can deduplicate it.
+        if globe.isRedundantRelease(event), composition.usesGlobeGesture, Self.active === self,
+           target?.isSameClient(as: .system(host)) == true, targetHost == inputHost(host) {
+            return false
+        }
         let timing = event.type == .keyDown ? InputPerformance.start() : nil
         defer { InputPerformance.end(timing, .key) }
         if event.type == .keyDown {

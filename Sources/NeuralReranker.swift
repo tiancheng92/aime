@@ -493,18 +493,17 @@ final class NeuralReranker: @unchecked Sendable {
               let table = ZhiyiNGramTable(url: ngramURL),
               table.rows == 1_000_003, table.vocabSize == tok.vocabSize else { return nil }
         let config = MLModelConfiguration()
-        config.computeUnits = .all
+        // Keep the GPU out of close ranking decisions without forcing all inference onto the CPU.
+        config.computeUnits = .cpuAndNeuralEngine
         guard let loaded = try? MLModel(contentsOf: modelURL, configuration: config) else { return nil }
         tokenizer = tok
         ngram = table
         model = loaded
     }
 
-    /// The decoder's short warm-up uses the smallest shape. Exercise the next
-    /// shape before a growing document makes ranking cross that boundary.
-    /// Synthetic IDs go directly to the encoder, never into the score cache.
-    func prewarmLongerContext() {
-        let size = Self.buckets[1]
+    /// Synthetic IDs exercise the encoder without entering the score cache.
+    func prewarm(longerContext: Bool) {
+        let size = Self.buckets[longerContext ? 1 : 0]
         var ids = [Int32](repeating: tokenizer.unkID, count: size)
         ids[0] = tokenizer.bosID
         ids[size - 1] = tokenizer.eosID
@@ -558,12 +557,14 @@ final class NeuralReranker: @unchecked Sendable {
     }
 
     /// Score `candidates` (up to `maxCandidates`) given preceding `context` and typed `spelling`.
-    func score(context: String, spelling: String, syllables: Set<Substring>, candidates: [String]) -> [Float]? {
+    func score(context: String, spelling: String, syllables: Set<Substring>, candidates: [String],
+               requireCompleteCandidates: Bool = false) -> [Float]? {
         let count = min(candidates.count, Self.maxCandidates)
         guard count >= 2 else { return nil }
         let trimmedCandidates = candidates.count == count ? candidates : Array(candidates.prefix(count))
         let tailContext = context.count > 128 ? String(context.suffix(128)) : context
-        return cachedScore(context: tailContext, candidates: trimmedCandidates, spelling: spelling) {
+        return cachedScore(context: tailContext, candidates: trimmedCandidates, spelling: spelling,
+                           strict: requireCompleteCandidates) {
             slotUnits(for: spelling, syllables: syllables)
         }
     }
@@ -640,7 +641,10 @@ final class NeuralReranker: @unchecked Sendable {
         guard realLen <= Self.maxSequenceLength else { return nil }
         var unitIDs = [Int32](repeating: 0, count: realLen)
         for (i, unit) in slots.enumerated() { unitIDs[prefixLen + i] = unit }
-        return predict(inputIDs: inputIDs, unitIDs: unitIDs, markers: markers, prefixLen: prefixLen)
+        // Drain Core ML's output features after copying the logits, even during a long batch.
+        return autoreleasepool {
+            predict(inputIDs: inputIDs, unitIDs: unitIDs, markers: markers, prefixLen: prefixLen)
+        }
     }
 
     /// Execute the CoreML word-choice model on exact token/unit/marker sequences.
@@ -714,7 +718,8 @@ final class NeuralReranker: @unchecked Sendable {
 extension NeuralReranker {
     /// The same confidence and left-context veto apply when the right side
     /// already exists and when it has just been typed after a previous commit.
-    func preferredHomophone(context: String, original: String, alternatives: [String], following: String) -> String? {
+    func preferredHomophone(context: String, original: String, alternatives: [String], following: String,
+                            correctingSpelling: Bool = false) -> String? {
         guard !original.isEmpty, !alternatives.isEmpty, !following.isEmpty else { return nil }
         let words = [original] + alternatives.prefix(NeuralReranker.maxCandidates - 1)
         let phrases = words.map { $0 + following }
@@ -729,8 +734,10 @@ extension NeuralReranker {
         let single = original.count == 1
         let margin: Float = single ? 2.5 : 1.25
         guard scores.indices.allSatisfy({ $0 == best || scores[best] - scores[$0] >= margin }),
-              !Task.isCancelled, let prior = cachedScore(context: "", candidates: words),
-              (scores[best] - scores[0]) - (prior[best] - prior[0]) >= (single ? 3.5 : 2.5) else { return nil }
+              !Task.isCancelled, let prior = cachedScore(context: "", candidates: words) else { return nil }
+        let bias = prior[best] - prior[0]
+        let gain = (scores[best] - scores[0]) - bias
+        guard gain >= (single ? 3.5 : 2.5), !correctingSpelling || gain >= bias else { return nil }
 
         // Let a strong left context veto the local match. Recheck only the proposed change
         // and the original, since other completions can skew a close contextual comparison.

@@ -481,6 +481,15 @@ private func checkPersonalConversion(_ service: AIService, settings: AISettings)
     let translated = try await service.translate(ordinary)
     precondition(polished == ordinary.replacingOccurrences(of: "qing", with: "请") && explained == "这是一个命令。"
                  && translated.text == polished)
+    MockAI.respond = { user in
+        var segments = pieces(fields(user)["text"] as! String)
+        segments[0]["text"] = "执行步骤：" + segments[0]["text"]!
+        return json(["segments": segments])
+    }
+    do {
+        _ = try await service.polish(ordinary, before: "执行步骤：", dictation: true)
+        preconditionFailure("分段润色不能把前文写回受保护内容旁边")
+    } catch is AIError {}
     for context in ["Authorization: Bearer ", "api_key=", "-----BEGIN PRIVATE KEY-----\n"] {
         MockAI.respond = { user in
             precondition(!user.contains("sensitive") && !user.contains("ending"), "跨字段的凭据片段不应发出")
@@ -1062,7 +1071,7 @@ private enum AICheck {
         precondition(!contextual.text.contains(contextSecret) && !contextual.text.contains("ctxSig987") && !contextual.text.contains("example.test"),
                      "润色前后文必须脱敏")
         _ = try await service.polish("请把之一模型的数据发给我", dictation: true,
-                                     terms: ["知意", "sk-proj-termFixture12345"])
+                                     terms: ["知意", "sk-proj-termFixture12345", "不可见 → 其他词"])
         let dictated = try MockAI.fields()
         let dictatedSent = try JSONSerialization.jsonObject(with: Data(dictated.text.utf8)) as? [String: Any]
         precondition(dictatedSent?["terms"] as? [String] == ["知意"] && dictatedSent?["text"] as? String == "请把之一模型的数据发给我"
@@ -1070,10 +1079,37 @@ private enum AICheck {
                      && dictated.instruction.contains("拿不准时保留")
                      && !dictated.instruction.contains("不换同义词") && !dictated.text.contains("termFixture"),
                      "听写润色应带上词库提示词并去掉多余语气词，凭据样式的词不得发送")
+        _ = try await service.polish("学习 freequent里，接着说 theday after tomorrow", dictation: true)
+        let mixedDictation = try MockAI.fields()
+        let mixedFields = try JSONSerialization.jsonObject(with: Data(mixedDictation.text.utf8)) as? [String: Any]
+        let spellings = mixedFields?["terms"] as? [String] ?? []
+        precondition(spellings.contains("freequent里 → frequently") && spellings.contains("theday → the day"),
+                     "中英混说应提示被拆开的词尾与粘连的英文")
         _ = try await service.polish("这个功能以经完成")
         let plain = try MockAI.fields()
         precondition(plain.text == "这个功能以经完成" && plain.instruction.contains("不换同义词") && !plain.instruction.contains("语气词"),
                      "普通润色仍应尽量少改")
+        let intro = "英语课笔记：今天学习表示频率的副词。"
+        let attempts = MockAI.callCount
+        MockAI.respond = { _ in MockAI.callCount == attempts + 1 ? intro + "频繁的。" : "频繁的。" }
+        let retried = try await service.polish("平凡的", before: intro, dictation: true)
+        MockAI.respond = nil
+        precondition(retried == "频繁的。" && MockAI.callCount == attempts + 2, "重复前文时应拒绝首次回复并重试")
+        for echo in ["今天学习表示频率的副词，接着说。", "接着说。下一个单词"] {
+            MockAI.reply = echo
+            do {
+                _ = try await service.polish("接着说", before: intro, after: "下一个单词。再见。", dictation: true)
+                preconditionFailure("重复上下文的回复不能上屏或进入缓存")
+            } catch is AIError {}
+        }
+        MockAI.reply = "好的，好的。"
+        let intentional = try await service.polish("好的好的", before: "好的。", dictation: true)
+        precondition(intentional == MockAI.reply, "听写本身的重复不能当成前文删除")
+        MockAI.reply = "好的，好的，明天见。"
+        do {
+            _ = try await service.polish("好的明天见", before: "好的。", dictation: true)
+            preconditionFailure("前文与原文开头相同也不能多写一遍")
+        } catch is AIError {}
         do {
             try restored.save(initial, replacing: saved, keys: [:])
             preconditionFailure("旧窗口覆盖了新设置")

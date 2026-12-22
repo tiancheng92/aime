@@ -10,19 +10,10 @@ private func replaceRangeSummary(_ range: NSRange?) -> String {
     return "\(range.location),\(range.length)"
 }
 
-private func replaceScalarDiff(_ expected: String, _ actual: String?) -> String {
-    guard let actual else { return "nil(expU16=\(expected.utf16.count))" }
-    if expected.utf8.elementsEqual(actual.utf8) { return "eq(u16=\(actual.utf16.count))" }
-    let eScalars = Array(expected.unicodeScalars)
-    let aScalars = Array(actual.unicodeScalars)
-    let common = zip(eScalars, aScalars).prefix { $0 == $1 }.count
-    let eHex = common < eScalars.count ? String(format: "U+%04X", eScalars[common].value) : "EOF"
-    let aHex = common < aScalars.count ? String(format: "U+%04X", aScalars[common].value) : "EOF"
-    let nbspEq = expected.replacingOccurrences(of: "\u{00A0}", with: " ")
-        .utf8.elementsEqual(actual.replacingOccurrences(of: "\u{00A0}", with: " ").utf8)
-    let trimEq = expected.trimmingCharacters(in: .whitespacesAndNewlines)
-        .utf8.elementsEqual(actual.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
-    return "diff@[\(common)](\(eHex)!=\(aHex),expU16=\(expected.utf16.count),actU16=\(actual.utf16.count),nbspEq=\(nbspEq),trimEq=\(trimEq))"
+private extension NSRange {
+    var isDocumentRange: Bool {
+        location >= 0 && location < NSNotFound && length >= 0 && length < NSNotFound - location
+    }
 }
 
 /// Both host adapters replace the active marked text or the current selection.
@@ -59,11 +50,18 @@ enum CompositionTarget {
 
     /// The caret rectangle and the client's window level. Each is a round trip to the client; pass a
     /// `knownLevel` when the level is already known or not needed.
-    func placement(caret: Int, knownLevel: Int? = nil) -> (NSRect, Int) {
+    func placement(caret: Int, knownLevel: Int? = nil, documentStart: Int? = nil) -> (NSRect, Int) {
         switch self {
         case .system(let target):
             var rect = NSRect.zero
+            let ticket = KeyReads.revision
             _ = target.attributes(forCharacterIndex: max(0, caret - 1), lineHeightRectangle: &rect)
+            // Some editors only expose the document-relative NSTextInputClient rectangle.
+            if !(rect.height > 0 && rect.minX.isFinite && rect.maxY.isFinite && rect.midY.isFinite),
+               let start = documentStart, start >= 0, caret >= 0, start < NSNotFound - caret,
+               ticket == KeyReads.revision, !IsSecureEventInputEnabled() {
+                rect = target.firstRect(forCharacterRange: NSRange(location: start + caret, length: 0), actualRange: nil)
+            }
             return (rect, knownLevel ?? Int(target.windowLevel()))
         case .trial(let editor):
             let rect = editor.firstRect(forCharacterRange: editor.selectedRange(), actualRange: nil)
@@ -91,6 +89,7 @@ struct PolishSource: Equatable {
     var caretMarkers: AXTextMarkerRange? = nil
     var usesAXRangeText = false
     var scope: ActionTextScope = .paragraph
+    var verifiedNativeRange = false
 }
 
 private enum ActionReadFailure: LocalizedError {
@@ -244,7 +243,7 @@ extension CompositionTarget {
     /// invalidates the outer handler even if IMK reuses the same proxy.
     @MainActor
     final class KeyReads {
-        private static var revision: UInt64 = 0
+        fileprivate private(set) static var revision: UInt64 = 0
         static func invalidate() { revision &+= 1 }
         private let started = KeyReads.revision
         private let client: CompositionTarget
@@ -262,8 +261,7 @@ extension CompositionTarget {
             guard matches(target) else { return target.selection }
             if let selected { return selected }
             let value = target.selection
-            if value.location >= 0, value.location < NSNotFound, value.length >= 0,
-               value.length <= NSNotFound - value.location { selected = value }
+            if value.isDocumentRange { selected = value }
             return value
         }
 
@@ -327,11 +325,11 @@ extension CompositionTarget {
 
     static func allowsSystemAssistance(hostBundleID: String?,
                                        secureInput: Bool,
-                                       frontmostBundleID: String?,
+                                       frontmostBundleID: @autoclosure () -> String?,
                                        keyFocusBundleID: @autoclosure () -> String?) -> Bool {
         guard !secureInput else { return false }
         guard let hostBundleID, !hostBundleID.isEmpty else { return true }
-        return frontmostBundleID == hostBundleID || keyFocusBundleID() == hostBundleID
+        return frontmostBundleID() == hostBundleID || keyFocusBundleID() == hostBundleID
     }
 
     private var activeSystemApplication: NSRunningApplication? {
@@ -363,12 +361,10 @@ extension CompositionTarget {
         guard !IsSecureEventInputEnabled() else { return false }
         switch self {
         case .system(let host):
-            let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-            let hostID = host.bundleIdentifier()
             return Self.allowsSystemAssistance(
-                hostBundleID: hostID,
+                hostBundleID: host.bundleIdentifier(),
                 secureInput: false,
-                frontmostBundleID: frontmost,
+                frontmostBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
                 keyFocusBundleID: FocusedInputSourceSelection.keyboardFocusApplication()?.bundleIdentifier
             )
         case .trial(let view):
@@ -397,7 +393,7 @@ extension CompositionTarget {
     func hasMarkedText(using reads: KeyReads?) -> Bool {
         // IMK may report either NSNotFound or a zero-length range for no preedit.
         let range = reads?.marked(in: self) ?? marked
-        return range.location != NSNotFound && range.length != 0
+        return range.isDocumentRange && range.length > 0
     }
 
     var length: Int? {
@@ -465,23 +461,29 @@ extension CompositionTarget {
         return (string, NSRange(location: location - size, length: size))
     }
 
-    func anchor(using reads: KeyReads? = nil, includeSelected: Bool = false, composing: Bool = false,
+    func anchor(using reads: KeyReads? = nil, readMarked: Bool = true, dictating: Bool = false, composing: Bool = false,
                 markedText: String = "", caret: Int = 0, initial: InputAnchor? = nil) -> InputAnchor? {
+        let ticket = KeyReads.revision
+        var current: Bool { ticket == KeyReads.revision && !IsSecureEventInputEnabled() }
         guard allowsAssistance else { return nil }
         let selected = reads?.selection(in: self) ?? selection
-        let mark = reads?.marked(in: self) ?? marked
+        let selectedValid = selected.isDocumentRange
+        guard current, composing || selectedValid else { return nil }
+        let unmarked = NSRange(location: NSNotFound, length: 0)
+        let mark = readMarked ? (reads?.marked(in: self) ?? marked) : unmarked
+        guard current else { return nil }
+        // Dictation requires no preedit. IMK may report that as NSNotFound or an empty range.
+        if dictating, mark.location != NSNotFound, mark.length != 0 { return nil }
         var range = composing ? mark : selected
-        let selectedValid = selected.location >= 0 && selected.location < NSNotFound
-            && selected.length >= 0 && selected.length <= NSNotFound - selected.location
-        let markValid = mark.location >= 0 && mark.location < NSNotFound
-            && mark.length > 0 && mark.length <= NSNotFound - mark.location
+        let markValid = mark.isDocumentRange && mark.length > 0
         var inferred = false
         if composing && (!markValid || (selectedValid && (selected.location < mark.location
                                         || NSMaxRange(selected) > NSMaxRange(mark)))) {
             let unlocated = InputAnchor(selection: selected, marked: mark, before: "", after: "", selectedText: nil)
             guard !markedText.isEmpty, selectedValid else { return unlocated }
             if !markValid, let initial, selected == initial.selection, let live = anchor(),
-               live.selection == selected, live.marked == mark, live.after == initial.after {
+               live.selection == selected, live.marked == mark, live.after == initial.after,
+               current {
                 // Some hosts keep the preedit outside the document. Re-read the insertion point.
                 return live
             }
@@ -493,26 +495,28 @@ extension CompositionTarget {
             else if selected.length == 0 { origin = selected.location - caret }
             else { return unlocated }
             let origins = [origin, initial?.selection.location].compactMap { $0 }
-            guard let start = origins.first(where: { position in
-                guard position >= 0, position <= NSNotFound - size,
+            let start = origins.first { position in
+                guard current, position >= 0, position <= NSNotFound - size,
                       position == selected.location || position + caret == selected.location else { return false }
                 let inline = NSRange(location: position, length: size)
                 guard let value = read(inline), NSIntersectionRange(inline, value.range) == inline else { return false }
                 let local = NSRange(location: position - value.range.location, length: size)
                 return value.text.substring(with: local) == markedText
-            }) else { return unlocated }
+            }
+            guard current else { return nil }
+            guard let start else { return unlocated }
             range = NSRange(location: start, length: size)
             inferred = true
-        } else if !composing && !selectedValid {
-            return nil
         }
         let (before, after) = context(around: range, probeAfter: inferred, reads: reads)
+        guard current else { return nil }
         var selectedText: String?
-        if includeSelected && selected.length > 0 {
-            guard let value = read(selected), value.range == selected else { return nil }
+        if dictating && selected.length > 0 {
+            guard let value = read(selected), value.range == selected, ticket == KeyReads.revision,
+                  allowsAssistance else { return nil }
             selectedText = value.text as String
         }
-        return InputAnchor(selection: selected, marked: mark, before: before, after: after, selectedText: selectedText)
+        return InputAnchor(selection: selected, marked: dictating ? unmarked : mark, before: before, after: after, selectedText: selectedText)
     }
 
     func matchesText(_ text: String, in range: NSRange) -> Bool {
@@ -532,57 +536,70 @@ extension CompositionTarget {
     }
 
     func context(around range: NSRange, probeAfter: Bool = false, reads: KeyReads? = nil) -> (before: String, after: String) {
-        guard allowsAssistance, range.location >= 0, range.location < NSNotFound, range.length >= 0,
-              range.length <= NSNotFound - range.location else { return ("", "") }
+        let ticket = KeyReads.revision
+        var current: Bool { ticket == KeyReads.revision && !IsSecureEventInputEnabled() }
+        guard range.isDocumentRange, allowsAssistance, current else { return ("", "") }
         let start = Self.beforeWindowStart(for: range.location)
         let end = NSMaxRange(range)
+        // At the start of a document a clamped reply gives the entire window without asking for its length.
+        let fromStart = end == 0 && !probeAfter
+        if fromStart {
+            let reply = read(NSRange(location: 0, length: 256))
+            guard current else { return ("", "") }
+            if let reply, reply.range.location == 0 {
+                return ("", reply.text.substring(to: min(reply.text.length, 256)))
+            }
+        }
         // A synchronous IMK query may change the focused field before it
         // returns. Recheck before sending any text requests to that client.
         let documentLength = length(using: reads)
-        guard allowsAssistance else { return ("", "") }
+        guard allowsAssistance, ticket == KeyReads.revision else { return ("", "") }
         let available = (documentLength ?? NSNotFound) - end
         let probeTail = probeAfter || documentLength == nil || documentLength == 0 || available < 0
-        var count = probeTail && available <= 0 ? min(256, NSNotFound - end) : max(0, min(256, available))
+        let count = probeTail && available <= 0 ? min(256, NSNotFound - end) : max(0, min(256, available))
         let leftCount = range.location - start
         // At a plain insertion point the two context windows are contiguous.
-        // Keep nonempty ranges out of this request. Some clients clamp reads
-        // to one side, so only split an exact response.
+        // Some clients clamp the response at the caret. Reuse an exact half.
+        let left = NSRange(location: start, length: leftCount)
+        let tailRange = NSRange(location: end, length: count)
         if case .system = self, range.length == 0, !probeTail, leftCount > 0, count > 0 {
             let both = NSRange(location: start, length: leftCount + count)
-            if let value = read(both), value.range == both {
-                return (value.text.substring(to: leftCount), value.text.substring(from: leftCount))
+            let reply = read(both)
+            guard current else { return ("", "") }
+            if let reply, reply.range == both {
+                return (reply.text.substring(to: leftCount), reply.text.substring(from: leftCount))
             }
             guard allowsAssistance else { return ("", "") }
-        }
-        let before = adjacentText(in: NSRange(location: start, length: leftCount), preceding: true)
-        // A client may report zero length yet own text. Only accept an
-        // explicit, successful empty range here. Keep the small probes for
-        // clients which reject an overlong range or return a different range.
-        let tailRange = NSRange(location: end, length: count)
-        var after: String
-        if end == 0, documentLength == 0, !probeAfter {
-            let reply = read(tailRange)
-            if let reply, reply.range.location == 0 {
-                return ("", reply.text.substring(to: min(reply.text.length, count)))
+            if let reply, reply.range == left {
+                let after = adjacentText(in: tailRange, preceding: false)
+                return current ? (reply.text as String, after) : ("", "")
             }
-            after = ""
-        } else {
-            after = adjacentText(in: tailRange, preceding: false)
+            if let reply, reply.range == tailRange {
+                let before = adjacentText(in: left, preceding: true)
+                return current ? (before, reply.text as String) : ("", "")
+            }
         }
+        let before = adjacentText(in: left, preceding: true)
+        guard current else { return ("", "") }
+        var after = fromStart && count == 256 ? "" : adjacentText(in: tailRange, preceding: false)
         // A composition-relative document length cannot bound an absolute range. A host that
         // rejects overlong requests may still expose a short suffix such as a final punctuation mark.
         if probeTail && count > 2 && after.isEmpty {
-            var first = adjacentText(in: NSRange(location: end, length: 2), preceding: false)
-            if first.isEmpty { first = adjacentText(in: NSRange(location: end, length: 1), preceding: false) }
-            if !first.isEmpty {
-                while count > 4 && after.isEmpty {
-                    count /= 2
-                    after = adjacentText(in: NSRange(location: end, length: count), preceding: false)
+            // Keep the two-unit probe cheap for empty tails, then narrow to the last readable unit.
+            var low = 0, high = count, size = 2
+            while low + 1 < high && current {
+                let part = adjacentText(in: NSRange(location: end, length: size), preceding: false)
+                if part.isEmpty {
+                    high = size
+                } else {
+                    after = part
+                    if part.utf16.count < size { break }
+                    low = size
                 }
-                if after.isEmpty { after = first }
+                size = high == count && low < 8 ? min(low * 2, high - 1) : (low + high) / 2
             }
         }
-        return (before, after)
+        return current ? (before, after) : ("", "")
     }
 
     func polishSource() throws -> PolishSource {
@@ -603,6 +620,15 @@ extension CompositionTarget {
     private func focusedActionField(timeout: Float = 0.15) throws -> AccessibleTextField? {
         guard allowsAssistance, let element = focusedElement(timeout: timeout) else { return nil }
         return try accessibleActionField(from: element)
+    }
+
+    func canReplaceAfterDictation(at selection: NSRange) -> Bool {
+        guard case .system(let host) = self else { return true }
+        // Some IMK clients advertise document access but report zero length and append range edits.
+        if let length, length > 0, length >= NSMaxRange(selection),
+           host.supportsProperty(UInt32(kTSMDocumentSupportDocumentAccessPropertyTag)) { return true }
+        guard let field = try? focusedActionField(), field.selection == selection else { return false }
+        return field.settable(kAXSelectedTextRangeAttribute)
     }
 
     // Task.yield() can resume inside the same IMK callback, while the host is still
@@ -702,6 +728,7 @@ extension CompositionTarget {
     @MainActor
     func replace(_ source: PolishSource, with value: String) async throws {
         try Task.checkCancellation()
+        let ticket = KeyReads.revision
         let changed = ShortcutSettingsError("编辑位置或原文已改变，请重试。")
         let failed = ShortcutSettingsError("宿主未确认替换原文。")
         let field = try focusedActionField()
@@ -743,6 +770,7 @@ extension CompositionTarget {
             if let text { return text.utf8.elementsEqual(source.original.utf8) }
             return !axSource && selection == source.range && matchesText(source.original, in: source.range)
         }
+        guard ticket == KeyReads.revision, !Task.isCancelled, !IsSecureEventInputEnabled() else { throw changed }
         if useField, let field {
             if let saved = source.accessibilityField, !CFEqual(field.element, saved) { throw changed }
             changedSelection = needsSelection
@@ -753,9 +781,9 @@ extension CompositionTarget {
                 restoreSelection(); throw failed
             }
             guard let current = try? focusedActionField(), CFEqual(field.element, current.element),
-                  field.selection == source.range, originalIsSelected(field) else {
-                let currentSel = replaceRangeSummary(field.selection)
-                replaceLog.warning("replace changed(post-select) host=\(hostBundle, privacy: .public) srcRange=\(replaceRangeSummary(source.range), privacy: .public) afterSel=\(currentSel, privacy: .public) origSelected=\(originalIsSelected(field), privacy: .public)")
+                  field.selection == source.range, originalIsSelected(field),
+                  ticket == KeyReads.revision, !Task.isCancelled, !IsSecureEventInputEnabled() else {
+                replaceLog.warning("replace changed(post-select) host=\(hostBundle, privacy: .public) srcRange=\(replaceRangeSummary(source.range), privacy: .public)")
                 restoreSelection(); throw changed
             }
             // Chromium can report a successful AXSelectedText write without editing the DOM.
@@ -767,33 +795,40 @@ extension CompositionTarget {
                 guard source.selection == native.selection, source.range == native.range,
                       source.original.utf8.elementsEqual(native.original.utf8) else { throw changed }
             }
-            if source.selection == source.range { insert(value) }
-            else {
-                if case .system(let host) = self, !host.supportsProperty(UInt32(kTSMDocumentSupportDocumentAccessPropertyTag)) {
+            if needsSelection, case .system(let host) = self {
+                let length = oldLength ?? 0
+                guard host.supportsProperty(UInt32(kTSMDocumentSupportDocumentAccessPropertyTag)),
+                      length >= NSMaxRange(source.range) || (length == 0 && source.verifiedNativeRange) else {
                     throw ShortcutSettingsError("宿主不支持指定替换范围，请先选中文字。")
                 }
-                insert(value, replacing: source.range)
             }
+            guard ticket == KeyReads.revision, isCurrent(source), ticket == KeyReads.revision,
+                  !Task.isCancelled, !IsSecureEventInputEnabled() else { throw changed }
+            insert(value, replacing: needsSelection ? source.range : nil)
         }
         var usedStaleLengthFallback = false
-        func confirmed() -> Bool {
-            let actual: String?
+        func confirmed() throws -> Bool {
+            let attempt = KeyReads.revision
+            guard allowsAssistance else { throw changed }
             let newLength: Int?
             let confirmedContext: (before: String, after: String)
             let caretAtEnd: Bool
             if let saved = source.accessibilityField {
                 guard let current = try? focusedActionField(timeout: 0.15), CFEqual(current.element, saved) else { return false }
-                actual = (source.usesAXRangeText ? current.rangeText(output) : current.read(output)?.text) as String?
+                let actual = (source.usesAXRangeText ? current.rangeText(output) : current.read(output)?.text) as String?
+                guard actual?.utf8.elementsEqual(value.utf8) == true else { return false }
                 newLength = current.length
                 confirmedContext = context(for: result, in: current)
-                caretAtEnd = current.selection == NSRange(location: NSMaxRange(output), length: 0)
+                caretAtEnd = source.usesAXRangeText && current.selection == NSRange(location: NSMaxRange(output), length: 0)
             } else {
-                actual = text(in: output)
-                newLength = length
-                confirmedContext = context(around: result.range, probeAfter: true)
-                caretAtEnd = selection == NSRange(location: NSMaxRange(output), length: 0)
+                guard matchesText(value, in: output), attempt == KeyReads.revision else { return false }
+                let reads = KeyReads(self)
+                newLength = reads.length(in: self)
+                guard attempt == KeyReads.revision else { return false }
+                confirmedContext = context(around: result.range, probeAfter: true, reads: reads)
+                caretAtEnd = false
             }
-            guard actual?.utf8.elementsEqual(value.utf8) == true && confirmedContext == oldContext else { return false }
+            guard attempt == KeyReads.revision, !IsSecureEventInputEnabled(), confirmedContext == oldContext else { return false }
             if let oldLength, oldLength >= source.range.length, let newLength,
                newLength - (oldLength - source.range.length) != output.length {
                 // Chromium/Electron contenteditable AXTextArea can keep AXNumberOfCharacters / AXValue stale
@@ -806,59 +841,15 @@ extension CompositionTarget {
             }
             return true
         }
-        func logVerifyTimeout(attempts: Int) {
-            let elapsed = ContinuousClock.now - startedAt
-            let elapsedMs = Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
-            let expectedNewLength = oldLength.map { $0 - source.range.length + output.length }
-            let origNL = source.original.filter(\.isNewline).count
-            let valNL = value.filter(\.isNewline).count
-            let imkRaw = read(output)
-            let imkSliced: String? = imkRaw.flatMap { raw in
-                guard NSIntersectionRange(raw.range, output) == output else { return nil }
-                let local = NSRange(location: output.location - raw.range.location, length: output.length)
-                return raw.text.substring(with: local)
-            }
-            let imkInfo = "imkSel=\(replaceRangeSummary(selection)) imkLen=\(length.map(String.init) ?? "nil") imkRawRange=\(replaceRangeSummary(imkRaw?.range)) imkExact=\(replaceScalarDiff(value, text(in: output))) imkSliced=\(replaceScalarDiff(value, imkSliced))"
-            if let saved = source.accessibilityField {
-                let savedField = AccessibleTextField(element: saved)
-                let focusDesc: String
-                switch focusedElementLookup(timeout: 0.20) {
-                case .element(let current):
-                    let same = CFEqual(current, saved)
-                    let curField = AccessibleTextField(element: current)
-                    let role = (curField.attribute(kAXRoleAttribute) as? String) ?? "nil"
-                    focusDesc = "elem(same=\(same),role=\(role),sel=\(replaceRangeSummary(curField.selection)))"
-                case .unavailable(let code):
-                    focusDesc = "unavailable(\(code.rawValue))"
-                case .untrusted:
-                    focusDesc = "untrusted"
-                }
-                let rangeTextVal = savedField.rangeText(output) as String?
-                let rawRangeTextVal = savedField.rangeValue(output).flatMap {
-                    savedField.parameter(kAXStringForRangeParameterizedAttribute, $0) as? String
-                }
-                let readVal = savedField.read(output)?.text as String?
-                let numChars = (savedField.attribute(kAXNumberOfCharactersAttribute) as? NSNumber)?.intValue
-                let axValLen = (savedField.attribute(kAXValueAttribute) as? NSString)?.length
-                let newLen = savedField.length
-                let newCtx = context(for: result, in: savedField)
-                let lenMatch = (oldLength != nil && newLen != nil && expectedNewLength != nil) ? (newLen == expectedNewLength) : true
-                replaceLog.error("replace failed(verify-timeout) host=\(hostBundle, privacy: .public) axSource=true usesAXRange=\(source.usesAXRangeText, privacy: .public) useField=\(useField, privacy: .public) needsSel=\(needsSelection, privacy: .public) attempts=\(attempts, privacy: .public) elapsedMs=\(elapsedMs, privacy: .public) srcRange=\(replaceRangeSummary(source.range), privacy: .public) outRange=\(replaceRangeSummary(output), privacy: .public) origNL=\(origNL, privacy: .public) valNL=\(valNL, privacy: .public) oldLen=\(oldLength.map(String.init) ?? "nil", privacy: .public) newLen=\(newLen.map(String.init) ?? "nil", privacy: .public) expLen=\(expectedNewLength.map(String.init) ?? "nil", privacy: .public) lenOK=\(lenMatch, privacy: .public) numChars=\(numChars.map(String.init) ?? "nil", privacy: .public) axValLen=\(axValLen.map(String.init) ?? "nil", privacy: .public) focus=\(focusDesc, privacy: .public) savedSel=\(replaceRangeSummary(savedField.selection), privacy: .public) axRangeText=\(replaceScalarDiff(value, rangeTextVal), privacy: .public) axRangeRaw=\(replaceScalarDiff(value, rawRangeTextVal), privacy: .public) axRead=\(replaceScalarDiff(value, readVal), privacy: .public) before=\(replaceScalarDiff(oldContext.before, newCtx.before), privacy: .public) after=\(replaceScalarDiff(oldContext.after, newCtx.after), privacy: .public) \(imkInfo, privacy: .public)")
-            } else {
-                let newLen = length
-                let newCtx = context(around: result.range, probeAfter: true)
-                let lenMatch = (oldLength != nil && newLen != nil && expectedNewLength != nil) ? (newLen == expectedNewLength) : true
-                replaceLog.error("replace failed(verify-timeout) host=\(hostBundle, privacy: .public) axSource=false useField=\(useField, privacy: .public) needsSel=\(needsSelection, privacy: .public) attempts=\(attempts, privacy: .public) elapsedMs=\(elapsedMs, privacy: .public) srcRange=\(replaceRangeSummary(source.range), privacy: .public) outRange=\(replaceRangeSummary(output), privacy: .public) origNL=\(origNL, privacy: .public) valNL=\(valNL, privacy: .public) oldLen=\(oldLength.map(String.init) ?? "nil", privacy: .public) newLen=\(newLen.map(String.init) ?? "nil", privacy: .public) expLen=\(expectedNewLength.map(String.init) ?? "nil", privacy: .public) lenOK=\(lenMatch, privacy: .public) before=\(replaceScalarDiff(oldContext.before, newCtx.before), privacy: .public) after=\(replaceScalarDiff(oldContext.after, newCtx.after), privacy: .public) \(imkInfo, privacy: .public)")
-            }
-        }
         // IMK may still be finishing the insert. Let the host answer AX before checking its text.
         if case .system = self { try await Task.sleep(for: .milliseconds(8)) }
         let deadline = ContinuousClock.now + .milliseconds(500)
         var attempts = 1
-        while !confirmed() {
+        while try !confirmed() {
             try Task.checkCancellation()
             guard ContinuousClock.now < deadline else {
-                logVerifyTimeout(attempts: attempts)
+                // A timeout can follow a focus change. Diagnostics must never read the new field.
+                replaceLog.error("replace failed(verify-timeout) host=\(hostBundle, privacy: .public) axSource=\(axSource, privacy: .public) useField=\(useField, privacy: .public) attempts=\(attempts, privacy: .public)")
                 restoreSelection(); throw failed
             }
             try await Task.sleep(for: .milliseconds(12))
@@ -949,12 +940,13 @@ extension CompositionTarget {
         return try actionSource(scope, selection: selection, length: scope == .precedingSentence ? nil : length, field: nil)
     }
 
-    private func nativeParagraphLimit(after caret: Int) throws -> Int {
+    private func nativeParagraphLimit(after caret: Int, exact: inout Bool) throws -> Int {
         // Some IMK clients expose exact substrings but report length 0 and reject reads past EOF.
         var low = 0, high = min(65_536, NSNotFound - 1 - caret)
         var count = min(256, high)
         while low < high {
             if let value = read(NSRange(location: caret, length: count)), value.range.location == caret {
+                if value.range.length != count { exact = false }
                 let newline = value.text.rangeOfCharacter(from: .newlines)
                 if newline.location != NSNotFound { return caret + NSMaxRange(newline) }
                 low = max(low, min(count, value.range.length))
@@ -983,10 +975,15 @@ extension CompositionTarget {
             return PolishSource(selection: selected, range: selected, original: value.text as String, accessibilityField: field?.element)
         }
         // The text to the right of the caret is outside a backward conversion, even in a host without length().
+        var exact = false
         let length: Int
         if scope == .precedingSentence { length = selected.location }
         else if let fieldLength, fieldLength > 0, selected.location <= fieldLength { length = fieldLength }
-        else if field == nil, case .system = self { length = try nativeParagraphLimit(after: selected.location) }
+        else if field == nil, case .system = self {
+            // Only an explicitly read sentence/paragraph can prove its bounds without length().
+            exact = (fieldLength ?? 0) == 0
+            length = try nativeParagraphLimit(after: selected.location, exact: &exact)
+        }
         else if fieldLength == 0 && selected.location == 0 { length = 0 }
         else { throw unavailable }
         var radius = 2048
@@ -1011,7 +1008,8 @@ extension CompositionTarget {
                 }
                 return PolishSource(selection: selected,
                                     range: NSRange(location: part.location + content.range.location, length: part.length),
-                                    original: content.text.substring(with: part), accessibilityField: field?.element)
+                                    original: content.text.substring(with: part), accessibilityField: field?.element,
+                                    scope: scope, verifiedNativeRange: exact && content.range == NSRange(location: start, length: end - start))
             }
             // A host may return a shorter region than requested. Only use a proven paragraph boundary.
             if !hasStart && (start == 0 || content.range.location > start + 1) { throw unavailable }

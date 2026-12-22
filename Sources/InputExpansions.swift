@@ -67,11 +67,11 @@ enum InputExpansions {
 
     // MARK: - Date / Time / Weekday Shortcuts
 
-    static func dateTimeCandidates(for input: String, now: Date = Date(), calendar: Calendar = .current) -> (pinFirst: Bool, items: [ExpandedCandidate])? {
-        guard !input.isEmpty, input.utf8.allSatisfy({ (97...122).contains($0) }) else { return nil }
+    static func dateTimeCandidates(for input: String, now: @autoclosure () -> Date = Date(),
+                                   calendar: @autoclosure () -> Calendar = .current) -> (pinFirst: Bool, items: [ExpandedCandidate])? {
         switch input {
         case "rq", "date":
-            let comps = calendar.dateComponents([.year, .month, .day], from: now)
+            let comps = calendar().dateComponents([.year, .month, .day], from: now())
             guard let y = comps.year, let m = comps.month, let d = comps.day else { return nil }
             let iso = String(format: "%04d-%02d-%02d", y, m, d)
             let cn = "\(y)年\(m)月\(d)日"
@@ -85,7 +85,7 @@ enum InputExpansions {
             ])
 
         case "sj", "time":
-            let comps = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: now)
+            let comps = calendar().dateComponents([.year, .month, .day, .hour, .minute, .second], from: now())
             guard let y = comps.year, let m = comps.month, let d = comps.day,
                   let h = comps.hour, let min = comps.minute, let s = comps.second else { return nil }
             let hm = String(format: "%02d:%02d", h, min)
@@ -98,7 +98,7 @@ enum InputExpansions {
             ])
 
         case "xq", "week":
-            let weekday = calendar.component(.weekday, from: now) // 1 = Sunday ... 7 = Saturday
+            let weekday = calendar().component(.weekday, from: now()) // 1 = Sunday ... 7 = Saturday
             let cnNames = ["日", "一", "二", "三", "四", "五", "六"]
             let enNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
             guard (1...7).contains(weekday) else { return nil }

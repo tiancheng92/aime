@@ -606,6 +606,55 @@ final class AIService: Sendable {
         return result + source.substring(from: end)
     }
 
+    /// Check both insertion boundaries, ignoring punctuation added by the model.
+    private static func echoesContext(_ result: String, original: String, before: String, after: String) -> Bool {
+        let source = candidateKey(original).lowercased(), output = candidateKey(result).lowercased()
+        func repeats(_ left: String, _ right: String, _ spoken: String) -> Bool {
+            // A short shared syllable is common. Require the whole context or at least four characters.
+            let minimum = max(2, min(4, left.count))
+            for count in stride(from: min(left.count, right.count), through: minimum, by: -1) {
+                let overlap = left.suffix(count)
+                var remaining = right[...], original = spoken[...]
+                while remaining.hasPrefix(overlap) {
+                    guard original.hasPrefix(overlap) else { return true }
+                    remaining = remaining.dropFirst(count)
+                    original = original.dropFirst(count)
+                }
+            }
+            return false
+        }
+        return repeats(candidateKey(before).lowercased(), output, source) ||
+            repeats(String(candidateKey(after).lowercased().reversed()), String(output.reversed()), String(source.reversed()))
+    }
+
+    /// Only offer spellings for unprotected words. A repeated word can have two different ASR spellings.
+    private static func dictationSpellings(_ masked: String) -> [String] {
+        let sample = masked.prefix(600)
+        var hints: [String] = []
+        for match in sample.matches(of: #/[a-zA-Z0-9_]+/#).prefix(12) {
+            let word = String(match.output)
+            guard (5...24).contains(word.count), word.allSatisfy(\.isLowercase) else { continue }
+            let tail = sample[match.range.upperBound...]
+            let next = tail.first == " " ? tail.dropFirst().prefix(24).prefix { $0.isASCII && $0.isLowercase } : ""
+            let repeated = next.count >= 4 && next.difference(from: word).count <= 3
+            let checker = NSSpellChecker.shared
+            guard checker.checkSpelling(of: repeated ? word + " " + next : word, startingAt: 0, language: "en_US", wrap: false,
+                                        inSpellDocumentWithTag: 0, wordCount: nil).location != NSNotFound else { continue }
+            // Mandarin transcription can split off the English adverb ending as a Chinese syllable.
+            let suffix = tail.first.map { "里利莉丽".contains($0) } == true ? "ly" : ""
+            let token = word + suffix
+            guard let guesses = checker.guesses(forWordRange: NSRange(location: 0, length: token.utf16.count),
+                                                in: token, language: "en_US", inSpellDocumentWithTag: 0) else { continue }
+            let split = guesses.first { phrase in
+                phrase.split(separator: " ").allSatisfy { $0.count > 1 } && phrase.filter { $0 != " " } == token
+            }
+            guard let guess = split ?? guesses.first, guess != word,
+                  guess.allSatisfy({ $0.isASCII && ($0.isLowercase || $0 == " ") }) else { continue }
+            hints.append(word + (suffix.isEmpty ? "" : String(tail.prefix(1))) + " → " + guess)
+        }
+        return hints
+    }
+
     /// `terms` are words from the user's lexicons that a dictated text may have misheard (dictation only).
     func polish(_ text: String, before: String = "", after: String = "", dictation: Bool = false,
                 terms: [String] = []) async throws -> String {
@@ -619,7 +668,11 @@ final class AIService: Sendable {
         let contextAfter = AITextProtection.prefix(protection.mask(after), 128)
         let hasContext = !(contextBefore + contextAfter).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         // A term that needs masking is not a plain word worth suggesting.
-        let hints = dictation ? Array(terms.filter { protection.mask($0) == $0 }.prefix(12)) : []
+        let suggestions = dictation ? terms + Self.dictationSpellings(masked) : []
+        let hints = Array(suggestions.lazy.filter { hint in
+            if let arrow = hint.range(of: " → "), !masked.contains(hint[..<arrow.lowerBound]) { return false }
+            return protection.mask(hint) == hint
+        }.prefix(12))
         let structured = hasContext || !hints.isEmpty
         var instruction = structured ? """
             用户消息是 JSON 对象，只润色 text 字段中的原文。before 与 after 是原文前后的文字，仅用来理解语境，使术语、称谓、人称、语气和衔接与上下文一致；不得抄入、改写或续写前后文。前后文中的占位符代表本机保留的内容，不要猜测。
@@ -629,13 +682,16 @@ final class AIService: Sendable {
         if dictation {
             instruction += """
 
-                原文来自语音听写。结合整句语义和上下文，把同音、近音的识别错误改成正确的词，补全标点。
+                原文来自语音听写。先判断场景，按发音重建整句，再对照上下文核查是否通顺。纠正成串的同音、近音误识别，补全标点，不根据常识补写后半句。
+                中英混说时，英文可能粘连、断开或部分变成了汉字。按读音重新划分词界，合并后不要重复保留已还原的音节。如「瑞森特里，最进」应为「recently，最近」。
+                讲解词义时，根据英文含义检查前后所有同音汉字是否用错，统一纠正。复读同一单词后提问，可能两次识别的拼法不同，按一个词纠正，示范和提问各保留一次。
+                谈论句子、加字母、动词词尾时，用语法术语纠正谐音。开发场景用专业术语，如「部属到测试环静」→「部署到测试环境」。不主动翻译。原文通顺时不要换词。
                 删除多余的语气词，但只删两类：思考停顿时发出的「嗯、啊、呃、额」，以及当作停顿、没有实际指代的「那个、这个、就是」。其余的词都保留，包括应答和态度（如「好的」「行」「对」「是的」「没问题」「谢谢」）、句末语气（如「好啊」「走吧」「是吗」「呢」「呀」）和确有所指的「那个人」「这个文件」；拿不准时保留。
                 删除说错后的自我更正和无意的重复，有意的叠用（如「好的好的」「对对对」）保留。口语里绕弯的说法可以精简成简洁通顺的表达，但不改变意思和语气，不增删事实。
                 例如「我想一下..啊..叫那个小李来修一下 啊 那个 bug」应输出「我想一下，让小李修一下bug」；「好的 那我明天 呃 明天上午发给你」应输出「好的，那我明天上午发给你。」。
                 """
             if !hints.isEmpty {
-                instruction += "\nterms 是用户词库中与原文读音或拼写相近的词。原文对应处若是识别错误，改用 terms 中的写法；与原文无关的词忽略。"
+                instruction += "\nterms 是用户词库、同音词和拼写检查提供的候选。箭头表示可能的整段拼写纠正。结合语境和读音选择，忽略无关候选。"
             }
         } else {
             instruction += """
@@ -656,13 +712,21 @@ final class AIService: Sendable {
         if !hints.isEmpty { fields.append(("terms", hints)) }
         fields.append(("text", masked))
         let user = structured ? try orderedJSONObject(fields) : masked
-        return try await request(instruction: instruction, user: user, temperature: 0.2, json: guarded) { reply in
+        return try await request(instruction: instruction, user: user, temperature: 0.2, json: guarded, stricter: {
+            dictation && hasContext ? "只输出 text 对应的润色结果。不得包含 before 或 after 的内容，严格遵守原有输出格式。" : nil
+        }) { reply in
+            let result: String
             if guarded {
                 let options = try Self.decodedOptions(reply, includeAlternatives: false)
-                return try Self.restoring(options.first ?? [], covering: masked, protection: protection).map(\.text).joined()
+                result = try Self.restoring(options.first ?? [], covering: masked, protection: protection).map(\.text).joined()
+            } else {
+                guard !protection.hasMarker(reply) else { throw AIError("润色回复包含无效标记。") }
+                result = reply
             }
-            guard !protection.hasMarker(reply) else { throw AIError("润色回复包含无效标记。") }
-            return reply
+            if dictation, hasContext, Self.echoesContext(result, original: text, before: contextBefore, after: contextAfter) {
+                throw AIError("听写润色重复了前后文，已保留原文。")
+            }
+            return result
         }
     }
 

@@ -110,6 +110,6 @@
 
 ## 复核
 
-- 按[测试入口](README.md)构建签名包并运行 `./scripts/check.sh`。其中 [HintBatchCases](../CoreParity/HintBatchCases.swift) 逐项核对 49,898 个注音样例，[PredictionWeightsCheck](../PredictionWeightsCheck.swift) 核对全部 715,052 条词频。运行 `.build/checks/PredictionWeightsCheck "$PWD/dist/AIME.app/Contents/Resources/Rime" --bench` 可另测查词耗时。
+- 按[测试入口](README.md)构建签名包并运行 `./scripts/check.sh`。其中 [HintBatchCases](../CoreParity/HintBatchCases.swift) 逐项核对 49,898 个注音样例，[PredictionWeightsCheck](../PredictionWeightsCheck.swift) 核对全部 715,052 条词频。词频对照库只在检查期间生成。`--bench` 计时需要将同时含有对照库和二进制索引的临时目录传给测试程序。
 - `./scripts/benchmark-core.sh --personal-typing` 使用合成词库，覆盖精确、模糊、尾词和双拼。[集成测试](../../scripts/benchmark-integration.sh) 可用 `AIME_BENCH_REFERENCE` 指定旧版结果，核对逐键候选、注音、余码、选区、重排、解码和 MCP 握手。
 - M18 集成记录位于 `.build/core-bench/integration/run-g9699614`，对照 `run-g8a_ayew`。1,052 项引擎、836 项模拟宿主、24 项重排、46 项解码和 1 项 MCP 输出一致。另有 326 项个人词库结果与 `.build/core-bench/modules/personal-typing/run-znhiinpa` 一致。模拟宿主测量到同步更新，不含跨进程 IMK 传输和显示器出帧。

@@ -103,6 +103,7 @@ enum DomainMixedCompiler {
         }
         try check(sqlite3_exec(db, "COMMIT", nil, nil, nil))
         committed = true
+        try check(sqlite3_exec(db, "VACUUM", nil, nil, nil))
         return count
     }
 }

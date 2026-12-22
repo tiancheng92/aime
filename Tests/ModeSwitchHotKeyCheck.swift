@@ -31,19 +31,24 @@ enum ModeSwitchHotKeyCheck {
         precondition(target(ShortcutKey(chord: "49:18446744073709551615", label: "无效")) == nil)
 
         var globe = GlobeKeyState()
-        func edge(_ type: CGEventType, _ code: Int, _ flags: CGEventFlags = [], repeatKey: Bool = false) -> GlobeKeyState.Edge? {
+        func edge(_ type: CGEventType, _ code: Int, _ flags: CGEventFlags = [], repeatKey: Bool = false,
+                  duplicateRelease: Bool = false) -> GlobeKeyState.Edge? {
             let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: type != .keyUp)!
             event.type = type
             event.flags = flags
             event.setIntegerValueField(.keyboardEventAutorepeat, value: repeatKey ? 1 : 0)
-            return globe.consume(NSEvent(cgEvent: event)!)
+            let native = NSEvent(cgEvent: event)!
+            precondition(globe.isRedundantRelease(native) == duplicateRelease)
+            return globe.consume(native)
         }
         precondition(edge(.keyDown, kVK_LeftArrow, .maskSecondaryFn) == nil && !globe.isDown)
         precondition(edge(.flagsChanged, kVK_Function, .maskSecondaryFn) == .pressed)
         precondition(edge(.flagsChanged, kVK_Function, .maskSecondaryFn) == nil)
         precondition(edge(.keyDown, kVK_Function, .maskSecondaryFn, repeatKey: true) == nil)
         precondition(edge(.flagsChanged, kVK_Function) == .released)
-        precondition(edge(.flagsChanged, kVK_Function) == nil)
+        precondition(edge(.flagsChanged, kVK_Function, duplicateRelease: true) == nil)
+        precondition(edge(.keyUp, kVK_Function, duplicateRelease: true) == nil)
+        precondition(edge(.keyUp, kVK_ANSI_A) == nil)
         precondition(edge(.keyDown, kVK_Function) == .pressed)
         precondition(edge(.keyUp, kVK_Function) == .released)
         precondition(edge(.flagsChanged, kVK_Function, .maskSecondaryFn) == .pressed)

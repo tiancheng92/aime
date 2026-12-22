@@ -364,30 +364,33 @@ private enum AIInteractionCheck {
         try await changed { try pick(kVK_ANSI_2) }
         try await checkLine("我们明天下午三点见。")
 
-        // Neither a stale explanation nor a translation may follow the user
-        // to a different caret or pane, even when IMK always reports (0,0).
+        // The synthetic terminal supplies its own clicks so unrelated desktop clicks cannot cancel an action.
+        enum Change: String { case caret, pane, click }
         for code in [kVK_ANSI_3, kVK_ANSI_4] {
-            for leave in [false, true] {
-                let text = "stale" + (leave ? "pane" : "caret")
+            for change in [Change.caret, .pane, .click] {
+                let text = "stale" + change.rawValue
                 try await type(text)
                 let original = edits.current
                 InteractionModel.holdNextReply()
                 try pick(code)
                 try await wait("未收到终端动作请求") { InteractionModel.isReplyHeld }
-                try input.write(contentsOf: Data((leave ? "\u{1b}[O" : "\u{2}").utf8))
+                if change == .click { edits.invalidate() }
+                else { try input.write(contentsOf: Data((change == .pane ? "\u{1b}[O" : "\u{2}").utf8)) }
                 try await wait("终端没有撤销旧快照") { edits.current != original }
                 InteractionModel.releaseReply()
                 try await Task.sleep(for: .milliseconds(310))
                 try expect(panel == nil && editor.string.isEmpty, "过期的终端动作仍展示结果或写回")
-                if leave {
+                if change == .pane {
                     try input.write(contentsOf: Data("\u{1b}[I".utf8))
                     try await Task.sleep(for: .milliseconds(30))
-                } else {
+                } else if change == .caret {
                     try await checkLine(String(text.dropLast()), "t")
+                } else {
+                    try expect(edits.current == nil, "点击失效后不能重新绑定旧终端")
                 }
             }
         }
-        print("隔离 Zsh 通过转换、换词、恢复、润色、只读解释与复制、双向翻译、移动光标和切换焦点丢弃旧结果。")
+        print("隔离 Zsh 通过转换、换词、恢复、润色、只读解释与复制、双向翻译、移动光标、焦点切换与点击失效。")
     }
 
     static func run() async throws {

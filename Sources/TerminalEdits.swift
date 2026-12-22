@@ -131,12 +131,14 @@ final class TerminalEdits {
         key = nil
         failRequest()
         current = Anchor(host: host, peer: peer, revision: revision)
+        #if !AIME_ISOLATED_TERMINAL
         if clickMonitor == nil {
             // Some split panes share both the IMK proxy and the AX window.
             clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
                 MainActor.assumeIsolated { self?.invalidate() }
             }
         }
+        #endif
     }
 
     private func failRequest(_ message: String = "终端输入已变化，请重新触发。") {

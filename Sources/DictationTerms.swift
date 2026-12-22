@@ -1,7 +1,6 @@
 import Foundation
 
-/// Words from the user's own lexicons that the recognizer likely misheard, offered to the recognizer before
-/// listening and to the AI polish afterwards. Only personal words and enabled professional lexicons are used.
+/// Personal and enabled professional terms guide recognition. Polish can also use system homophones.
 @MainActor
 enum DictationTerms {
     /// Personal phrases for the recognizer's contextual vocabulary.
@@ -60,6 +59,30 @@ enum DictationTerms {
             }
         }
         for item in scored.sorted(by: { $0.score > $1.score }) { add(item.term) }
+        // In mixed speech a recurring Chinese gloss may be consistently misheard alongside the English word.
+        var observed = Set<String>(), checked = Set<String>()
+        source.enumerateSubstrings(in: source.startIndex..., options: .byWords) { word, _, _, stop in
+            if hints.count == limit || checked.count == 4 { stop = true; return }
+            guard let word, (2...4).contains(word.count), word.unicodeScalars.allSatisfy(\.properties.isIdeographic),
+                  !observed.insert(word).inserted, checked.insert(word).inserted,
+                  let sounds = engine.readingSyllables(of: word) else { return }
+            var readings = [sounds]
+            for (i, sound) in sounds.enumerated() {
+                guard PinyinLexicon.finals.contains(where: { pair in
+                    pair.split(separator: "/").contains { sound.hasSuffix($0) }
+                }) else { continue }
+                var variant = sounds
+                variant[i] = sound.hasSuffix("g") ? String(sound.dropLast()) : sound + "g"
+                readings.append(variant)
+            }
+            var alternatives: [String] = []
+            for reading in readings {
+                guard let matches = try? lexicon.systemHomophones(for: reading), matches.count <= 5 else { continue }
+                alternatives += matches.filter { !source.contains($0) }
+                if alternatives.count >= 4 { break }
+            }
+            if !alternatives.isEmpty { add(word + " → " + alternatives.prefix(4).joined(separator: "、")) }
+        }
         return hints
     }
 

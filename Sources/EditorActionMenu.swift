@@ -350,11 +350,11 @@ final class EditorActionMenu {
         }
     }
 
-    /// Polishes dictation whose input position is gone. There is no editor context to send, only the text and
-    /// hint terms; any failure keeps the text as recognized.
-    func polishOrphanedDictation(_ text: String, domains: Set<PinyinDomain>) async -> String {
+    /// A detached dictation has no editor context. On failure keep the recognized text.
+    func polishBeforeInsertion(_ text: String, domains: Set<PinyinDomain>, anchor: InputAnchor? = nil) async -> String {
         let terms = DictationTerms.hints(for: text, engine: engine, domains: domains)
-        guard let value = try? await service.polish(text, dictation: true, terms: terms) else { return text }
+        guard let value = try? await service.polish(text, before: anchor?.before ?? "", after: anchor?.after ?? "",
+                                                    dictation: true, terms: terms) else { return text }
         let polished = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return polished.isEmpty ? text : polished
     }

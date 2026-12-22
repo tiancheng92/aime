@@ -45,7 +45,7 @@ enum PredictionWeightsCheck {
         broken[16] ^= 1
         try broken.write(to: temp.appendingPathComponent("prediction-words.bin"))
         precondition(PredictionWeights(resources: temp) == nil)
-        print("M17 预测词频与随包词库逐条一致，共 \(count) 条。缺表、损坏和未收录检查通过。")
+        print("M17 预测词频与源词库逐条一致，共 \(count) 条。缺表、损坏和未收录检查通过。")
 
         guard CommandLine.arguments.contains("--bench") else { return }
         var stmt: OpaquePointer?

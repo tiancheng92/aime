@@ -10,14 +10,14 @@ Rime prelude: https://github.com/rime/rime-prelude (LGPL-3.0).
 librime-octagram: https://github.com/lotem/librime-octagram (GPL-3.0).
 
 The offline Simplified Chinese language model wanxiang-lts-zh-hans.gram comes
-from amzxyz/rime-wanxiang-data (LTS asset updated 2026-12-13, CC BY 4.0;
+from amzxyz/rime-wanxiang-data (LTS asset updated 2026-12-22, CC BY 4.0;
 see CC-BY-4.0.txt):
 https://github.com/amzxyz/rime-wanxiang-data/releases/tag/LTS
 
 The Chinese dictionary tables (zi, jichu, cuoyin, duoyin, diming, mingren,
-yiren) are adapted from amzxyz/rime-wanxiang Base release v18.2.4 (CC BY 4.0;
+yiren) are adapted from amzxyz/rime-wanxiang Base release v18.4.1 (CC BY 4.0;
 see CC-BY-4.0.txt):
-https://github.com/amzxyz/rime-wanxiang/releases/tag/v18.2.4
+https://github.com/amzxyz/rime-wanxiang/releases/tag/v18.4.1
 Tone diacritics are normalized to toneless ASCII pinyin (preserving ü as v
 for lü/nü and mapping interjections n/ng/m to en/eng/me) and duplicate
 same-reading entries are merged by summing weights. The offline spelling
@@ -28,8 +28,8 @@ is derived from the same readings as pinyin-readings.sqlite3.
 
 The radical_pinyin lookup schema/dictionary, emoji lookup table, and melt_eng
 English dictionary come from iDvel and the rime-ice contributors at revision
-fbcc4a40e88062ec5924df7b302dc4c0e9f45359:
-https://github.com/iDvel/rime-ice/tree/fbcc4a40e88062ec5924df7b302dc4c0e9f45359
+a324536f15d62f0f46315c4ee93f58d01d294342:
+https://github.com/iDvel/rime-ice/tree/a324536f15d62f0f46315c4ee93f58d01d294342
 The project declares GNU GPL version 3 only. See GPL-3.0.txt.
 
 The unmodified emoji lookup table in Contents/Resources/Rime/opencc/emoji.txt

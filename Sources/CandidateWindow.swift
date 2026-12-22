@@ -1680,7 +1680,7 @@ final class CandidateWindow: NSPanel {
     /// The result card's title for a custom action; nil shows 「AI 解释」.
     var resultTitle: String?
     private let emblem = CandidateEmblem(frame: .zero)
-    private lazy var toggleGrid = NSButton(title: "", target: self, action: #selector(toggleGridClicked))
+    private let toggleGrid = NSButton(frame: .zero)
     private var onToggleGrid: (() -> Void)?
     private let row = NSStackView()
     private let correctionRow = NSStackView()
@@ -1690,7 +1690,19 @@ final class CandidateWindow: NSPanel {
     private var rowSelectionPill: CAGradientLayer { background.depth.row }
     private let grid = CandidateGrid()
     private var gridSelectionPill: CAGradientLayer { background.depth.grid }
-    private let gridScroll = NSScrollView()
+    private lazy var gridScroll: NSScrollView = {
+        let view = NSScrollView()
+        grid.wantsLayer = true
+        grid.layer?.insertSublayer(gridSelectionPill, at: 0)
+        view.drawsBackground = false
+        view.wantsLayer = true
+        view.layer?.mask = gridMask
+        view.verticalLineScroll = CandidateGrid.rowPitch
+        view.horizontalScrollElasticity = .none
+        view.documentView = grid
+        view.translatesAutoresizingMaskIntoConstraints = false
+        return view
+    }()
     private let gridMask = CAGradientLayer()
     private lazy var gridScroller = CandidateScroller(viewport: gridScroll)
     private var buttons: [CandidateButton] = []
@@ -1836,9 +1848,9 @@ final class CandidateWindow: NSPanel {
         return (font(weight: .medium), font(weight: .regular))
     }
 
-    init() {
+    init(deferCreation: Bool = true) {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
-                   backing: .buffered, defer: true)
+                   backing: .buffered, defer: deferCreation)
         isOpaque = false
         animationBehavior = .none
         backgroundColor = .clear
@@ -1866,19 +1878,6 @@ final class CandidateWindow: NSPanel {
         stack.spacing = 0
         stack.addArrangedSubview(row)
 
-        grid.wantsLayer = true
-        grid.layer?.insertSublayer(gridSelectionPill, at: 0)
-
-        gridScroll.drawsBackground = false
-        gridScroll.wantsLayer = true
-        gridScroll.layer?.mask = gridMask
-        gridScroll.verticalLineScroll = CandidateGrid.rowPitch
-        gridScroll.horizontalScrollElasticity = .none
-        gridScroll.documentView = grid
-        gridScroll.translatesAutoresizingMaskIntoConstraints = false
-        gridScroll.isHidden = true
-        stack.addArrangedSubview(gridScroll)
-
         detailDivider.horizontalInset = 8
 
         stack.wantsLayer = true
@@ -1887,6 +1886,9 @@ final class CandidateWindow: NSPanel {
         background.addSubview(emblem)
         emblem.isHidden = true
         emblem.autoresizingMask = [.minYMargin]
+        toggleGrid.title = ""
+        toggleGrid.target = self
+        toggleGrid.action = #selector(toggleGridClicked)
         toggleGrid.isBordered = false
         toggleGrid.refusesFirstResponder = true
         toggleGrid.imagePosition = .imageOnly
@@ -1932,6 +1934,39 @@ final class CandidateWindow: NSPanel {
         if let detail = lastDetailText, lastDetailStyle == .aiSuggestion {
             setPreview(styledDetail(detail, style: .aiSuggestion, singleGlyph: false), style: .aiSuggestion)
         }
+    }
+
+    // Warm the primary screen's Dock bounds too. Placement still follows the actual caret.
+    func prepareForTyping(pageSize: Int) {
+        if let screen = NSScreen.screens.first { _ = visibleFrame(of: screen) }
+        let button = makeCandidateButton()
+        button.shortcut = "1"
+        button.style(word: "中", fonts: candidateFonts)
+        buttonPool.append(button)
+        while buttonPool.count < pageSize { buttonPool.append(makeCandidateButton()) }
+        Self.arrange(buttonPool, in: row)
+        installGridToggle(expanded: false)
+    }
+
+    private func installGridToggle(expanded: Bool) {
+        // Avoid loading the system symbol catalog on the first keystroke.
+        let chevron = NSImage(size: NSSize(width: 11, height: 8), flipped: expanded) { _ in
+            let path = NSBezierPath()
+            path.move(to: NSPoint(x: 1.75, y: 5.5))
+            path.line(to: NSPoint(x: 5.5, y: 1.75))
+            path.line(to: NSPoint(x: 9.25, y: 5.5))
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+            path.lineWidth = 1.25
+            NSColor.black.setStroke()
+            path.stroke()
+            return true
+        }
+        chevron.isTemplate = true
+        toggleGrid.image = chevron
+        toggleGrid.contentTintColor = .secondaryLabelColor
+        toggleGrid.setAccessibilityLabel(expanded ? "收起候选" : "展开候选")
+        if toggleGrid.superview == nil { background.addSubview(toggleGrid) }
     }
 
     @objc private func toggleGridClicked() {
@@ -2957,16 +2992,11 @@ final class CandidateWindow: NSPanel {
         emblem.isHidden = !showsEmblem
         if showToggle {
             if toggleGrid.superview == nil || expanded != wasExpanded {
-                toggleGrid.image = NSImage(systemSymbolName: expanded ? "chevron.up" : "chevron.down", accessibilityDescription: nil)?
-                    .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
-                toggleGrid.contentTintColor = .secondaryLabelColor
-                toggleGrid.setAccessibilityLabel(expanded ? "收起候选" : "展开候选")
-                if toggleGrid.superview == nil { background.addSubview(toggleGrid) }
+                installGridToggle(expanded: expanded)
             }
         } else if toggleGrid.superview != nil {
             toggleGrid.removeFromSuperview()
         }
-        gridScroll.isHidden = !expanded
         row.isHidden = expanded || words.isEmpty
         let hasAnnotations = annotations?.contains(where: { $0 != nil }) == true
         let widthCap: CGFloat = hasAnnotations ? 360 : 220
@@ -3123,14 +3153,13 @@ final class CandidateWindow: NSPanel {
                                  trailing: hint, voice: hint == nil ? .processing : .listening)
             Self.arrange([cardHeader, topDivider, scroll], in: stack)
         } else {
-            // Keep row first and gridScroll second so Pinyin composition layout invariants always hold.
-            var views: [NSView] = [row, gridScroll]
+            var views: [NSView] = expanded ? [row, gridScroll] : [row]
             if correction != nil {
                 Self.arrange([correctionButton], in: correctionRow)
                 if !words.isEmpty { views.append(detailDivider) }
                 views.append(correctionRow)
             } else if detail != nil {
-                if !row.isHidden || !gridScroll.isHidden { views.append(detailDivider) }
+                if !row.isHidden || expanded { views.append(detailDivider) }
                 views.append(scroll)
             }
             Self.arrange(views, in: stack)
@@ -3290,7 +3319,7 @@ final class CandidateWindow: NSPanel {
         }
         caretOffset = !words.isEmpty && !expanded && detailStyle == .plain && !hasDetail
             ? (targetFrame.maxY <= anchor.minY ? 2.5 : -2.5) : 0
-        let stripStyle = caretOffset != 0 && !prediction ? CandidateMotion.stripStyle : .baseline
+        let stripStyle = caretOffset != 0 ? CandidateMotion.stripStyle : .baseline
         if !wasPresenting {
             background.selectionMotion = nil
             background.appear(caretOffset: caretOffset, style: stripStyle,
@@ -3578,8 +3607,10 @@ final class CandidateWindow: NSPanel {
         background.depth.setProcessing(false)
         emblem.stopSignal()
         toggleGrid.layer?.removeAnimation(forKey: "toggle-x")
-        toggleGrid.removeFromSuperview()
-        if isExpandedLayout { gridScroller.removeFromSuperview() }
+        if isExpandedLayout {
+            toggleGrid.removeFromSuperview()
+            gridScroller.removeFromSuperview()
+        }
         buttons.forEach { $0.stopReflow() }
         background.depth.reset(animated: false)
         geometryLink?.invalidate()
@@ -3640,7 +3671,7 @@ final class CandidateWindow: NSPanel {
         pointerAtRefresh = NSEvent.mouseLocation
         selectionTime = ProcessInfo.processInfo.systemUptime
         setSelectedSlot(slot)
-        if !gridScroll.isHidden { scrollGrid(to: slot, align: true) }
+        if isExpandedLayout { scrollGrid(to: slot, align: true) }
     }
 
     private func selectHoveredButton(_ button: CandidateButton) {
@@ -3658,7 +3689,7 @@ final class CandidateWindow: NSPanel {
         }
         let oldRow = selectedSlot >= 0 ? selectedSlot / columnCount : 0
         let newRow = slot / columnCount
-        if !gridScroll.isHidden && oldRow != newRow {
+        if isExpandedLayout && oldRow != newRow {
             for rowIndex in [oldRow, newRow] {
                 let start = rowIndex * columnCount
                 guard start < buttons.count else { continue }

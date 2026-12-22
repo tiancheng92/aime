@@ -59,6 +59,7 @@ done
 python3 -B scripts/prepare-typo-index.py "$rime"
 python3 -B scripts/prepare-readings.py "$rime"
 python3 -B scripts/prepare-prediction-words.py --pack "$rime"
+rm -f "$rime/prediction-words.sqlite3"
 xcrun swiftc -O -parse-as-library "${AIME_CORE_FLAGS[@]}" -I Engine/CRime -L "$frameworks" -lrime -lsqlite3 \
     -Xlinker -rpath -Xlinker "$frameworks" Sources/{FuzzySchema,CompiledLexicons,PinyinLexicon,PersonalIndexBridge,AbbreviationBridge,SpellingBridge,Shuangpin,ShuangpinBridge,AIConversion}.swift \
     scripts/{prepare-fuzzy,prepare-lexicons,prepare-domain-mixed}.swift -o "$stage/prepare-fuzzy"

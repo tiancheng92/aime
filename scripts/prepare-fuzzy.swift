@@ -1,4 +1,3 @@
-import Compression
 import CRime
 import Foundation
 
@@ -7,22 +6,6 @@ import Foundation
 @main
 private enum PrepareFuzzy {
     typealias Pair = FuzzySchema.Pair
-
-    // Bound decompression even for corrupt bundles. Never publish a pair
-    // unless its digest also matches this exact dictionary, layout and mask.
-    static func unpack(_ data: Data) -> [Pair]? {
-        let limit = 4 * 1024 * 1024
-        guard !data.isEmpty, data.count < limit else { return nil }
-        var decoded = Data(count: limit)
-        let count = decoded.withUnsafeMutableBytes { dst in
-            data.withUnsafeBytes { src in
-                compression_decode_buffer(dst.baseAddress!, limit, src.baseAddress!, src.count, nil, COMPRESSION_LZFSE)
-            }
-        }
-        guard count > 0, count < limit else { return nil }
-        decoded.count = count
-        return try? PropertyListDecoder().decode([Pair].self, from: decoded)
-    }
 
     static func main() throws {
         let args = CommandLine.arguments
@@ -56,20 +39,21 @@ private enum PrepareFuzzy {
                     }
                     let name = FuzzySchema.blockName(.init(dictionary: dictionary, scheme: scheme, fuzzyMask: first))
                     let cached = cache.appendingPathComponent(name + ".lzfse")
-                    // Only the build cache is compressed. Do not publish an
-                    // index until every matching config/prism pair is present.
                     func publish(_ data: Data) throws -> Bool {
-                        guard let pairs = unpack(data), pairs.count == schemas.count else { return false }
+                        guard let pairs = FuzzySchema.unpack(data), pairs.count == schemas.count else { return false }
                         var records = Data()
                         let build = resources.appendingPathComponent("build")
                         for (schema, pair) in zip(schemas, pairs) {
                             guard schema.id.utf8.count == 29, !pair.config.isEmpty, !pair.prism.isEmpty,
                                   pair.digest == Pair.checksum(schema.id, pair.config, pair.prism) else { return false }
-                            try pair.config.write(to: build.appendingPathComponent(schema.id + ".schema.yaml"))
-                            try pair.prism.write(to: build.appendingPathComponent(schema.id + ".prism.bin"))
+                            if schema.direct {
+                                try pair.config.write(to: build.appendingPathComponent(schema.id + ".schema.yaml"))
+                                try pair.prism.write(to: build.appendingPathComponent(schema.id + ".prism.bin"))
+                            }
                             records.append(contentsOf: schema.id.utf8)
                             records.append(pair.digest)
                         }
+                        try data.write(to: output.appendingPathComponent(name + ".lzfse"), options: .atomic)
                         try FuzzySchema.catalog(records, name: name, version: version)
                             .write(to: output.appendingPathComponent(name + ".index"), options: .atomic)
                         return true

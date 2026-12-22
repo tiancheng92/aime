@@ -1,3 +1,4 @@
+import Compression
 import CryptoKit
 import Foundation
 
@@ -19,8 +20,12 @@ extension PinyinDictionary {
 struct FuzzySchema {
     let id: String
     let definition: String
-    // One small catalog per 32 masks. Rime opens the indexed files directly
-    // from its prebuilt directory, without copying them into the user's home.
+    private let settings: PinyinCandidateSettings
+    // Keep one/two-group and all-enabled layouts directly readable by Rime.
+    var direct: Bool {
+        settings.fuzzyMask.nonzeroBitCount <= 2 || settings.fuzzyMask == (1 << PinyinLexicon.groups.count) - 1
+    }
+
     static let blockSize = 32
     static func blockName(_ settings: PinyinCandidateSettings) -> String {
         let block = (settings.fuzzyMask - 1) / blockSize
@@ -66,6 +71,7 @@ struct FuzzySchema {
     ]
 
     init?(settings: PinyinCandidateSettings, version: String, resources: URL) {
+        self.settings = settings
         let mask = settings.fuzzyMask
         guard !version.isEmpty, mask > 0, mask < (1 << PinyinLexicon.groups.count) else { return nil }
         let rules = PinyinLexicon.groups.enumerated().filter { mask & (1 << $0.offset) != 0 }
@@ -97,7 +103,21 @@ struct FuzzySchema {
         definition = template.replacingOccurrences(of: "FUZZY_ID", with: id)
     }
 
-    // Used by the build cache and legacy bundles with standalone pairs.
+    // The signed bundle and the build cache use the same bounded blocks.
+    static func unpack(_ data: Data) -> [Pair]? {
+        let limit = 4 * 1024 * 1024
+        guard !data.isEmpty, data.count < limit else { return nil }
+        var decoded = Data(count: limit)
+        let count = decoded.withUnsafeMutableBytes { dst in
+            data.withUnsafeBytes { src in
+                compression_decode_buffer(dst.baseAddress!, limit, src.baseAddress!, src.count, nil, COMPRESSION_LZFSE)
+            }
+        }
+        guard count > 0, count < limit else { return nil }
+        decoded.count = count
+        return try? PropertyListDecoder().decode([Pair].self, from: decoded)
+    }
+
     struct Pair: Codable {
         let config: Data
         let prism: Data
@@ -120,6 +140,15 @@ struct FuzzySchema {
 
     func precompiled(in resources: URL) -> Pair? {
         let directory = resources.appendingPathComponent("Fuzzy")
+        let block = directory.appendingPathComponent(Self.blockName(settings) + ".lzfse")
+        let index = (settings.fuzzyMask - 1) % Self.blockSize
+        if let data = try? Data(contentsOf: block, options: .mappedIfSafe) {
+            guard let pairs = Self.unpack(data), pairs.indices.contains(index) else { return nil }
+            let pair = pairs[index]
+            guard !pair.config.isEmpty, !pair.prism.isEmpty,
+                  pair.digest == Pair.checksum(id, pair.config, pair.prism) else { return nil }
+            return pair
+        }
         // Previous bundles only had single-group and all-enabled archives.
         guard let data = try? Data(contentsOf: directory.appendingPathComponent(id + ".plist")),
               let pair = try? PropertyListDecoder().decode(Pair.self, from: data),

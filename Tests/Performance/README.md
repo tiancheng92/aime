@@ -28,7 +28,7 @@ cargo test --locked --manifest-path Engine/AimeCore/Cargo.toml
 cargo clippy --locked --manifest-path Engine/AimeCore/Cargo.toml --all-targets -- -D warnings
 ```
 
-指定 `AIME_BUILD_ROOT` 可隔离输出。已有同版本、同签名的应用时，下列命令复用它的 Rime、模型与框架，重新打包核心和静态索引，退出后清理临时目录。常规词库更新请运行正常构建。
+指定 `AIME_BUILD_ROOT` 可隔离输出。已有同版本、同签名的应用时，下列命令复用它的 Rime、模型与框架，重新打包核心和静态索引，退出后清理临时目录。词频检查需要完整构建在 `.build/engine` 缓存的[万象词库压缩包](../../Engine/Lexicons.md)。缺少这份缓存或需要更新词库时，先运行完整构建。
 
 ```sh
 (
@@ -56,7 +56,7 @@ AIME_SOAK_SECONDS=1800 AIME_IDLE_SECONDS=600 ./scripts/benchmark-integration.sh 
 
 不带参数时使用 `dist/AIME.app`，构建驱动并运行 10 轮。输出在基准目录的 `integration/run-*` 下。每一轮都核对逐键候选、注音、剩余输入、模拟宿主选区、上下文重排、模型解码和 MCP 握手。首屏在模型加载期间保持当前顺序，后台就绪时间单独记录。模拟宿主使用透明候选窗，不测量显示器出帧。
 
-可将 `AIME_BENCH_REFERENCE` 指向一次已验收运行的结果目录，逐项对照其中的 `*-reference.json`。旧版基准不需要重新编译。对照时应保持词库和模型版本相同。更换模型前也需核对 [知意分词](../CoreParity/TokenizerCases.swift) 中与词表相关的固定摘要。单轮计时只用于定位明显异常。
+可将 `AIME_BENCH_REFERENCE` 指向一次已验收运行的结果目录，逐项对照其中的 `*-reference.json`。旧版基准不需要重新编译。对照时应保持词库和模型版本相同。MCP 握手包含应用版本。跨版本对照时，先按两个应用的 `Info.plist` 核实版本，仅在临时对照目录里更新 `mcp-reference.json` 的 `result.serverInfo.version` 预期值。更换模型前也需核对 [知意分词](../CoreParity/TokenizerCases.swift) 中与词表相关的固定摘要。单轮计时只用于定位明显异常。
 
 `summary.json` 的 `warm_first` 单列每串的首键，`warm_continuation` 统计其余字母键。两组由同一轮 `warm` 的预编辑范围拆出，计时截至宿主同步处理返回。进程启动后的首键、窗口首帧和淡入对比度需要另测。
 

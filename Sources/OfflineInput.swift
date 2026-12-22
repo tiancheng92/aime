@@ -37,9 +37,8 @@ actor OfflineInput {
         if let decoder = ZhiyiDecoder.shared(resources: resources) {
             _ = decoder.predict(context: "今天", limit: 1)
             Self.ready.store(true, ordering: .relaxed)
-            // Warming at model load is too early. Keep this on the offline
-            // actor, after the decoder's first prediction and off the key path.
-            if !Task.isCancelled { NeuralReranker.shared(resources: resources)?.prewarmLongerContext() }
+            // Leave the larger shape until the decoder has made its first prediction.
+            if !Task.isCancelled { NeuralReranker.shared(resources: resources)?.prewarm(longerContext: true) }
         }
         _ = table(in: resources)?.lookup(["今天"])
     }

@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import InputMethodKit
+import os
 import QuartzCore
 
 // Keep the mock IMK client independent of the real foreground application's AX field.
@@ -10,13 +11,17 @@ private final class DictationMockClient: NSObject, IMKTextInput {
     var text = ""
     var selection = NSRange(location: 0, length: 0)
     var marked = NSRange(location: NSNotFound, length: 0)
-    var lastReplacementRange: NSRange?
+    var reportsZeroLength = false
+    var insertions: [NSRange] = []
     var selectionReads = 0
 
     func insertText(_ string: Any!, replacementRange: NSRange) {
-        lastReplacementRange = replacementRange
-        // Simulate IMK hosts (e.g. Chromium/Electron/Terminal) that ignore explicit replacement ranges.
-        guard replacementRange.location == NSNotFound else { return }
+        insertions.append(replacementRange)
+        // Some hosts claim document access but append explicit replacements instead.
+        if replacementRange.location != NSNotFound {
+            guard reportsZeroLength else { return }
+            selection = NSRange(location: text.utf16.count, length: 0)
+        }
         let value = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
         let ns = text as NSString
         let clamped = NSRange(location: min(max(0, selection.location), ns.length),
@@ -35,7 +40,7 @@ private final class DictationMockClient: NSObject, IMKTextInput {
         let len = min(max(0, range.length), ns.length - range.location)
         return NSAttributedString(string: ns.substring(with: NSRange(location: range.location, length: len)))
     }
-    func length() -> Int { (text as NSString).length }
+    func length() -> Int { reportsZeroLength ? 0 : text.utf16.count }
     func characterIndex(for point: NSPoint, tracking mappingMode: Int, inMarkedRange: UnsafeMutablePointer<ObjCBool>!) -> Int { 0 }
     func attributes(forCharacterIndex index: Int, lineHeightRectangle: UnsafeMutablePointer<NSRect>!) -> [AnyHashable: Any]! {
         lineHeightRectangle?.pointee = NSRect(x: 100, y: 100, width: 1, height: 18)
@@ -47,7 +52,9 @@ private final class DictationMockClient: NSObject, IMKTextInput {
     func supportsUnicode() -> Bool { true }
     func bundleIdentifier() -> String! { NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "" }
     func windowLevel() -> CGWindowLevel { 0 }
-    func supportsProperty(_ property: TSMDocumentPropertyTag) -> Bool { false }
+    func supportsProperty(_ property: TSMDocumentPropertyTag) -> Bool {
+        reportsZeroLength && property == UInt32(kTSMDocumentSupportDocumentAccessPropertyTag)
+    }
     func uniqueClientIdentifierString() -> String! { "mock.dictation" }
     func string(from range: NSRange, actualRange: NSRangePointer!) -> String! {
         let ns = text as NSString
@@ -57,6 +64,32 @@ private final class DictationMockClient: NSObject, IMKTextInput {
         return ns.substring(with: clamped)
     }
     func firstRect(forCharacterRange aRange: NSRange, actualRange: NSRangePointer!) -> NSRect { .zero }
+}
+
+private final class DictationPolish: URLProtocol, @unchecked Sendable {
+    private static let held = OSAllocatedUnfairLock<DictationPolish?>(initialState: nil)
+    static var pending: DictationPolish? { held.withLock { $0 } }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        precondition(request.url?.host == "input-test.invalid")
+        Self.held.withLock { $0 = self }
+    }
+    override func stopLoading() {
+        Self.held.withLock { if $0 === self { $0 = nil } }
+    }
+    func finish(_ text: String?) {
+        Self.held.withLock { $0 = nil }
+        guard let text else {
+            client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+            return
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        let data = try! JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": text]]]])
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
 }
 
 private final class TestMicrophone: Dictating {
@@ -85,13 +118,21 @@ enum DictationInteractionCheck {
         let ai = AISettings(databaseURL: db)
         let settings = ShortcutSettings(databaseURL: db)
         let mic = TestMicrophone()
+        let http = URLSessionConfiguration.ephemeral
+        http.protocolClasses = [DictationPolish.self]
+        let service = AIService(settings: ai, session: URLSession(configuration: http))
         let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 360, height: 140),
                               styleMask: .titled, backing: .buffered, defer: false)
         let editor = TrialTextView(frame: window.contentView!.bounds)
         window.contentView?.addSubview(editor)
-        editor.composition = PinyinComposition(engine: .init(resources: resources, userDirectory: temp),
+        let engine = PinyinEngine(resources: resources, userDirectory: temp)
+        editor.composition = PinyinComposition(engine: engine,
                                                settings: settings, aiSettings: ai,
-                                               service: .init(settings: ai), voice: mic)
+                                               service: service, voice: mic)
+        let hints = DictationTerms.hints(for: "平凡的，freequent里平凡的。", engine: engine, domains: [])
+        precondition(hints.contains { $0.hasPrefix("平凡 → ") && $0.contains("频繁") } && hints.count <= 12,
+                     "混说中重复的词应提供前后鼻音候选，不重复发送原词")
+        precondition(DictationTerms.hints(for: "平凡的生活。", engine: engine, domains: []).isEmpty)
         func press(_ code: Int, _ value: String, _ flags: NSEvent.ModifierFlags = []) {
             let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
                                          windowNumber: window.windowNumber, context: nil, characters: value,
@@ -292,10 +333,13 @@ enum DictationInteractionCheck {
         let reads = hostClient.selectionReads
         for _ in 0..<30 { mic.send?(.level(0.8)) }
         precondition(hostClient.selectionReads == reads, "音量刷新不得反复读取宿主选区")
+        editor.composition.end(client: hostTarget, commit: true)
         releaseCustom(in: hostTarget)
+        editor.composition.end(client: hostTarget, commit: true)
         mic.send?(.final("语音上屏"))
-        precondition(hostClient.lastReplacementRange == NSRange(location: NSNotFound, length: NSNotFound),
-                     "听写上屏应使用 NSNotFound 替换当前选区，兼容不支持显式 replacementRange 的宿主")
+        let insertion = NSRange(location: NSNotFound, length: NSNotFound)
+        precondition(hostClient.insertions == [insertion],
+                     "空组字确认不应中断听写，松手后应以 NSNotFound 替换当前选区一次")
         precondition(hostClient.text == "前语音上屏后", "系统宿主应正常替换选区并上屏")
         let history = DictationHistory.shared.items, clipboard = copied
         let count = try UsageStatistics(databaseURL: db).days().reduce(0) { $0 + $1.characters }
@@ -326,6 +370,66 @@ enum DictationInteractionCheck {
         precondition(DictationHistory.shared.handOver("最新", original: "最新原文", id: newID, unchangedSince: clipboardRevision))
         precondition(!DictationHistory.shared.handOver("过期", original: "过期原文", id: oldID, unchangedSince: clipboardRevision))
         precondition(copied.last == "最新" && DictationHistory.shared.items.first == "最新")
+
+        let base = try ai.configuration()
+        var config = base
+        config.compatible = AIEndpoint(baseURL: "https://input-test.invalid/v1", model: "fixture")
+        try ai.save(config, replacing: base, keys: [:])
+        hostClient.reportsZeroLength = true
+        func wait(_ done: () -> Bool) {
+            let deadline = Date(timeIntervalSinceNow: 5)
+            while !done() && Date() < deadline { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01)) }
+            precondition(done(), "等待听写润色超时")
+        }
+        func dictate(_ raw: String) {
+            hostClient.text = "前旧后"
+            hostClient.selection = NSRange(location: 1, length: 1)
+            hostClient.insertions.removeAll()
+            holdCustom(in: hostTarget)
+            releaseCustom(in: hostTarget)
+            mic.send?(.final(raw))
+            wait { DictationPolish.pending != nil }
+            precondition(hostClient.text == "前旧后" && hostClient.insertions.isEmpty, "不可靠宿主应等待润色后只写入一次")
+        }
+        dictate("明天明天见")
+        editor.composition.end(client: hostTarget, commit: true)
+        hostClient.marked = NSRange(location: NSNotFound, length: NSNotFound)
+        DictationPolish.pending!.finish("明天见。")
+        wait { !hostClient.insertions.isEmpty }
+        precondition(hostClient.text == "前明天见。后" && hostClient.insertions == [insertion])
+        let entry = DictationHistory.shared.entries.first!
+        precondition(entry.original == "明天明天见" && entry.text == "明天见。")
+
+        dictate("出现新的组字")
+        hostClient.marked = NSRange(location: 1, length: 1)
+        DictationPolish.pending!.finish("新的组字。")
+        wait { DictationHistory.shared.items.first == "出现新的组字" }
+        precondition(hostClient.text == "前旧后" && hostClient.insertions.isEmpty, "不能覆盖宿主的新组字")
+        hostClient.marked = NSRange(location: NSNotFound, length: 0)
+
+        dictate("请求超时")
+        DictationPolish.pending!.finish(nil)
+        wait { !hostClient.insertions.isEmpty }
+        precondition(hostClient.text == "前请求超时后" && hostClient.insertions == [insertion], "润色失败应只插入一次原文")
+
+        dictate("模型未回复")
+        wait { DictationPolish.pending == nil && !hostClient.insertions.isEmpty }
+        precondition(hostClient.text == "前模型未回复后" && hostClient.insertions == [insertion], "三秒后应取消挂起请求并只插入一次原文")
+
+        dictate("等待期间编辑")
+        hostClient.text = "用户新输入"
+        hostClient.selection = NSRange(location: hostClient.text.utf16.count, length: 0)
+        wait { DictationPolish.pending == nil }
+        precondition(hostClient.text == "用户新输入" && hostClient.insertions.isEmpty, "润色期间切换选区不能覆盖新输入")
+        precondition(DictationHistory.shared.entries.first?.original == "等待期间编辑")
+
+        holdCustom(in: hostTarget)
+        releaseCustom(in: hostTarget)
+        mic.send?(.final("请求发出前移动光标"))
+        hostClient.selection = NSRange(location: 0, length: 0)
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+        precondition(DictationPolish.pending == nil && hostClient.insertions.isEmpty &&
+                     DictationHistory.shared.items.first == "请求发出前移动光标", "光标已经移动，不得带原输入框上下文发起请求")
         print("听写交互通过：长按、双槽位绑定、松手直接上屏、提早或迟到的识别、统计、取消、换焦点、AX超时容错、IMK替换范围兼容、继续输入及原有手势。")
     }
 }

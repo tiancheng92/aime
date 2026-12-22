@@ -150,8 +150,9 @@ final class PinyinEngine {
     /// Full-pinyin code for personal and professional word lookups: the input without separators, or in
     /// shuangpin its decoded reading. Empty while a shuangpin syllable is half typed or the keys are invalid.
     private func lookupCode(for input: String) -> String {
-        guard candidateSettings.scheme.isShuangpin else { return input.lowercased().replacingOccurrences(of: "'", with: "") }
-        return decoder?.completePinyin(for: input) ?? ""
+        if candidateSettings.scheme.isShuangpin { return decoder?.completePinyin(for: input) ?? "" }
+        let lower = input.lowercased()
+        return lower.utf8.contains(39) ? lower.replacingOccurrences(of: "'", with: "") : lower
     }
 
     /// Full-pinyin spelling of raw keystrokes for consumers that only read full pinyin (the AI model,
@@ -301,6 +302,8 @@ final class PinyinEngine {
             state.loading = true
             rerankerQueue.async {
                 let model = NeuralReranker.shared(resources: resources)
+                // Finish the first short prediction before exposing the model to keystrokes.
+                model?.prewarm(longerContext: false)
                 rerankerState.withLock {
                     $0.instance = model
                     $0.retryAfter = model == nil ? ProcessInfo.processInfo.systemUptime + 60 : 0
@@ -560,7 +563,7 @@ final class PinyinEngine {
                                expanding: expanding, deferHints: true)
         if cacheable, menuSnapshot != nil, !words.isEmpty, words.count == displayed.count,
            let revision = lexicon?.queryRevision() {
-            prefetchRemainders(Array(displayed.indices))
+            prefetchRemainders(displayed.indices)
             if displayed.allSatisfy({ if case .rime(_, _, nil) = $0 { return false }; return true }) {
                 edits.removeAll { $0.input == input }
                 if edits.count >= 12 { edits.removeFirst() }
@@ -625,15 +628,63 @@ final class PinyinEngine {
             menuReranker = candidateSettings.neuralRerankEnabled ? Self.neuralReranker() : nil
         }
         let prefix = previous?.input == input && previousSettings == candidateSettings ? previous?.words : nil
-        var words = textCandidates(for: input, limit: limit, prefix: prefix)
+        var exactEnglish = false
+        var words = textCandidates(for: input, limit: limit, prefix: prefix, exactEnglish: &exactEnglish)
         var annotations = Array<String?>(repeating: nil, count: words.count)
 
         applyNeuralRerank(input: input, context: context, words: &words, annotations: &annotations)
         applyContextChoices(input: input, context: context, following: following, words: &words, annotations: &annotations)
         if fullPinyinShortcuts, candidateSettings.offlineCorrectionEnabled, limit >= 2,
-           (4...64).contains(input.utf8.count), input.utf8.allSatisfy({ (97...122).contains($0) }),
-           allowsCorrection(of: input, words: words), let correction = offlineCorrection(for: input) {
-            mergeCorrection(correction, input: input, context: context, limit: limit, words: &words, annotations: &annotations)
+           (4...64).contains(input.utf8.count), input.utf8.allSatisfy({ (97...122).contains($0) }) {
+            // Reuse only within this menu. A selection in another client may change the next preview.
+            var previewed: (code: String, word: String)?
+            func decode(_ code: String) -> String? {
+                if let previewed, previewed.code == code { return previewed.word }
+                guard prepareScratchSession(code, schema: candidateSettings.baseSchema),
+                      let row = preview(session: navigationSession, index: 0), row.suffix.isEmpty else { return nil }
+                if previewed == nil { previewed = (code, row.word) }
+                return row.word
+            }
+            var spelling = input
+            func merge(_ repair: PinyinTypoCorrection.Match) {
+                let first = words.first
+                mergeCorrection(repair, input: input, context: context, following: following, exactEnglish: exactEnglish,
+                                limit: limit, decode: decode, words: &words, annotations: &annotations)
+                if first != words.first { spelling = repair.spelling }
+            }
+            var scope = correctionScope(for: input, words: words)
+            let first = words.first
+            func correction() -> PinyinTypoCorrection.Match? {
+                offlineCorrection(for: input) ?? sentenceCorrection(input, first: first, context: context, following: following)
+            }
+            if scope == .all, let fix = correction() { merge(fix) }
+            if scope != .none, !exactEnglish, let first, first == words.first {
+                if let repair = recoverSpelling(input, first: first, context: context, decode: decode) {
+                    merge(repair)
+                } else if scope == .wholeSentence, case .rime = displayed.first,
+                          candidateSettings.fuzzyMask == 0, menuReranker != nil {
+                    // A secondary completion can support the spelling without dictating the text.
+                    scope = .all
+                    if first.count >= 4, let fix = correction(), supportsRepair(fix.spelling, decode: decode) {
+                        merge(fix)
+                    }
+                }
+            }
+            if !exactEnglish, let word = words.first, word != input, Self.rightContext(following).isEmpty {
+                let choice: String?
+                if scope == .none, case .completion(let personal) = displayed.first, personal.text == word {
+                    choice = completionHomophone(personal, input: input, context: context, words: words, decode: decode)
+                    spelling = personal.code
+                } else if scope == .all {
+                    choice = sentenceHomophone(word, spelling: spelling, context: context, repaired: spelling != input)
+                } else if spelling == input {
+                    choice = compoundHomophone(word, input: input, context: context, words: words)
+                } else { choice = nil }
+                if let choice {
+                    merge(.init(spelling: spelling, word: choice, leading: 0, trailing: 0,
+                                confident: false, evidence: .context))
+                }
+            }
         }
         func finishMenu(_ result: [String], _ labels: [String?]) -> [String] {
             if !result.isEmpty { menuSnapshot = (input, result, nil) }
@@ -886,6 +937,10 @@ final class PinyinEngine {
         }
     }
 
+    private static func rightContext(_ text: String) -> String {
+        String(text.prefix(6).prefix { $0.unicodeScalars.allSatisfy(\.properties.isIdeographic) })
+    }
+
     private func applyContextChoices(input: String, context: String, following: String,
                                      words: inout [String], annotations: inout [String?]) {
         guard candidateSettings.neuralRerankEnabled, words.count >= 2,
@@ -896,7 +951,7 @@ final class PinyinEngine {
         let learned = candidateSettings.followupCorrectionEnabled && !following.isEmpty
             ? (try? lexicon?.followupScores(context: context, following: following)) ?? [:] : [:]
         let scores = learned.isEmpty ? (try? lexicon?.contextScores(after: context)) ?? [:] : learned
-        let right = String(following.prefix(6).prefix { $0.unicodeScalars.allSatisfy(\.properties.isIdeographic) })
+        let right = Self.rightContext(following)
         let considerRight = menuReranker != nil && right.count >= 2
         guard !scores.isEmpty || considerRight else { return }
         let code = lookupCode(for: input)
@@ -965,7 +1020,8 @@ final class PinyinEngine {
         // the exact session offers the same word covering the whole input; otherwise only one candidate would be
         // eligible and rerank never ran.
         let allowFuzzyPromote = candidateSettings.fuzzyNaturalRank || candidateSettings.fuzzyMask == 0
-        let pool = words.indices.filter { index in
+        // English rows take up slots too. Expanding must not add new contenders to the first page.
+        let pool = words.indices.prefix(initialCandidateLimit).filter { index in
             guard case .rime(_, _, let saved) = displayed[index], saved?.isEmpty != false else { return false }
             return words[index].unicodeScalars.contains(where: \.properties.isIdeographic)
         }
@@ -1053,32 +1109,66 @@ final class PinyinEngine {
         return correction.spelling
     }
 
-    // Test eligibility before invoking the typo index and NSSpellChecker.
-    // A mixed, personal or segmented candidate protects the whole menu.
-    private func allowsCorrection(of input: String, words: [String]) -> Bool {
+    private enum CorrectionScope { case none, wholeSentence, all }
+
+    // Ordinary spelling repair must not consume a personal completion or its suffix.
+    private func correctionScope(for input: String, words: [String]) -> CorrectionScope {
+        var scope = CorrectionScope.all
         for i in displayed.indices {
             switch displayed[i] {
-            case .imported, .completion, .segment, .domain: return false
-            case .literal where words[i] != input: return false
+            case .completion(let word):
+                if i == 0, words[i] == word.text || !input.hasSuffix(word.code) { return .none }
+                scope = .wholeSentence
+            case .imported, .segment, .domain: return .none
+            case .literal where words[i] != input: return .none
             default: break
             }
         }
-        return true
+        return scope
     }
 
-    private func mergeCorrection(_ correction: PinyinTypoCorrection.Match, input: String, context: String, limit: Int,
+    private func mergeCorrection(_ correction: PinyinTypoCorrection.Match, input: String, context: String, following: String,
+                                 exactEnglish: Bool, limit: Int, decode: (String) -> String?,
                                  words: inout [String], annotations: inout [String?]) {
         var word = correction.word
         if !correction.wholeWord {
-            guard prepareScratchSession(correction.spelling, schema: candidateSettings.baseSchema),
-                  let result = preview(session: navigationSession, index: 0), result.suffix.isEmpty,
-                  result.word.contains(word), result.word.unicodeScalars.allSatisfy(\.properties.isIdeographic) else { return }
-            word = result.word
+            if !correction.confident, let first = words.first, first != input {
+                guard let reading = correctionHints?.standardSyllables(for: first, typedCode: input)?.joined(),
+                      (try? lexicon?.systemTerms(for: reading))?.isEmpty == true else { return }
+            }
+            guard let result = decode(correction.spelling),
+                  result.unicodeScalars.allSatisfy(\.properties.isIdeographic) else { return }
+            let boundary = result.range(of: word)?.lowerBound
+            guard boundary != nil || (correction.confident && correction.leading >= 4 &&
+                correctionHints?.standardSyllables(for: result, typedCode: correction.spelling)?.joined() == correction.spelling)
+            else { return }
+            word = result
+            // Re-decoding the repair can change an earlier homophone, e.g. 连接 → 链接.
+            if correction.confident || correction.evidence == .ambiguousInitial,
+               correction.leading >= 4, let model = menuReranker,
+               let first = words.first, first != input, let boundary {
+                let prefix = word[..<boundary]
+                let original = first.prefix(prefix.count)
+                let code = String(input.prefix(correction.leading))
+                if original.count >= 2, original != prefix,
+                   (try? lexicon?.systemTerms(for: correction.spelling))?.contains(word) == false,
+                   correctionHints?.standardSyllables(for: String(original), typedCode: code)?.joined() == code,
+                   correctionHints?.standardSyllables(for: String(prefix), typedCode: code)?.joined() == code {
+                    let kept = String(original + word[boundary...])
+                    if let scores = model.score(context: context, spelling: correction.spelling, syllables: Self.syllables,
+                                                candidates: [word, kept]), scores.count == 2, scores[1] - scores[0] >= 1.5 {
+                        word = kept
+                    }
+                }
+            }
         }
         guard limit >= 3 || words.isEmpty || words.first == input else { return }
         let remembered = correction.canLearn(input) && (try? lexicon?.prefersTypo(input, term: word)) == true
-        let promote = remembered || (correction.wholeWord && correction.spelling.utf8.count == input.utf8.count
-            && stronglyPrefersCorrection(word, over: words.first, input: input, context: context))
+        let promote = remembered || (!exactEnglish && prefersRepair(correction, word: word, over: words.first,
+                                                                     input: input, context: context))
+            || (correction.wholeWord && correction.spelling.utf8.count == input.utf8.count
+                && stronglyPrefersCorrection(correction, over: words.first, input: input, context: context,
+                                             following: exactEnglish ? "" : following))
         var slot = promote ? 0 : min(2, words.count, max(1, limit - 2))
         if let existing = words.firstIndex(of: word) {
             guard existing > 0, let suffix = menuRemainder(after: existing) else { return }
@@ -1112,33 +1202,519 @@ final class PinyinEngine {
             displayed.removeLast()
             annotations.removeLast()
         }
-        if !words.contains(input) {
+        // A second repair can push the literal just past the end of the initial menu.
+        let raw = min(words.count, limit - 1, initialCandidateLimit - 1)
+        if let index = words.firstIndex(of: input) {
+            guard index > raw else { return }
+            words.insert(words.remove(at: index), at: raw)
+            displayed.insert(displayed.remove(at: index), at: raw)
+            annotations.insert(annotations.remove(at: index), at: raw)
+        } else {
             if words.count == limit {
                 words.removeLast()
                 displayed.removeLast()
                 annotations.removeLast()
             }
-            words.append(input)
-            displayed.append(.literal)
-            annotations.append(nil)
+            words.insert(input, at: raw)
+            displayed.insert(.literal, at: raw)
+            annotations.insert(nil, at: raw)
         }
     }
 
-    /// A common neighbor can win even without context. Require both a large lead and a clear
-    /// gain over that prior. Only a strong contextual result needs the second, cacheable comparison.
-    private func stronglyPrefersCorrection(_ word: String, over first: String?, input: String, context: String) -> Bool {
+    private func prefersRepair(_ correction: PinyinTypoCorrection.Match, word: String,
+                               over first: String?, input: String, context: String) -> Bool {
+        guard correction.evidence != .none || correction.pairedKeys, let first, first != word else { return false }
+        if correction.evidence == .context { return true }
+        if correction.evidence == .habit {
+            guard correction.wholeWord, let slip = PinyinTypoCorrection.slip(from: input, to: correction.spelling),
+                  (try? lexicon?.learnedSlips { keys, term in
+                      guard let match = Self.typoCorrection.match(keys, table: Self.syllableTable),
+                            match.word == term, match.canLearn(keys) else { return nil }
+                      return PinyinTypoCorrection.slip(from: keys, to: match.spelling)
+                  }.contains(slip)) == true else { return false }
+        }
+        if first == input { return correction.evidence == .strong || correction.evidence == .habit }
+        guard case .rime(let source, _, _) = displayed.first, source == session, menuRemainder(after: 0) == "",
+              first.count <= 16 else { return false }
+        // Keep an equally close sentence reading, including a single abbreviated syllable.
+        guard let units = correctionHints?.standardSyllables(for: first, typedCode: input) else { return false }
+        let reading = units.joined()
+        guard correction.wholeWord || PinyinTypoCorrection.slip(from: input, to: reading) == nil,
+              (try? lexicon?.systemTerms(for: reading))?.isEmpty == true else { return false }
+        switch correction.evidence {
+        case .strong, .habit: return true
+        case .ambiguousInitial, .none: break
+        case .initial, .mixedInitial:
+            // Rime may have already completed the word and then expanded the stray keys again.
+            if correction.evidence == .mixedInitial, first.hasPrefix(word), first.count >= word.count + 2 { return true }
+            let shared = first.commonPrefix(with: word).count
+            guard shared >= 2, first.count == word.count + 1,
+                  first.dropFirst(shared + 1) == word.dropFirst(shared) else { break }
+            if correction.evidence == .initial { return true }
+            if correction.confident, first.prefix(shared).last == first.dropFirst(shared).first,
+               (try? lexicon?.matchingPersonalWords(for: correction.spelling, fuzzyMask: 0, limit: 1))?.first?.text == word,
+               correctionHints?.standardSyllables(for: word, typedCode: correction.spelling)?.joined() == correction.spelling,
+               let scores = menuReranker?.score(context: context, spelling: input, syllables: Self.syllables,
+                                                 candidates: [first, word], requireCompleteCandidates: true),
+               scores.count == 2, scores[1] - scores[0] >= 0.5 {
+                return true
+            }
+            let target = correction.word
+            guard first.dropLast(2) == word.dropLast(), word.hasSuffix(target), let model = menuReranker else { return false }
+            let pair = [String(first.suffix(target.count + 1)), target]
+            func lead(_ code: String) -> Float? {
+                guard let scores = model.score(context: "", spelling: String(code.dropFirst(correction.leading)),
+                                               syllables: Self.syllables, candidates: pair), scores.count == 2 else { return nil }
+                return scores[1] - scores[0]
+            }
+            guard let fixed = lead(correction.spelling), fixed >= 4.5,
+                  let original = lead(input), fixed - original >= 1.5, let neutral = lead("") else { return false }
+            return neutral - original >= 0.5
+        case .repeatedVowel:
+            guard (1...2).contains(first.count - word.count), reading == input,
+                  let logits = menuReranker?.score(context: "", spelling: input, syllables: Self.syllables,
+                                                   candidates: [first, word]), logits.count == 2 else { return false }
+            let lead = logits[1] - logits[0]
+            if first.count == word.count + 1 && lead >= 5 { return true }
+            guard (try? lexicon?.separatesWords(units)) == false,
+                  units.count < 4 || (try? lexicon?.isSystemSpelling(input, units: units)) == false else { return false }
+        default: return false
+        }
+        if !correction.wholeWord {
+            let left = String(input.prefix(correction.leading)), right = input.suffix(correction.trailing)
+            guard correction.leading == 0 || (correction.leading >= 4 &&
+                    ((reading.hasPrefix(left) && word.contains(correction.word)) ||
+                     (try? lexicon?.systemTerms(for: left))?.isEmpty == false)),
+                  right.isEmpty || Self.syllables.contains(right) || (try? lexicon?.systemTerms(for: String(right)))?.isEmpty == false,
+                  correctionHints?.standardSyllables(for: word, typedCode: correction.spelling)?.joined() == correction.spelling
+            else { return false }
+        }
+        return winsWithoutSpelling(correction, word: word, over: first, input: input, context: context)
+    }
+
+    // Supplying the proposed spelling would bias the model toward the repair.
+    private func winsWithoutSpelling(_ correction: PinyinTypoCorrection.Match, word: String,
+                                     over first: String, input: String, context: String) -> Bool {
+        guard let lexicon, let model = menuReranker else { return false }
+        guard !Self.typoCorrection.couldBeMixed(input, repairing: correction, table: Self.syllableTable, lexicon: lexicon),
+              let scores = model.score(context: context, spelling: "", syllables: Self.syllables,
+                                       candidates: [first, word]), scores.count == 2 else { return false }
+        let lead = scores[1] - scores[0]
+        if correction.evidence != .none && lead >= 2 { return true }
+        guard correction.wholeWord, candidateSettings.fuzzyMask == 0, lead >= 0.5,
+              correction.pairedKeys || (correction.evidence == .ambiguousInitial && lead >= 1.5 && !first.hasPrefix(word)),
+              let typed = model.score(context: context, spelling: input, syllables: Self.syllables,
+                                      candidates: [first, word]), typed.count == 2 else { return false }
+        return typed[1] - typed[0] >= 0.5
+    }
+
+    // An approximate personal match must not change two unrelated parts of the sentence.
+    private static func localHomophone(_ a: String, _ b: String) -> Bool {
+        guard a.count == b.count else { return false }
+        let changes = zip(a, b).enumerated().compactMap { i, pair in pair.0 == pair.1 ? nil : i }
+        return changes.count < 2 || (changes.count == 2 && changes[1] - changes[0] <= 2)
+    }
+
+    private func recoverSpelling(_ input: String, first: String, context: String,
+                                 decode: (String) -> String?) -> PinyinTypoCorrection.Match? {
+        guard input.utf8.count >= 10, candidateSettings.fuzzyMask == 0, candidateSettings.neuralRerankEnabled,
+              let model = menuReranker, let lexicon,
+              let codes = Self.typoCorrection.alternatives(input, table: Self.syllableTable, lexicon: lexicon),
+              !Self.isEnglishWord(input[...]) else { return nil }
+        var tail: PinyinWord?
+        var originalCode = input
+        var requiresPersonal = false
+        if first != input {
+            var typed = input, text = first
+            switch displayed.first {
+            case .rime(let source, _, _) where source == session && menuRemainder(after: 0) == "": break
+            case .completion(let word):
+                typed = String(input.dropLast(word.code.count))
+                text = String(first.dropLast(word.text.count))
+                guard !Self.isEnglishWord(typed[...]),
+                      !Self.typoCorrection.couldBeMixed(typed, table: Self.syllableTable, lexicon: lexicon)
+                        || correctionHints?.annotation(for: text, coveredInput: typed, fuzzyMask: 0) != nil else { return nil }
+                tail = word
+            default: return nil
+            }
+            guard let reading = correctionHints?.standardSyllables(for: text, typedCode: typed)?.joined(),
+                  (try? lexicon.systemTerms(for: reading))?.isEmpty == true else { return nil }
+            originalCode = reading + (tail?.code ?? "")
+            // A learned Rime phrase can expand a repeated initial into an extra syllable.
+            requiresPersonal = PinyinTypoCorrection.slip(from: typed, to: reading) != nil
+                || (reading.utf8.count > typed.utf8.count &&
+                    reading.hasSuffix(typed.dropFirst(typed.commonPrefix(with: reading).count)))
+            if requiresPersonal, tail != nil { return nil }
+        }
+        typealias Reading = (word: String, code: String, personal: Bool)
+        var personal = [PinyinWord]()
+        if let index = try? lexicon.personalWordIndex(), !index.isEmpty {
+            personal = codes.compactMap {
+                PinyinLexicon.matchingPersonalWords(for: $0, fuzzyMask: 0, limit: 1, in: index).first
+            }
+        }
+        if requiresPersonal && personal.isEmpty { return nil }
+        var generated: [Reading] = [(first, originalCode, false)]
+        for code in codes {
+            guard let row = decode(code),
+                  !generated.contains(where: { $0.word == row }),
+                  correctionHints?.standardSyllables(for: row, typedCode: code)?.joined() == code else { continue }
+            generated.append((row, code, false))
+        }
+        var saved = [Reading]()
+        for word in personal {
+            if let i = generated.firstIndex(where: { $0.word == word.text }) {
+                if generated[i].code == word.code { generated[i].personal = true }
+                continue
+            }
+            guard !saved.contains(where: { $0.word == word.text }),
+                  correctionHints?.standardSyllables(for: word.text, typedCode: word.code)?.joined() == word.code else { continue }
+            saved.append((word.text, word.code, true))
+        }
+        func winner(_ choices: [Reading]) -> PinyinTypoCorrection.Match? {
+            guard choices.count > 1, !requiresPersonal || choices.contains(where: \.personal),
+                  let scores = model.score(context: context, spelling: "", syllables: Self.syllables,
+                                           candidates: choices.map(\.word)),
+                  scores.count == choices.count, let best = scores.indices.max(by: { scores[$0] < scores[$1] }),
+                  best != 0, choices[best].word.count >= 4,
+                  !requiresPersonal || choices[best].personal,
+                  choices[best].personal || scores[best] - scores[0] >= 4 else { return nil }
+            if let tail, !choices[best].code.hasSuffix(tail.code) || !choices[best].word.hasSuffix(tail.text) { return nil }
+            // Around the model's decision boundary, also require a clear lead with the actual keys.
+            let margin = scores[best] - scores[0]
+            let close = scores.indices.dropFirst().contains { $0 != best && scores[best] - scores[$0] < 2 }
+            if requiresPersonal || scores[best] < 0 || margin < 2 || close,
+               let other = generated.first(where: { $0.code == choices[best].code }),
+               !Self.localHomophone(other.word, choices[best].word) { return nil }
+            if close {
+                guard margin >= 3, scores[best] >= 0,
+                      scores.indices.allSatisfy({ $0 == best || scores[best] - scores[$0] >= 1.75 }),
+                      let typed = model.score(context: context, spelling: input, syllables: Self.syllables,
+                                              candidates: choices.map(\.word), requireCompleteCandidates: true),
+                      typed.count == choices.count,
+                      typed.indices.allSatisfy({ $0 == best || typed[best] - typed[$0] >= 2 }) else { return nil }
+            } else if scores[best] < 0 || margin < 2 {
+                // Only the raw fallback may be clipped. The proposed text must fit in full.
+                let raw = first == input && margin >= 6 && scores[best] >= -0.05
+                    && model.tokenizer.candidateSlices([choices[best].word]).first.map {
+                        $0.count <= model.tokenizer.maxCandidateTokens
+                    } == true
+                guard scores[best] >= -0.05 || choices[best].personal,
+                      margin >= (scores[best] < 0 ? 3 : 1.5),
+                      let typed = model.score(context: context, spelling: input, syllables: Self.syllables,
+                                              candidates: [first, choices[best].word], requireCompleteCandidates: !raw),
+                      typed.count == 2, typed[1] - typed[0] >= 2 else { return nil }
+            }
+            return .init(spelling: choices[best].code, word: choices[best].word,
+                         leading: 0, trailing: 0, confident: false, evidence: .context)
+        }
+        // A personal homophone must beat the generated sentence without displacing it on a tie.
+        if !saved.isEmpty, let match = winner(generated + saved),
+           saved.contains(where: { $0.word == match.word }) { return match }
+        return winner(generated)
+    }
+
+    private func supportsRepair(_ spelling: String, decode: (String) -> String?) -> Bool {
+        if let entry = try? lexicon?.unselectedPersonalWord(for: spelling) {
+            guard entry.text.count >= 4, let phrase = decode(spelling) else { return false }
+            return Self.differsAtMostOnce(phrase, entry.text)
+        }
+        return displayed.contains { item in
+            guard case .completion(let word) = item, spelling.hasSuffix(word.code),
+                  (try? lexicon?.unselectedPersonalWord(for: word.code)) == word,
+                  let phrase = decode(spelling), phrase.count >= 5 else { return false }
+            let suffix = String(phrase.suffix(word.text.count))
+            return Self.differsAtMostOnce(suffix, word.text)
+        }
+    }
+
+    private static func differsAtMostOnce(_ a: String, _ b: String) -> Bool {
+        a.count == b.count && zip(a, b).lazy.filter { $0 != $1 }.prefix(2).count <= 1
+    }
+
+    private func lead(_ a: String, _ b: String, after left: String, code: String = "") -> Float {
+        guard let scores = menuReranker?.score(context: left, spelling: code, syllables: Self.syllables,
+                                              candidates: [a, b], requireCompleteCandidates: true),
+              scores.count == 2 else { return .nan }
+        return scores[1] - scores[0]
+    }
+
+    private func originalSentence(in words: [String]) -> String? {
+        guard let slot = displayed.firstIndex(where: {
+            if case .rime(let source, 0, _) = $0 { return source == session }
+            return false
+        }), menuRemainder(after: slot) == "" else { return nil }
+        return words[slot]
+    }
+
+    // Require a unique dictionary phrase, e.g. 登录密码, before replacing a personal prefix or suffix.
+    private func compoundHomophone(_ text: String, input: String, context: String, words: [String]) -> String? {
+        guard candidateSettings.fuzzyMask == 0, menuReranker != nil, let lexicon, (4...20).contains(text.count) else { return nil }
+        let code: String, old: String, prefix: Bool
+        switch displayed.first {
+        case .segment("") where words.count > 1 && words[1].count == 2:
+            guard case .segment(let rest) = displayed[1], !rest.isEmpty, input.hasSuffix(rest), text.hasPrefix(words[1]) else { return nil }
+            code = String(input.dropLast(rest.count))
+            old = words[1]
+            prefix = true
+        case .completion(let word) where word.text.count == 3 && input.hasSuffix(word.code):
+            code = word.code
+            old = word.text
+            prefix = false
+        default: return nil
+        }
+        guard let other = originalSentence(in: words), Self.differsAtMostOnce(text, other) else { return nil }
+        let new = String(prefix ? other.prefix(2) : other.suffix(3))
+        guard new != old, !prefix || Self.typoCorrection.frequentWord(for: code) == new,
+              (try? lexicon.unselectedPersonalWord(for: code))?.text == old,
+              let units = correctionHints?.standardSyllables(for: text, typedCode: input), units.joined() == input,
+              (prefix ? units.prefix(2) : units.suffix(3)).joined() == code else { return nil }
+        let phrase = prefix ? String(other.prefix(4)) : new
+        let reading = prefix ? units.prefix(4).joined() : code
+        guard (try? lexicon.systemTerms(for: reading)) == [phrase],
+              correctionHints?.standardSyllables(for: other, typedCode: input) == units else { return nil }
+        let plain = lead(text, other, after: context)
+        guard plain >= 2.5 else { return nil }
+        let bias = lead(old, new, after: "")
+        guard plain - bias >= 1, lead(text, other, after: context, code: input) >= max(2.5, bias + 1) else { return nil }
+        return other
+    }
+
+    private func completionHomophone(_ word: PinyinWord, input: String, context: String, words: [String],
+                                     decode: (String) -> String?) -> String? {
+        guard input.utf8.count >= 9, word.code.utf8.count == input.utf8.count + 1, word.code.hasPrefix(input),
+              candidateSettings.fuzzyMask == 0, menuReranker != nil,
+              (4...20).contains(word.text.count),
+              (try? lexicon?.unselectedPersonalWord(for: word.code)) == word,
+              let units = correctionHints?.standardSyllables(for: word.text, typedCode: word.code),
+              units.joined() == word.code else { return nil }
+        func matches(_ other: String) -> Bool {
+            other != word.text && Self.differsAtMostOnce(other, word.text)
+                && correctionHints?.standardSyllables(for: other, typedCode: word.code) == units
+        }
+        let other: String
+        if let shown = originalSentence(in: words), matches(shown) {
+            other = shown
+        } else {
+            guard let decoded = decode(word.code), matches(decoded) else { return nil }
+            other = decoded
+        }
+        let score = lead(word.text, other, after: context)
+        guard score >= 4 else { return nil }
+        var threshold: Float = 4
+        // Discount the model's preference for a common word over a name, e.g. 梦想 over 孟想.
+        let changed = word.text.commonPrefix(with: other).count
+        for i in max(0, changed - 1)...min(changed, other.count - 2) {
+            let local = lead(String(word.text.dropFirst(i).prefix(2)), String(other.dropFirst(i).prefix(2)), after: "")
+            guard score - local >= 2 else { return nil }
+            threshold = max(threshold, local + 2)
+        }
+        return lead(word.text, other, after: context, code: input) >= threshold ? other : nil
+    }
+
+    // Compare exact homophones only after the current spelling and its coverage are settled.
+    private func sentenceHomophone(_ word: String, spelling: String, context: String, repaired: Bool) -> String? {
+        guard spelling.utf8.count >= 10, candidateSettings.fuzzyMask == 0,
+              let model = menuReranker, let lexicon, (5...20).contains(word.count),
+              let units = Self.syllableTable.index?.split(spelling, count: word.count),
+              menuRemainder(after: 0) == "" else { return nil }
+        let chars = Array(word), n = chars.count
+        func frequent(_ i: Int, minimum: Int = 1) -> Bool {
+            i >= 0 && i + 2 <= n &&
+                Self.typoCorrection.frequentWord(for: units[i..<(i + 2)].joined(), minimum: minimum) == String(chars[i..<(i + 2)])
+        }
+        // Re-decoding a corrected spelling must not undo a previously confirmed homophone.
+        if repaired {
+            guard let saved = try? lexicon.matchingPersonalWords(for: spelling, fuzzyMask: 0, limit: 1) else { return nil }
+            if let entry = saved.first, entry.text == word {
+                guard (try? lexicon.unselectedPersonalWord(for: spelling)) == entry else { return nil }
+            } else if let term = saved.first?.text, Self.localHomophone(word, term),
+               correctionHints?.standardSyllables(for: word, typedCode: spelling) == units,
+               correctionHints?.standardSyllables(for: term, typedCode: spelling) == units,
+               lead(word, term, after: context) >= 1,
+               lead(word, term, after: context, code: spelling) >= 0.25 {
+                return term
+            }
+        }
+        func preferred(_ i: Int, _ replacement: String, aligned: Bool = false) -> String? {
+            let end = i + replacement.count
+            let result = String(chars[..<i]) + replacement + String(chars[end...])
+            let changed = replacement.count > 2 ? word.commonPrefix(with: result).count : i
+            guard result != word,
+                  correctionHints?.standardSyllables(for: word, typedCode: spelling) == units,
+                  correctionHints?.standardSyllables(for: result, typedCode: spelling) == units else { return nil }
+            // At clear word boundaries the two sides can also be listed together as a phrase.
+            if aligned {
+                guard (try? lexicon.hasSystemPrefix([spelling])) == false else { return nil }
+            } else {
+                guard (try? lexicon.isSystemSpelling(spelling, units: units)) == false,
+                      (try? lexicon.overlapsWord(changed..<end, characters: chars, units: units)) == false else { return nil }
+            }
+            let margin: (text: Float, typed: Float)
+            switch replacement.count {
+            case 1: margin = replacement == "再" ? (2.5, 2.25) : (4, 4)
+            case 2: margin = (1.5, 1.5)
+            default: margin = (1, 0.25)
+            }
+            guard lead(word, result, after: context) >= margin.text,
+                  lead(word, result, after: context, code: spelling) >= margin.typed else { return nil }
+            return result
+        }
+        // Avoid changing an existing word or the start of 一起.
+        for i in 2..<(n - 2) where (chars[i] == "在" || chars[i] == "再") && units[i] == "zai" {
+            let short = n == i + 3 || (n == i + 4 && chars.last == "吧")
+            guard !frequent(i - 1), !frequent(i) || (short && frequent(i + 1, minimum: 50_000)),
+                  frequent(i + 1), chars[i + 1] != "一" else { continue }
+            let before = context + String(chars[..<i])
+            let other = chars[i] == "在" ? "再" : "在"
+            let old = String(chars[i...]), new = other + String(chars[(i + 1)...])
+            let margin: Float = other == "在" ? 4 : 1.5
+            guard let result = preferred(i, other, aligned: short),
+                  lead(old, new, after: before) >= margin,
+                  lead(old, new, after: before, code: units[i...].joined()) >= margin else { continue }
+            return result
+        }
+        // Only complete a unique term at the end. A prefix may end in a conjunction, e.g. 申请但…
+        for size in [3, 4] where n >= size + 2 {
+            let i = n - size
+            guard frequent(i) else { continue }
+            let code = units[i...].joined(), original = String(chars[i...])
+            guard let terms = try? lexicon.systemTerms(for: code), terms.count == 1,
+                  let term = terms.first, term.count == size, term.hasPrefix(original.prefix(2)),
+                  !word.dropLast(size).contains(original.prefix(2)),
+                  let result = preferred(i, term) else { continue }
+            let left = context + String(chars[..<i])
+            guard lead(original, term, after: left) >= 3.5,
+                  lead(original, term, after: left, code: code) >= 2.25 else { continue }
+            return result
+        }
+        // A frequent word alone is weak evidence. Measure how much the preceding
+        // text improves its score over the same pair shown without context.
+        guard n >= 6 else { return nil }
+        for i in 2..<(n - 1) {
+            let code = units[i..<(i + 2)].joined()
+            guard let best = Self.typoCorrection.frequentWord(for: code, minimum: 8_000), best.count == 2 else { continue }
+            let original = String(chars[i..<(i + 2)])
+            guard best != original || (n - i <= 3 && frequent(i - 2)), !frequent(i - 1),
+                  !frequent(i + 1) || frequent(i + 2, minimum: 40_000),
+                  let terms = try? lexicon.systemTerms(for: code), terms.contains(original) else { continue }
+            let alt: String
+            if best == original {
+                guard let next = terms.first(where: { $0 != original }), next.count == 2,
+                      next.first == original.first, model.tokenizer.encodeCandidate(next).count == 1 else { continue }
+                alt = next
+            } else { alt = best }
+            let aligned = best == original || frequent(i + 2, minimum: 40_000)
+            guard let result = preferred(i, alt, aligned: aligned) else { continue }
+            let left = context + String(chars[..<i])
+            let local = lead(original, alt, after: left)
+            guard local >= 3 else { continue }
+            let gain = local - lead(original, alt, after: "")
+            if gain >= 4, local >= (best == original ? 3.5 : 5),
+               lead(original, alt, after: left, code: code) >= 3 { return result }
+            if !aligned, i + 2 == n, original.last == alt.last, gain >= 1.5,
+               lead(word, result, after: context) >= 2.5, lead(word, result, after: context, code: spelling) >= 2.5 {
+                return result
+            }
+        }
+        return nil
+    }
+
+    /// A valid spelling can still contain a neighboring or repeated key. Score a local replacement,
+    /// keeping the original reading and the text on both sides of it fixed.
+    private func sentenceCorrection(_ input: String, first: String?, context: String,
+                                    following: String) -> PinyinTypoCorrection.Match? {
+        guard input.utf8.count >= 10, candidateSettings.neuralRerankEnabled, let model = menuReranker,
+              let first, first.count >= 5,
+              case .rime(let source, _, _) = displayed.first, source == session, menuRemainder(after: 0) == "",
+              Self.typoCorrection.frequency(of: input) == 0 else { return nil }
+        let table = Self.syllableTable
+        guard let units = table.index?.split(input, count: first.count) else { return nil }
+        var checked = false
+        // Only the last two syllables may follow a repair.
+        let doubled = zip(input.utf8, input.utf8.dropFirst()).contains { $0 == $1 && "aeiou".utf8.contains($0) }
+        for end in stride(from: units.count, through: max(5, units.count - 2), by: -1) {
+            for size in [3, 4] where end - size >= (end == units.count || doubled ? 2 : 4) {
+                let start = end - size
+                let raw = units[start..<end].joined()
+                guard let fix = Self.typoCorrection.match(raw, table: table), fix.wholeWord else { continue }
+                let repeated = fix.evidence == .repeatedVowel && fix.word.count + 1 == size
+                let sameLength = fix.spelling.utf8.count == raw.utf8.count && fix.word.count == size
+                guard repeated || (sameLength && (end == units.count || start >= 4)),
+                      let terms = try? lexicon?.systemTerms(for: raw), terms.count < 2 else { continue }
+                // A complete word may only change its last key and last character. Compare with
+                // that word even when Rime attached its last syllable to the following text.
+                if let term = terms.first, raw.dropLast() != fix.spelling.dropLast()
+                    || term.dropLast() != fix.word.dropLast() { continue }
+                if !checked {
+                    guard (try? lexicon?.isSystemSpelling(input, units: units)) == false else { return nil }
+                    checked = true
+                }
+                let before = String(first.prefix(start))
+                let original = String(first.dropFirst(start).prefix(size))
+                guard original != fix.word,
+                      correctionHints?.standardSyllables(for: original, typedCode: raw)?.elementsEqual(units[start..<end]) == true else { continue }
+                let prefix = units[..<start].joined()
+                let suffix = units[end...].joined()
+                let spelling = prefix + fix.spelling + suffix
+                if repeated {
+                    // The longest split can turn 我们更 (wo men geng) into wo meng eng and hide 更加 + 暗淡.
+                    let local = units[start..<end]
+                    guard terms.isEmpty, (try? lexicon?.systemTerms(for: prefix))?.isEmpty == false,
+                          let reading = correctionHints?.standardSyllables(for: first, typedCode: input),
+                          !zip(local, local.dropFirst()).contains(where: {
+                              $0.last == $1.first && Self.typoCorrection.frequency(of: $0 + $1) > 0
+                          }),
+                          (try? lexicon?.separatesWords(reading)) == false,
+                          size < 4 || (try? lexicon?.isSystemSpelling(raw, units: Array(local))) == false,
+                          winsWithoutSpelling(fix, word: fix.word, over: original, input: raw, context: context + before)
+                    else { continue }
+                    return .init(spelling: spelling, word: fix.word, leading: prefix.utf8.count,
+                                 trailing: suffix.utf8.count, confident: false, evidence: .context)
+                }
+                guard favorsReplacement(fix, over: terms.first ?? original, input: raw, context: context + before,
+                                         following: first.dropFirst(end) + following, model: model, sentence: true) else { continue }
+                return .init(spelling: spelling, word: before + fix.word + first.dropFirst(end),
+                             leading: 0, trailing: 0, confident: false, evidence: .context)
+            }
+        }
+        return nil
+    }
+
+    private func stronglyPrefersCorrection(_ fix: PinyinTypoCorrection.Match, over first: String?,
+                                           input: String, context: String, following: String) -> Bool {
         guard candidateSettings.neuralRerankEnabled, let model = menuReranker,
-              !context.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let first, first != word, first.count == word.count,
+              !following.isEmpty || !context.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let first, first != fix.word, first.count == fix.word.count,
               case .rime(let source, _, _) = displayed.first, source == session, menuRemainder(after: 0) == "",
               correctionHints?.standardSyllables(for: first, typedCode: input)?.joined() == input else { return false }
-        func lead(_ preceding: String) -> Float? {
-            guard let logits = model.score(context: preceding, spelling: input, syllables: Self.syllables,
-                                           candidates: [first, word]), logits.count == 2 else { return nil }
+        return favorsReplacement(fix, over: first, input: input, context: context, following: following, model: model)
+    }
+
+    /// Require both a large lead and a clear gain over the same pair without context.
+    private func favorsReplacement(_ fix: PinyinTypoCorrection.Match, over first: String, input: String, context: String,
+                                   following: String, model: NeuralReranker, sentence: Bool = false) -> Bool {
+        let word = fix.word
+        func lead(_ preceding: String, _ right: String = "", spelling: String = input) -> Float? {
+            guard let logits = model.score(context: preceding, spelling: spelling, syllables: Self.syllables,
+                                           candidates: [first + right, word + right]), logits.count == 2 else { return nil }
             return logits[1] - logits[0]
         }
-        guard let contextual = lead(context), contextual >= 4, let neutral = lead("") else { return false }
-        return contextual - neutral >= 3
+        let right = !following.isEmpty && (3...4).contains(word.count) && first.dropLast() == word.dropLast()
+            && input.dropLast() == fix.spelling.dropLast() ? Self.rightContext(following) : ""
+        let contextual = context.isEmpty ? 0 : (lead(context) ?? -.infinity)
+        let strong = contextual >= (sentence ? 5.5 : 4)
+        let canUseSuffix = right.count >= 3 && contextual >= 0 && Self.typoCorrection.frequency(of: fix.spelling) >= 10_000
+        guard strong || canUseSuffix, let neutral = lead("") else { return false }
+        let leftWins = strong && contextual - neutral >= (sentence ? 4 : 3)
+        guard right.count >= 2, let reading = readingSyllables(of: right)?.joined() else { return leftWins }
+        // Compare the same complete phrase with and without spelling. Never commit the suffix.
+        guard let support = lead("", right, spelling: input + reading), support >= 1 else { return false }
+        if leftWins { return true }
+        guard canUseSuffix, neutral >= 1, support >= 4, support - neutral >= 2.5,
+              (try? lexicon?.systemTerms(for: input)) == [first] else { return false }
+        return model.preferredHomophone(context: context, original: first, alternatives: [word],
+                                        following: right, correctingSpelling: true) == word
     }
 
     private func applyCorrectionHints(input: String, words: [String], range: Range<Int>, annotations: inout [String?]) {
@@ -1250,7 +1826,7 @@ final class PinyinEngine {
     }
     private static let englishPages = Mutex<[String: [EnglishRow]]>([:])
 
-    private func textCandidates(for input: String, limit: Int, prefix: [String]?) -> [String] {
+    private func textCandidates(for input: String, limit: Int, prefix: [String]?, exactEnglish: inout Bool) -> [String] {
         expandingMenu = prefix != nil
         defer { expandingMenu = false }
         let local = prefix.flatMap { extendMenu($0, input: input, limit: limit) }
@@ -1304,6 +1880,8 @@ final class PinyinEngine {
             var filtered = false
             readCandidates(englishSession, limit: slots) { word, index, suffix in
                 guard suffix == "" else { return false }
+                // An English name can be absent from the spell checker, or duplicate the pinned literal.
+                if !short, word.utf8.count == lower.utf8.count, word.lowercased() == lower { exactEnglish = true }
                 if append(word, index) { return true }
                 filtered = true
                 return false
@@ -1632,7 +2210,22 @@ final class PinyinEngine {
             return false
         }.count
         for tail in tails where !words.contains(tail.text) {
-            let at = min(words.count, tail.leads ? slot : slot + 1)
+            var at = min(words.count, tail.leads ? slot : slot + 1)
+            // Both endings must split into familiar words, e.g. 重启 + 服务 / 服务器.
+            if at == 0, decoder == nil, candidateSettings.fuzzyMask == 0,
+               tail.text != tail.word.text, (5...7).contains(tail.word.text.count),
+               let first = words.first, tail.text.count == first.count + 1, tail.text.hasPrefix(first),
+               case .rime = displayed.first, menuRemainder(after: 0) == "",
+               let units = correctionHints?.standardSyllables(for: first, typedCode: code), units.joined() == code,
+               let ending = correctionHints?.standardSyllables(for: tail.word.text, typedCode: tail.word.code),
+               ending.count == tail.word.text.count, ending.joined() == tail.word.code,
+               units.suffix(ending.count - 1).elementsEqual(ending.dropLast()),
+               Self.typoCorrection.frequentWord(for: ending.dropLast(3).joined()) == String(tail.word.text.dropLast(3)),
+               Self.typoCorrection.frequentWord(for: ending.suffix(3).joined(), minimum: 10_000) == String(tail.word.text.suffix(3)),
+               Self.typoCorrection.frequentWord(for: units.suffix(2).joined(), minimum: 10_000) == String(first.suffix(2)),
+               Self.typoCorrection.frequentWord(for: ending.suffix(2).joined()) != String(tail.word.text.suffix(2)) {
+                at = 1
+            }
             words.insert(tail.text, at: at)
             displayed.insert(.completion(tail.word), at: at)
             maxLocalCandidateLength = max(maxLocalCandidateLength, tail.text.count)
@@ -1884,7 +2477,7 @@ final class PinyinEngine {
 
     /// Query only the requested actions, in batches. Keep the iterator buffer
     /// separate in time: no accepted row is decoded during these lookups.
-    private func prefetchRemainders(_ indices: [Int], completeLimit: Int = .max) {
+    private func prefetchRemainders(_ indices: some RandomAccessCollection<Int>, completeLimit: Int = .max) {
         guard !indices.isEmpty else { return }
         withUnsafeTemporaryAllocation(of: AIRimePreviewRow.self, capacity: min(indices.count, 128)) { rows in
             var count = 0, needed = completeLimit
@@ -1972,19 +2565,26 @@ final class PinyinEngine {
         return (String(cString: selected), suffix)
     }
 
-    func select(_ index: Int, learningAfter context: String? = nil) -> String? {
+    func select(_ slot: Int, learningAfter context: String? = nil) -> String? {
+        let index: Int
+        let rest: String
         if let page = replay {
-            guard page.words.indices.contains(index), let covered = remainder(after: index) else { return nil }
+            guard page.words.indices.contains(slot), let covered = remainder(after: slot) else { return nil }
             let words = candidates(for: page.input, limit: initialCandidateLimit, context: page.context,
                                    following: page.following, deferHints: true)
-            guard words.indices.contains(index), words[index] == page.words[index],
-                  remainder(after: index) == covered else {
+            // Ranking can change between a backspace and selection. Match the displayed word and its coverage.
+            guard let live = words.firstIndex(of: page.words[slot]), remainder(after: live) == covered else {
                 displayed.removeAll()
                 endEdits()
                 return nil
             }
+            index = live
+            rest = covered
+        } else {
+            guard let suffix = remainder(after: slot) else { return nil }
+            index = slot
+            rest = suffix
         }
-        guard let rest = remainder(after: index) else { return nil }
         endEdits()
         Self.selectionGeneration.withLock { $0 &+= 1 }
         switch displayed[index] {
@@ -2084,20 +2684,26 @@ extension PinyinEngine {
         let ready = staging.appendingPathComponent(id + ".ready")
         let fm = FileManager.default
         let outputs = [id + ".schema.yaml", id + ".prism.bin"].map { staging.appendingPathComponent($0) }
-        if fm.fileExists(atPath: ready.path), outputs.allSatisfy({ fm.fileExists(atPath: $0.path) }) { return }
+        if let digest = try? Data(contentsOf: ready),
+           let config = try? Data(contentsOf: outputs[0]), let prism = try? Data(contentsOf: outputs[1]),
+           !config.isEmpty, !prism.isEmpty, digest == FuzzySchema.Pair.checksum(id, config, prism) { return }
         // Only remove this unfinished content-addressed combination. Other active sessions keep their files.
         for file in [ready] + outputs where fm.fileExists(atPath: file.path) { try fm.removeItem(at: file) }
-        let source = root.appendingPathComponent(id + ".schema.yaml")
-        try schema.definition.write(to: source, atomically: true, encoding: .utf8)
+        let digest: Data
         if let pair = schema.precompiled(in: resources) {
             // Keep the same locked, ready-last publication as a local deployment.
             try pair.config.write(to: outputs[0], options: .atomic)
             try pair.prism.write(to: outputs[1], options: .atomic)
+            digest = pair.digest
         } else {
+            let source = root.appendingPathComponent(id + ".schema.yaml")
+            try schema.definition.write(to: source, atomically: true, encoding: .utf8)
             guard rime_get_api().pointee.deploy_schema(source.path) != 0,
-                  outputs.allSatisfy({ fm.fileExists(atPath: $0.path) }) else { throw POSIXError(.EIO) }
+                  let config = try? Data(contentsOf: outputs[0]), let prism = try? Data(contentsOf: outputs[1]),
+                  !config.isEmpty, !prism.isEmpty else { throw POSIXError(.EIO) }
+            digest = FuzzySchema.Pair.checksum(id, config, prism)
         }
-        try Data().write(to: ready, options: .atomic)
+        try digest.write(to: ready, options: .atomic)
     }
 }
 

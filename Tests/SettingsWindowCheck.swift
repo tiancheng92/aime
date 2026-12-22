@@ -746,14 +746,17 @@ enum SettingsWindowCheck {
         let sample = menu.items[5], diagnostics = menu.items[6]
         precondition(sample.title == "开启性能采样" && diagnostics.title == "查看性能诊断…")
         precondition(!InputPerformance.enabled && InputPerformance.start() == nil)
+        let secureInput = IsSecureEventInputEnabled()
         _ = controller.perform(sample.action!, with: sample)
-        precondition(InputPerformance.enabled)
+        precondition(InputPerformance.enabled == !secureInput)
         let old = InputPerformance.start()
+        precondition((old == nil) == secureInput)
         InputPerformance.end(old, .key)
         _ = controller.perform(diagnostics.action!, with: diagnostics)
         let perf = app.windows.first { $0.title == "AIME 性能诊断" && $0.isVisible }!
         let summary = perf.contentView!.subviews.compactMap { $0 as? NSTextField }.first!
-        precondition(summary.stringValue.contains("IMK 同步处理   1 次") && !perf.isKeyWindow)
+        let expected = secureInput ? "安全输入期间暂停性能诊断" : "IMK 同步处理   1 次"
+        precondition(summary.stringValue.contains(expected) && !perf.isKeyWindow)
         var ring = InputPerformance.Samples()
         for i in 0...1000 { ring.add(i == 0 ? 100_000_000 : UInt64(i * 1000)) }
         let totals = ring.summary!

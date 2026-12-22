@@ -84,7 +84,25 @@ if [[ "${AIME_CANDIDATE_AUDIT:-0}" == 1 ]]; then
     check Performance/DomainSwitch -O "${conversion[@]}"
     check Performance/ResourceUsage -O Tests/CoreParity/PersonalCorpus.swift Sources/UsageStatistics.swift "${conversion[@]}"
 fi
-check PredictionWeightsCheck -O Sources/NeuralReranker.swift Sources/ZhiyiDecoder.swift Sources/OfflineInput.swift
+# Keep the SQLite reference in the temporary checks directory, outside the signed app.
+source Engine/lexicon-sources.conf
+base=".build/engine/wanxiang-base-$wanxiang_version.zip"
+echo "$wanxiang_base_sha256  $base" | shasum -a 256 -c --status || {
+    echo "核对预测词频所需的 $base 缺失或校验失败，请先运行完整构建。" >&2
+    exit 1
+}
+python3 -B - "$base" "$checks" <<'PYWORDS'
+from pathlib import Path
+import runpy, sys, zipfile
+
+table = Path(sys.argv[2]) / "jichu.dict.yaml"
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    runpy.run_path("scripts/prepare-wanxiang-dicts.py")["process_table"](archive, "jichu", table, set())
+PYWORDS
+python3 -B scripts/prepare-prediction-words.py "$checks/jichu.dict.yaml" "$checks/prediction-words.sqlite3"
+python3 -B scripts/prepare-prediction-words.py --pack "$checks"
+cmp "$checks/prediction-words.bin" "$resources/prediction-words.bin"
+resources="$checks" check PredictionWeightsCheck -O Sources/NeuralReranker.swift Sources/ZhiyiDecoder.swift Sources/OfflineInput.swift
 check ZhiyiDecoderCheck -O -D AIME_TOKENIZER_AUDIT -D AIME_NGRAM_AUDIT -D AIME_BEAM_AUDIT Tests/CoreParity/BeamCases.swift Tests/CoreParity/TokenizerCases.swift Tests/CoreParity/NGramCases.swift Sources/NeuralReranker.swift Sources/ZhiyiDecoder.swift Sources/OfflineInput.swift
 check CompiledLexiconsCheck -O Sources/FuzzySchema.swift "${conversion[@]}"
 check PinyinEngineCheck Sources/FuzzySchema.swift Sources/PinyinEngine.swift Sources/PinyinTypoCorrection.swift Sources/CoreBridge.swift Tests/CoreParity/TypoCases.swift Tests/CoreParity/SpellingCases.swift Tests/CoreParity/ShuangpinCases.swift Tests/CoreParity/HintCases.swift Tests/CoreParity/HintBatchCases.swift Tests/CoreParity/RerankCases.swift Sources/CandidateReranking.swift Sources/PinyinCorrectionHints.swift Sources/HintBridge.swift Sources/NeuralReranker.swift Sources/ZhiyiDecoder.swift Sources/InputExpansions.swift Sources/UsageStatistics.swift "${conversion[@]}"
@@ -111,7 +129,7 @@ AIME_FOCUS_HELPER="$checks/aime-focus" python3 -B Tests/TerminalFishCheck.py
 check UsageStatisticsCheck Tests/MockInputEnvironment.swift Sources/UsageStatistics.swift Sources/EnglishInputCounter.swift Sources/CompositionTarget.swift Sources/InputSourceSetup.swift Sources/Settings.swift
 check SettingsWindowCheck "${sources[@]}"
 check TrialCheck Tests/MockInputEnvironment.swift "${sources[@]}"
-check AIInteractionCheck Tests/MockInputEnvironment.swift "${sources[@]}"
+check AIInteractionCheck -D AIME_ISOLATED_TERMINAL Tests/MockInputEnvironment.swift "${sources[@]}"
 check DictationInteractionCheck Tests/MockInputEnvironment.swift "${sources[@]}"
 if [[ "${1:-}" == --host ]]; then
     check HostCheck -parse-as-library Sources/Settings.swift "${conversion[@]}"

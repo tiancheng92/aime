@@ -3,21 +3,23 @@ CC-CEDICT (mathematics through the arts)
 Original dictionary published by MDBG and maintained by the CC-CEDICT editors and contributors.
 CC-CEDICT incorporates CEDICT, Copyright (C) 1997, 1998 Paul Andrew Denisowski.
 Source: https://www.mdbg.net/chinese/dictionary?page=cc-cedict
-Pinned copy of the 2026-12-09 04:19 UTC export: https://github.com/rhcarvalho/cedict/blob/498894b81393c891764a4d0126249470b9ed0c2f/cedict_1_0_ts_utf-8_mdbg.txt
+Pinned copy of the 2026-12-21 04:22 UTC export: https://github.com/rhcarvalho/cedict/blob/8e032819d51ad0a84fb28d23ff323c15618c049b/cedict_1_0_ts_utf-8_mdbg.txt
+DomainLexicons/local.tsv also includes 欧姆定律, 焦耳定律 and 焦耳热 from the
+2026-12-22 09:02:27 UTC MDBG export (uncompressed SHA-256
+1eed01bf283a61a14efc91e3239953691e1b49686867e6c83dec044336563d98).
 License: CC BY-SA 4.0, https://creativecommons.org/licenses/by-sa/4.0/
 The extracted CC-CEDICT records and the collection in domain-lexicons.sqlite3
 are distributed under CC BY-SA 4.0. The constituent sources retain their original licenses.
 AIME selects entries by exact parenthesized field labels or by explicitly selected simplified headwords.
 It retains the simplified terms and Mandarin readings, removes tones, drops duplicate term/reading pairs,
-omits English definitions, and supplies a uniform weight. The complete selections are in DomainLexicons/cedict.tsv.
+omits English definitions, and supplies a uniform weight. The selectors are in DomainLexicons/cedict.tsv.
 See CC-BY-SA-4.0.txt for the license.
 
 万象词库（药品、化学、动植物物种）
 
 数据由 amzxyz 与万象词库贡献者维护。
-药品、化学 https://github.com/amzxyz/rime-wanxiang-data/tree/db006d283cd1486fd8a3e1403419d651cbb66fe1/dicts
-动植物物种 https://github.com/amzxyz/rime-wanxiang-data/tree/f3c179eb36b042ef78ea07386f36655fbc2a3bad/dicts
-授权说明 https://github.com/amzxyz/rime-wanxiang-data/blob/db006d283cd1486fd8a3e1403419d651cbb66fe1/LICENSE-SCOPE.md
+药品、化学、动植物物种 https://github.com/amzxyz/rime-wanxiang-data/tree/eeff2a4d101981c99def6cb5a569e89f020120b7/dicts
+授权说明 https://github.com/amzxyz/rime-wanxiang-data/blob/eeff2a4d101981c99def6cb5a569e89f020120b7/LICENSE-SCOPE.md
 词库按 CC BY 4.0 授权，见 CC-BY-4.0.txt 与 https://creativecommons.org/licenses/by/4.0/ 。
 AIME保留原词及注音，转换为无调全拼，过滤不支持的记录并去重，作为可选领域表提供。
 

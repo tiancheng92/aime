@@ -303,6 +303,7 @@ final class PinyinLexicon {
     private var mixedByPrefix = [UInt32: [MixedRow]]()
     private var habitWrites = 0
     private var cachedChoiceScores: (key: String, day: Int, revision: Int64, scores: [String: Double])?
+    private var cachedSlips: (day: Int, revision: Int64, patterns: Set<String>)?
 
     final class PersonalWordIndex {
         fileprivate let identity = UUID()
@@ -697,8 +698,10 @@ final class PinyinLexicon {
             }
         }
         if let domainDatabaseURL {
-            systemWords = Self.bundledDictionary(domainDatabaseURL.deletingLastPathComponent().appendingPathComponent("system-words.sqlite3"))
-            domainDB = Self.bundledDictionary(domainDatabaseURL)
+            // Only the shipped system index is immutable. Domain catalogs can change after a cache trim.
+            let system = domainDatabaseURL.deletingLastPathComponent().appendingPathComponent("system-words.sqlite3")
+            systemWords = Self.bundledDictionary(URL(fileURLWithPath: system.path).absoluteString + "?immutable=1")
+            domainDB = Self.bundledDictionary(domainDatabaseURL.path)
         }
         if let domainDB {
             do {
@@ -720,9 +723,9 @@ final class PinyinLexicon {
     }
     // Only packaged, read-only files are eligible. The limit is virtual
     // address space. SQLite falls back to its pager if mapping is unavailable.
-    private static func bundledDictionary(_ url: URL) -> OpaquePointer? {
+    private static func bundledDictionary(_ file: String) -> OpaquePointer? {
         var handle: OpaquePointer?
-        guard sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+        guard sqlite3_open_v2(file, &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else {
             sqlite3_close(handle)
             return nil
         }
@@ -1879,6 +1882,7 @@ final class PinyinLexicon {
         mixedByPrefix.removeAll()
         if critical {
             cachedChoiceScores = nil
+            cachedSlips = nil
             if let domainDB { sqlite3_db_release_memory(domainDB) }
             if let systemWords { sqlite3_db_release_memory(systemWords) }
         }
@@ -1945,6 +1949,86 @@ final class PinyinLexicon {
         return bucket.prefix(limit).map(\.word.text)
     }
 
+    func systemHomophones(for syllables: [String]) throws -> [String] {
+        guard let systemWords else { return [] }
+        var words: [String] = []
+        try run("SELECT term FROM system_words WHERE code=? AND (dictionaries & 2)!=0 LIMIT 8",
+                [syllables.joined()], on: systemWords) { row in
+            let word = String(cString: sqlite3_column_text(row, 0))
+            if AITextCandidate.syllables(of: word) == syllables { words.append(word) }
+        }
+        return words
+    }
+
+    /// Two hits already make a spelling ambiguous. A missing index cannot clear it for correction.
+    func systemTerms(for code: String) throws -> [String]? {
+        guard let systemWords else { return nil }
+        var terms = [String]()
+        try run("SELECT term FROM system_words WHERE code=? LIMIT 2", [code], on: systemWords) { row in
+            terms.append(String(cString: sqlite3_column_text(row, 0)))
+        }
+        return terms
+    }
+
+    func hasSystemPrefix(_ codes: [String]) throws -> Bool {
+        guard let systemWords else { return true }
+        let query = try prepare("SELECT 1 FROM system_words WHERE code>=?1 AND code<?1 || '{' LIMIT 1", on: systemWords)
+        defer { sqlite3_finalize(query) }
+        var found = false
+        for code in codes {
+            try run(query, [code]) { _ in found = true }
+            if found { return true }
+        }
+        return false
+    }
+
+    /// Both vowels can be intentional at a word boundary, e.g. 报答 + 澳门.
+    func separatesWords(_ units: [String]) throws -> Bool {
+        guard units.count >= 4 else { return false }
+        for i in 2...(units.count - 2) where units[i - 1].last == units[i].first {
+            let left = try (2...min(4, i)).contains {
+                try systemTerms(for: units[(i - $0)..<i].joined())?.isEmpty != true
+            }
+            if left, try (2...min(4, units.count - i)).contains(where: {
+                try systemTerms(for: units[i..<(i + $0)].joined())?.isEmpty != true
+            }) { return true }
+        }
+        return false
+    }
+
+    /// A homophone can split a longer name or idiom even when the full sentence is unknown.
+    func overlapsWord(_ range: Range<Int>, characters: [Character], units: [String]) throws -> Bool {
+        guard let systemWords, characters.count == units.count else { return true }
+        let query = try prepare("SELECT 1 FROM system_words WHERE code=? AND term=?", on: systemWords)
+        defer { sqlite3_finalize(query) }
+        var found = false
+        for start in 0..<range.upperBound {
+            let minimum = max(start + 2, start < range.lowerBound ? range.lowerBound + 1 : range.upperBound + 1)
+            guard minimum <= units.count else { continue }
+            for end in minimum...units.count {
+                try run(query, [units[start..<end].joined(), String(characters[start..<end])]) { _ in found = true }
+                if found { return true }
+            }
+        }
+        return false
+    }
+
+    /// Protect a dictionary prefix and two consecutive words, including less frequent names.
+    func isSystemSpelling(_ code: String, units: [String]) throws -> Bool {
+        guard let systemWords, units.count >= 4 else { return true }
+        if try hasSystemPrefix([code]) { return true }
+        var found = false
+        let pair = try prepare("""
+            SELECT 1 FROM system_words WHERE code=? AND EXISTS(SELECT 1 FROM system_words WHERE code=?) LIMIT 1
+            """, on: systemWords)
+        defer { sqlite3_finalize(pair) }
+        for i in 2...(units.count - 2) {
+            try run(pair, [units[..<i].joined(), units[i...].joined()]) { _ in found = true }
+            if found { return true }
+        }
+        return false
+    }
+
     static func fuzzyCanonical(_ code: String, mask: Int) -> String {
         guard mask != 0, !code.isEmpty else { return code }
         guard let result = SpellingBridge.canonical(code, mask: mask) else { return code }
@@ -1952,6 +2036,18 @@ final class PinyinLexicon {
         SpellingAudit.fuzzy()
         #endif
         return result
+    }
+
+    // Imported weights may start at one. A real selection, including a pending one, takes precedence.
+    func unselectedPersonalWord(for code: String) throws -> PinyinWord? {
+        let index = try personalWordIndex(lookup: code)
+        guard index.pins[code] == nil, let first = index.bucket(code)?.first, first.uses <= 1 else { return nil }
+        var eligible = false
+        try run("""
+            SELECT 1 FROM pinyin_words w LEFT JOIN pinyin_word_metadata m USING(code,term)
+            WHERE w.code=? AND w.term=? AND w.uses=? AND COALESCE(m.selections,0)=0
+            """, [code, first.word.text, String(first.uses)]) { _ in eligible = true }
+        return eligible ? first.word : nil
     }
 
     /// Returns exact matches first, then fuzzy matches (when fuzzyMask != 0) from personal lexicon.
@@ -2749,6 +2845,27 @@ extension PinyinLexicon {
         try choiceScores(key: "!" + input, day: day)[term] != nil
     }
 
+    /// Reuse confirmed whole words. Repeating one word alone must never train a general rule.
+    func learnedSlips(day: Int = Int(Date().timeIntervalSince1970 / 86400),
+                      classify: (String, String) -> String?) throws -> Set<String> {
+        let revision = try cacheVersions().context
+        if let cachedSlips, cachedSlips.day == day, cachedSlips.revision == revision { return cachedSlips.patterns }
+        var examples = [String: String](), patterns = Set<String>()
+        try run("""
+            SELECT term,uses,day,previous FROM pinyin_context_choices
+            WHERE previous GLOB '!*' AND uses>=2 ORDER BY day DESC,uses DESC LIMIT 64
+            """) { row in
+            guard Self.choiceScore(row, day: day) >= 1.5 else { return }
+            let word = String(cString: sqlite3_column_text(row, 0))
+            let input = String(String(cString: sqlite3_column_text(row, 3)).dropFirst())
+            guard let slip = classify(input, word) else { return }
+            if let other = examples[slip], other != word { patterns.insert(slip) }
+            examples[slip] = word
+        }
+        cachedSlips = (day, revision, patterns)
+        return patterns
+    }
+
     private func adjustChoice(key: String, term: String, day: Int, undo: Bool = false) throws {
         if let background {
             background.submit(epoch: try epoch(.personal), category: .personal, optimistic: nil) { store in
@@ -2793,14 +2910,18 @@ extension PinyinLexicon {
         return try choiceScores(key: key, day: day)
     }
 
+    private static func choiceScore(_ row: OpaquePointer, day: Int) -> Double {
+        let age = max(0, Double(day) - sqlite3_column_double(row, 2))
+        return sqlite3_column_double(row, 1) * exp2(-age / 30)
+    }
+
     private func choiceScores(key: String, day: Int) throws -> [String: Double] {
         let revision = try cacheVersions().context
         if let cached = cachedChoiceScores, cached.key == key, cached.day == day,
            cached.revision == revision { return cached.scores }
         var scores = [String: Double]()
         try run("SELECT term,uses,day FROM pinyin_context_choices WHERE previous=? AND uses>=2", [key]) { row in
-            let age = max(0, Double(day) - sqlite3_column_double(row, 2))
-            let score = sqlite3_column_double(row, 1) * exp2(-age / 30)
+            let score = Self.choiceScore(row, day: day)
             if score >= 1.5 { scores[String(cString: sqlite3_column_text(row, 0))] = score }
         }
         cachedChoiceScores = (key, day, revision, scores)

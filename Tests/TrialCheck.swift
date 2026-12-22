@@ -20,16 +20,24 @@ private final class MockSystemClient: NSObject, IMKTextInput {
     var selection = NSRange(location: 0, length: 0)
     var marked = NSRange(location: NSNotFound, length: 0)
     var requiresExactReadsWithoutLength = false
+    var reportsZeroLength = false
     var staleMarkedOrigin: Int?
+    var hidesMarkedRange = false
     var selectionDelay: Duration = .zero
     private var previousSelection: (range: NSRange, until: ContinuousClock.Instant)?
     /// A client may report a document offset and caret rectangle but refuse all substring reads.
     var reportsOffsetsWithScreenCaret = false
     var screenCaret: NSRect?
+    var rangeCaret = NSRect.zero
+    var lastRectRange: NSRange?
     // A synchronous IMK query can let the host deliver another key before the query returns.
     var onNextSelectionRead: (() -> Void)?
+    var onNextMarkedRead: (() -> Void)?
     var onNextLengthRead: (() -> Void)?
+    var onNextTextRead: (() -> Void)?
     var onNextPlacementRead: (() -> Void)?
+    var afterNextMark: (() -> Void)?
+    var ignoresEmptyMark = false
     var afterNextInsertion: (() -> Void)?
     var insertions = 0
     var selectionReads = 0
@@ -72,6 +80,7 @@ private final class MockSystemClient: NSObject, IMKTextInput {
     }
 
     func setMarkedText(_ string: Any!, selectionRange: NSRange, replacementRange: NSRange) {
+        if ignoresEmptyMark, (string as? NSAttributedString)?.length == 0 { return }
         previousSelection = nil
         let inserted = replace(string, range: replacementRange)
         if inserted.length == 0 {
@@ -82,6 +91,7 @@ private final class MockSystemClient: NSObject, IMKTextInput {
             let caret = min(max(0, selectionRange.location), inserted.length)
             selection = NSRange(location: inserted.location + caret, length: selectionRange.length)
         }
+        if let afterNextMark { self.afterNextMark = nil; afterNextMark() }
     }
 
     private var hidesOffsets: Bool { screenCaret != nil && !reportsOffsetsWithScreenCaret }
@@ -94,6 +104,8 @@ private final class MockSystemClient: NSObject, IMKTextInput {
     }
     func markedRange() -> NSRange {
         markedReads += 1
+        if let onNextMarkedRead { self.onNextMarkedRead = nil; onNextMarkedRead() }
+        if hidesMarkedRange { return NSRange(location: NSNotFound, length: 0) }
         if hidesOffsets, marked.length > 0, marked.location != NSNotFound {
             return NSRange(location: 0, length: marked.length)
         }
@@ -110,7 +122,7 @@ private final class MockSystemClient: NSObject, IMKTextInput {
     func length() -> Int {
         lengthReads += 1
         if let onNextLengthRead { self.onNextLengthRead = nil; onNextLengthRead() }
-        if requiresExactReadsWithoutLength || hidesOffsets { return 0 }
+        if requiresExactReadsWithoutLength || reportsZeroLength || hidesOffsets { return 0 }
         return (text as NSString).length
     }
     func characterIndex(for point: NSPoint, tracking mappingMode: IMKLocationToOffsetMappingMode, inMarkedRange: UnsafeMutablePointer<ObjCBool>!) -> Int { 0 }
@@ -129,6 +141,7 @@ private final class MockSystemClient: NSObject, IMKTextInput {
     func uniqueClientIdentifierString() -> String! { "mock-system-client" }
     func string(from range: NSRange, actualRange: NSRangePointer!) -> String! {
         contextReads.append(range)
+        if let onNextTextRead { self.onNextTextRead = nil; onNextTextRead() }
         if screenCaret != nil { return nil }
         if staleMarkedOrigin != nil, marked.location != NSNotFound { return nil }
         let visible = text as NSString
@@ -143,7 +156,10 @@ private final class MockSystemClient: NSObject, IMKTextInput {
         actualRange?.pointee = actual
         return visible.substring(with: actual)
     }
-    func firstRect(forCharacterRange aRange: NSRange, actualRange: NSRangePointer!) -> NSRect { .zero }
+    func firstRect(forCharacterRange aRange: NSRange, actualRange: NSRangePointer!) -> NSRect {
+        lastRectRange = aRange
+        return rangeCaret
+    }
 }
 
 @main
@@ -764,6 +780,11 @@ enum TrialCheck {
                          "新预测不能继承上一轮候选的裁剪范围，最右侧的词应立即可悬停")
             panel.dismiss()
             if !CandidateMotion.reduceMotion {
+                panel.show(words: ["明天", "开会"][...], at: caret, clientLevel: 0,
+                           target: .trial(editor), settings: settings, prediction: true) { _ in }
+                let opacity = (root.animation(forKey: "pop-opacity") as? CABasicAnimation)?.fromValue as? NSNumber
+                precondition((opacity?.doubleValue ?? 0) >= 0.85, "预测词首帧应与普通候选一样清晰")
+                panel.dismiss()
                 // Hold the second label at its old position while the first word grows under it.
                 refresh(["中", "中国", "种"])
                 RunLoop.main.run(until: Date().addingTimeInterval(0.22))
@@ -1875,8 +1896,22 @@ enum TrialCheck {
         precondition(invalid.selection(in: target).location == NSNotFound)
         client.reset("新")
         precondition(invalid.selection(in: target).location == 1, "无效选区不能遮蔽后续有效值")
+        let start = "前🧪".utf16.count
+        client.rangeCaret = NSRect(x: 250, y: 330, width: 1, height: 18)
+        precondition(target.placement(caret: 2, documentStart: start).0 == client.rangeCaret &&
+                     client.lastRectRange == NSRange(location: start + 2, length: 0))
+        client.lastRectRange = nil
+        client.screenCaret = NSRect(x: 100, y: 220, width: 1, height: 18)
+        precondition(target.placement(caret: 2, documentStart: start).0 == client.screenCaret && client.lastRectRange == nil)
+        client.screenCaret = nil
+        client.onNextPlacementRead = { CompositionTarget.KeyReads.invalidate() }
+        _ = target.placement(caret: 2, documentStart: start)
+        _ = target.placement(caret: 2, documentStart: NSNotFound - 1)
+        precondition(client.lastRectRange == nil, "切换输入框或位置溢出后不能沿用旧光标")
         mockSecureInput.withLock { $0 = true }
         defer { mockSecureInput.withLock { $0 = false } }
+        _ = target.placement(caret: 2, documentStart: start)
+        precondition(client.lastRectRange == nil)
         precondition(target.anchor(using: invalid) == nil, "安全输入不得复用此前的宿主数据")
     }
 
@@ -1885,7 +1920,12 @@ enum TrialCheck {
         let target = CompositionTarget.system(client)
         client.reset("")
         precondition(target.context(around: NSRange(location: 0, length: 0)) == ("", ""))
-        precondition(client.contextReads.count == 1, "明确空文档不应重复读取后文")
+        precondition(client.lengthReads == 0 && client.contextReads.count == 1, "明确空文档只需一次范围读取")
+        client.reset("开头📖", caret: 0)
+        precondition(target.context(around: client.selection) == ("", "开头📖") && client.lengthReads == 0)
+        client.requiresExactReadsWithoutLength = true
+        precondition(target.context(around: client.selection) == ("", "开头📖"), "拒绝越界的宿主也能在开头读取短后文")
+        client.requiresExactReadsWithoutLength = false
         client.contextReads.removeAll()
         let left = "🧪前", right = "后📖"
         let caret = NSRange(location: left.utf16.count, length: 0)
@@ -1893,13 +1933,44 @@ enum TrialCheck {
         precondition(target.context(around: caret) == (left, right))
         precondition(client.contextReads == [NSRange(location: 0, length: (left + right).utf16.count)])
         client.clampAtCaret = true
+        client.contextReads.removeAll()
         precondition(target.context(around: caret) == (left, right), "分段返回的宿主应能分别读取两侧上下文")
+        precondition(client.contextReads.count == 2, "已返回完整前文时，只需补读后文")
         client.clampAtCaret = false
         client.contextReads.removeAll()
         client.reset(left + "选择" + right)
         let selected = NSRange(location: caret.location, length: 2)
         precondition(target.context(around: selected) == (left, right))
         precondition(client.contextReads.allSatisfy { NSIntersectionRange($0, selected).length == 0 })
+        client.requiresExactReadsWithoutLength = true
+        for suffix in ["", "。", "📖", "后📖", "明天再见", "明天再见。", "明天再见📖",
+                       String(repeating: "字", count: 127), String(repeating: "字", count: 255)] {
+            client.reset(left + suffix, caret: caret.location)
+            client.contextReads.removeAll()
+            precondition(target.context(around: caret) == (left, suffix), "严格范围宿主的短后文读取错误")
+            precondition(client.contextReads.count <= 13)
+            if suffix.utf16.count <= 1 {
+                precondition(client.contextReads.count <= 4, "已确定后文不足两字，不应继续探测大范围")
+            }
+        }
+        client.requiresExactReadsWithoutLength = false
+        client.reset(left + right, caret: caret.location)
+        client.onNextTextRead = { mockSecureInput.withLock { $0 = true } }
+        precondition(target.anchor() == nil, "读取期间进入安全输入，不能保留正文或继续请求")
+        mockSecureInput.withLock { $0 = false }
+        client.onNextTextRead = {
+            CompositionTarget.KeyReads.invalidate()
+            client.reset("新输入框")
+        }
+        precondition(target.anchor() == nil, "重入后不能将旧位置与新输入框的文字拼成上下文")
+        client.reset("前ni")
+        client.contextReads.removeAll()
+        client.onNextTextRead = {
+            CompositionTarget.KeyReads.invalidate()
+            client.reset("新输入框")
+        }
+        precondition(target.anchor(composing: true, markedText: "ni", caret: 2) == nil
+                     && client.contextReads.count == 1, "核对行内拼音时切换焦点，应立即放弃旧位置")
         client.contextReads.removeAll()
         client.onNextLengthRead = { mockSecureInput.withLock { $0 = true } }
         defer { mockSecureInput.withLock { $0 = false } }
@@ -2002,6 +2073,30 @@ enum TrialCheck {
         if let source = try? target.actionSource(.sentence) {
             precondition(source.original == longSentence, "未找到句末时误把读取上限当成文末")
         }
+        client.requiresExactReadsWithoutLength = false
+        client.reportsZeroLength = true
+        client.reset(prefix + word)
+        let clamped = try target.actionSource(.sentence)
+        do {
+            try await target.replace(clamped, with: replacement)
+            preconditionFailure("长度为零且截短读取的宿主不能盲目按范围替换")
+        } catch {
+            precondition(client.text == prefix + word && client.insertions == writes)
+        }
+        client.selection = range
+        let live = try target.actionSource(.sentence)
+        client.afterNextInsertion = {
+            client.contextReads.removeAll()
+            mockSecureInput.withLock { $0 = true }
+        }
+        defer { mockSecureInput.withLock { $0 = false } }
+        do {
+            try await target.replace(live, with: replacement)
+            preconditionFailure("确认替换时进入安全输入，应停止读取")
+        } catch {
+            precondition(client.insertions == writes + 1 && client.contextReads.isEmpty,
+                         "校验或超时日志不得重读安全输入框")
+        }
         print("IMK 未提供文档长度时，段中和文末取句、单次替换及旧结果作废检查通过。")
     }
 
@@ -2015,6 +2110,9 @@ enum TrialCheck {
                                             aiSettings: ai, service: service)
         defer { composition.reset() }
         let first = MockSystemClient(), second = MockSystemClient()
+        let visible = NSApp.windows.filter { $0 is CandidateWindow && $0.isVisible }
+        composition.preparePanel()
+        precondition(NSApp.windows.allSatisfy { !($0 is CandidateWindow) || !$0.isVisible || visible.contains($0) })
         let input = "womenmingtianjian"
         // Keep the real decoder's answer distinct from the first ordinary candidate.
         try PinyinLexicon(url: db).upsertPersonalWord(code: input, term: "我门名田见", uses: 99)
@@ -2024,15 +2122,55 @@ enum TrialCheck {
                                        isARepeat: false, keyCode: UInt16(code))!
             return composition.handle(key, client: .system(client))
         }
-        func compose(_ spelling: String, initialCaret: Int = 0) {
+        func compose(_ spelling: String, initialCaret: Int = 0, in client: MockSystemClient = first) {
             composition.reset()
-            first.reset(caret: initialCaret)
-            let reads = first.selectionReads
+            client.reset(caret: initialCaret)
+            let reads = client.selectionReads
             for character in spelling {
-                precondition(send(first, letterKeys[Int(character.asciiValue! - 97)], String(character)))
+                precondition(send(client, letterKeys[Int(character.asciiValue! - 97)], String(character)))
             }
-            precondition(first.selectionReads == reads + 1, "快速拼写时仅首键读取一次初始选区")
-            precondition(first.text == spelling && first.marked.length == spelling.utf16.count)
+            precondition(client.selectionReads - reads == (TemporaryPrivacyMode.enabled ? 0 : 1),
+                         "快速拼写时仅首键读取一次选区，临时隐私模式不读取选区")
+            precondition(client.text == spelling && client.marked.length == spelling.utf16.count)
+        }
+        do {
+            let client = MockSystemClient(), store = try PinyinLexicon(url: db)
+            defer { TemporaryPrivacyMode.enabled = false; composition.reset() }
+            let pageSize = try store.candidatePageSize()
+            try store.setCandidatePageSize(1)
+            compose("n", in: client)
+            let panel = NSApp.windows.compactMap { $0 as? CandidateWindow }.first(where: \.isPresenting)
+            let stack = panel?.contentView?.subviews.first as? NSStackView
+            let row = stack?.arrangedSubviews.first as? NSStackView
+            precondition(row?.arrangedSubviews.count == 1 &&
+                         (row?.arrangedSubviews.first as? NSButton)?.toolTip == composition.words.first,
+                         "预备后缩小页数不能留下多余按钮")
+            precondition(send(client, kVK_Escape, "\u{1b}") && client.text.isEmpty)
+            try store.setCandidatePageSize(pageSize)
+            for (keys, term) in [("fuwuuqi", "服务器"), ("shujuuku", "数据库")] {
+                compose(keys, in: client)
+                precondition(send(client, kVK_Space, " ") && client.text == term)
+                TemporaryPrivacyMode.enabled = true
+                compose(keys, in: client)
+                precondition(send(client, kVK_ANSI_1, "1") && client.text == term)
+                TemporaryPrivacyMode.enabled = false
+            }
+            PinyinLexicon.waitForBackgroundWork()
+            let implicit = try store.contextChoiceCount()
+            precondition(implicit == 0, "默认上屏和临时隐私模式不能训练错拼")
+            for keys in ["fuwuuqi", "shujuuku"] {
+                for _ in 0..<2 {
+                    compose(keys, in: client)
+                    precondition(send(client, kVK_ANSI_1, "1"))
+                }
+            }
+            PinyinLexicon.waitForBackgroundWork()
+            compose("duujue", in: client)
+            precondition(send(client, kVK_Space, " ") && client.text == "杜绝")
+            let removed = try store.clearContextChoices()
+            compose("duujue", in: client)
+            precondition(removed == 2 && composition.words.first != "杜绝")
+            precondition(send(client, kVK_Escape, "\u{1b}") && client.text.isEmpty)
         }
         do {
             let medical = DomainOverrides(app: ["finance"], site: ["medical"])
@@ -2114,6 +2252,37 @@ enum TrialCheck {
             let deadline = Date().addingTimeInterval(timeout)
             while !ready() && Date() < deadline { try await Task.sleep(for: .milliseconds(12)) }
             precondition(ready(), message)
+        }
+        do {
+            defer { TemporaryPrivacyMode.enabled = false; composition.reset() }
+            try await waitFor("本机前文重排未就绪", timeout: 12) {
+                engine.candidates(for: "fuwuqu", limit: 18, context: "请重启").first == "服务器"
+            }
+            for (keys, after, privacy, expected) in [
+                ("fuwuqu", "需要重启", false, "服务器"), ("fuwuqu", "停车场", false, "服务区"),
+                ("fuwuqu", "需要重启", true, "服务区"), ("banebn", "", false, "版本"),
+                ("wuxianwaangluole", "", false, "无线网络了"), ("lianjieshujjuku", "", false, "连接数据库"),
+                ("dengwodaolezaidiancai", "", false, "等我到了再点菜"),
+                ("jiujingshidiyigebanbenhao", "", false, "究竟是第一个版本好")
+            ] {
+                let client = MockSystemClient()
+                composition.reset()
+                TemporaryPrivacyMode.enabled = privacy
+                client.reset(after, caret: 0)
+                for key in keys {
+                    precondition(send(client, letterKeys[Int(key.asciiValue! - 97)], String(key)))
+                }
+                precondition(client.text == keys + after && composition.words.first == expected,
+                             "纠错首选或隐私隔离错误：\(keys) → \(composition.words)")
+                precondition(send(client, kVK_Space, " ") && client.text == expected + after &&
+                             client.selection.location == expected.utf16.count && client.insertions == 1)
+                if privacy { precondition(client.contextReads.isEmpty) }
+            }
+            let longKeys = "fuijndetingchechangzhishengxiazuihoulianggecheweile"
+            let client = MockSystemClient()
+            compose(longKeys, in: client)
+            precondition(composition.words.first == "附近的停车场只剩下最后两个车位了")
+            precondition(send(client, kVK_Return, "\r") && client.text == longKeys && client.insertions == 1)
         }
         func showSentence(coldStart: Bool = false) async throws {
             compose(input)
@@ -2243,6 +2412,163 @@ enum TrialCheck {
                          "展开候选后应保留 \(spelling) 的选中项和完整转换范围，实际为 \(first.text)")
         }
 
+        do {
+            composition.reset()
+            first.reset("前🧪")
+            let markedReads = first.markedReads
+            precondition(send(first, kVK_ANSI_N, "n") && first.markedReads == markedReads &&
+                         first.lastRectRange == NSRange(location: 4, length: 0),
+                         "首键不应读取尚未写入的标记，备用定位要使用文档中的 UTF-16 光标")
+            composition.reset()
+            first.reset()
+            first.onNextSelectionRead = { precondition(send(first, kVK_ANSI_I, "i")) }
+            precondition(send(first, kVK_ANSI_N, "n") && first.text == "ni", "首键查询重入时拼音顺序不能颠倒")
+            composition.reset()
+            first.reset()
+            second.reset()
+            first.onNextSelectionRead = { precondition(send(second, kVK_ANSI_I, "i")) }
+            precondition(send(first, kVK_ANSI_N, "n") && first.text.isEmpty && second.text == "i",
+                         "首键查询时切换客户端，旧拼音不能进入新输入框")
+            compose("n")
+            second.reset("别处")
+            precondition(send(second, kVK_ANSI_I, "i") && second.text == "别处i",
+                         "没有异步建议的短拼音也不能带到另一个输入框")
+            for (key, text) in [(kVK_Escape, "\u{1b}"), (kVK_Delete, "\u{7f}")] {
+                compose("n")
+                let writes = first.insertions
+                first.afterNextMark = { precondition(send(first, kVK_ANSI_I, "i")) }
+                precondition(send(first, key, text) && first.text == "i" && first.marked.length == 1
+                             && first.insertions == writes, "清空旧拼音的回调不能抹掉下一键")
+            }
+            compose("n")
+            first.afterNextMark = {
+                second.reset()
+                precondition(send(second, kVK_ANSI_H, "h"))
+                first.onNextPlacementRead = { preconditionFailure("旧客户端不得再定位新候选") }
+            }
+            precondition(send(first, kVK_ANSI_I, "i") && first.text == "ni" && second.text == "h")
+            first.onNextPlacementRead = nil
+            for commit in [false, true] {
+                compose("ni")
+                first.reset("保留原文")
+                first.selection = NSRange(location: 0, length: 2)
+                let writes = first.insertions
+                composition.end(client: .system(first), commit: commit)
+                precondition(first.text == "保留原文" && first.insertions == writes && composition.words.isEmpty,
+                             "宿主已撤掉拼音并选中正文，迟到的结束通知不能替换新选区")
+            }
+            for (key, value) in [(kVK_Escape, "\u{1b}"), (kVK_Delete, "\u{7f}"), (kVK_Space, " "),
+                                 (kVK_Return, "\r"), (kVK_ANSI_1, "1"), (kVK_ANSI_Comma, ",")] {
+                compose("n")
+                first.reset("保留原文")
+                first.selection = NSRange(location: 0, length: 2)
+                let writes = first.insertions
+                precondition(send(first, key, value) && first.text == "保留原文" && first.insertions == writes
+                             && first.selection.length == 2 && composition.words.isEmpty,
+                             "宿主在按键 \(key) 前撤掉拼音后，新选区必须保留")
+                compose("n")
+                first.reset("保留原文", caret: 3)
+                precondition(send(first, key, value) && first.text == "保留原文" && first.insertions == writes
+                             && first.selection.location == 3 && composition.words.isEmpty,
+                             "标记消失后不能把旧候选插到新光标")
+                compose("n")
+                first.reset("保留原文")
+                first.selection = NSRange(location: 0, length: 2)
+                first.marked = NSRange(location: 0, length: NSNotFound)
+                precondition(send(first, key, value) && first.text == "保留原文" && first.insertions == writes,
+                             "无效的标记长度不能绕过新选区检查")
+            }
+            first.hidesMarkedRange = true
+            for (key, value, result) in [(kVK_Escape, "\u{1b}", ""), (kVK_Delete, "\u{7f}", ""), (kVK_Space, " ", "你")] {
+                compose("n")
+                precondition(send(first, key, value) && first.text == result, "标记不可见时应核对行内拼音")
+                compose("n")
+                first.reset("保留", caret: 1)
+                precondition(send(first, key, value) && first.text == "保留", "仅光标位置相同不能证明拼音仍在")
+            }
+            first.hidesMarkedRange = false
+            for (key, value, result) in [(kVK_Escape, "\u{1b}", "选中正文"), (kVK_Space, " ", "你正文")] {
+                composition.reset()
+                first.reset("选中正文")
+                first.selection = NSRange(location: 0, length: 2)
+                precondition(send(first, kVK_ANSI_N, "n"))
+                first.reset("选中正文")
+                first.selection = NSRange(location: 0, length: 2)
+                precondition(send(first, key, value) && first.text == result, "文档外组字只能在确认时替换原选区")
+            }
+            compose("mingtian")
+            first.onNextMarkedRead = { precondition(send(first, kVK_ANSI_N, "n")) }
+            first.afterNextInsertion = { precondition(send(first, kVK_ANSI_I, "i")) }
+            precondition(send(first, kVK_Space, " ") && first.text == "明天ni" && first.marked.length == 2,
+                         "核对标记和写入期间连续到达的字母必须按顺序进入下一串拼音")
+            compose("mingtian")
+            second.reset("别处")
+            first.onNextMarkedRead = { precondition(send(first, kVK_ANSI_N, "n")) }
+            first.afterNextInsertion = { precondition(send(second, kVK_ANSI_I, "i")) }
+            precondition(send(first, kVK_Space, " ") && first.text == "明天" && second.text == "别处i",
+                         "写入时切换输入框，不能在新位置继续处理旧输入框的按键")
+            compose("ni")
+            first.ignoresEmptyMark = true
+            precondition(send(first, kVK_Escape, "\u{1b}") && first.text.isEmpty && first.marked.length == 0,
+                         "忽略空标记的宿主仍要能取消组字")
+            first.ignoresEmptyMark = false
+            first.reset("正文")
+            precondition(send(first, kVK_ANSI_N, "n"))
+            first.afterNextMark = { first.selection = NSRange(location: 0, length: 2) }
+            precondition(send(first, kVK_Escape, "\u{1b}") && first.text == "正文",
+                         "清空标记后宿主选中的正文必须保留")
+            compose("mingtian", initialCaret: 2)
+            first.onNextSelectionRead = { precondition(send(first, kVK_ANSI_N, "n")) }
+            precondition(send(first, kVK_Space, " ") && first.text == "明天n" && first.marked.length == 1,
+                         "核对旧光标期间，下一键不能混入已经确认的拼音")
+            composition.reset()
+            first.reset()
+            first.selection.location = NSNotFound
+            let unreadable = (first.selectionReads, first.markedReads)
+            precondition(send(first, kVK_ANSI_N, "n") && first.text == "n"
+                         && first.selectionReads == unreadable.0 + 1 && first.markedReads == unreadable.1,
+                         "宿主不提供选区时，首键应直接组字")
+            compose("w")
+            let top = composition.words[0]
+            for (key, text, suffix) in [(kVK_Space, " ", ""), (kVK_ANSI_1, "1", ""), (kVK_ANSI_Comma, ",", "，")] {
+                composition.reset()
+                first.reset()
+                first.onNextSelectionRead = { precondition(send(first, key, text)) }
+                precondition(send(first, kVK_ANSI_W, "w") && first.text == top + suffix,
+                             "首键还在读取选区时，紧随的 \(text) 也应使用该键对应的候选")
+            }
+            compose("mingtian")
+            let reads = first.selectionReads
+            first.afterNextInsertion = { precondition(send(first, kVK_ANSI_N, "n")) }
+            precondition(send(first, kVK_Space, " ") && first.text == "明天n" && first.marked.length == 1)
+            precondition(first.selectionReads == reads + 1, "已知起点时上屏不应在下一键前再次查询选区")
+            composition.reset()
+            first.reset()
+            first.onNextSelectionRead = {
+                composition.reset()
+                second.reset()
+                precondition(send(second, kVK_ANSI_N, "n"))
+            }
+            precondition(send(first, kVK_ANSI_Quote, "\"", .shift) && first.text.isEmpty
+                         && second.text == "n" && !composition.words.isEmpty, "旧引号查询不能提交新输入框的候选")
+            composition.reset()
+        }
+
+        do {
+            let other = try PinyinLexicon(url: db)
+            let code = "nihaoshijie", term = "拟好视界"
+            for (key, text) in [(kVK_Space, " "), (kVK_ANSI_LeftBracket, "["), (kVK_ANSI_Comma, ",")] {
+                try other.upsertPersonalWord(code: code, term: term, uses: 99)
+                compose(code + "n")
+                precondition(send(first, kVK_Delete, "\u{7f}") && composition.words.first == term)
+                try other.deletePersonalWord(code: code, term: term)
+                let writes = first.insertions
+                precondition(send(first, key, text) && first.text == code && first.insertions == writes
+                             && !composition.words.contains(term), "候选失效时应刷新并保留拼音，按键 \(text)")
+            }
+            composition.reset()
+        }
+
         func commitWord(initialCaret: Int = 0) {
             compose("mingtian", initialCaret: initialCaret)
             precondition(send(first, kVK_Space, " ") && first.text == "明天" && first.marked.length == 0)
@@ -2285,7 +2611,14 @@ enum TrialCheck {
             try await waitFor("模型应追加预测，不能改变个人词编号") {
                 composition.words.count > 1 && composition.words.first == "开会"
             }
+            let readsBeforeSpace = first.selectionReads
             precondition(!send(first, kVK_Space, " ") && panelViews().isEmpty, "空格应交给宿主")
+            precondition(first.selectionReads == readsBeforeSpace, "透传空格无需重新读取预测上下文")
+            try await showPrediction()
+            let readsBeforeLetter = first.selectionReads
+            precondition(send(first, kVK_ANSI_N, "n") && first.text == "明天n")
+            precondition(first.selectionReads == readsBeforeLetter + 1, "下一串的首键只应读取一次选区")
+            composition.reset()
             try store.deletePersonalWord(code: "mingtiankaihui", term: "明天开会")
             _ = try store.clearPredictionHabits()
         }

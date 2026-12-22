@@ -68,7 +68,8 @@ def once(exe, root, home, scheme, mask, mode, log, reused=False):
     assert (staging / (schema_id + ".schema.yaml")).stat().st_size > 0
     assert (staging / (schema_id + ".prism.bin")).stat().st_size > 0
     legacy = (root / "Fuzzy" / (schema_id + ".plist")).is_file()
-    assert record["packaged"] == (legacy or record["direct"]), log
+    block = root / "Fuzzy" / f"wanxiang-{scheme}-{(mask - 1) // 32}.lzfse"
+    assert record["packaged"] == (legacy or record["direct"] or block.is_file()), log
     log.with_suffix(".json").write_text(json.dumps(record, ensure_ascii=False))
     return record
 
@@ -86,7 +87,15 @@ def compare(scheme, mask, mode, rounds):
                     log = run / f"{label}-{i}-{name}-{cache}"
                     data = once(exe, root, Path(folder), scheme, mask, mode, log, cache == "disk")
                     if name == "new":
-                        assert data["direct"], log
+                        assert data["packaged"], log
+                        if bin(mask).count("1") <= 2 or mask == 2047:
+                            assert data["direct"], log
+                        elif mode == "verify" and mask == 7 and not data["direct"]:
+                            cached = Path(folder) / "Rime/build" / (data["schema_id"] + ".schema.yaml")
+                            with cached.open("ab") as stream:
+                                stream.write(b"\n# stale cache\n")
+                            repaired = once(exe, root, Path(folder), scheme, mask, mode, run / (label + "-repair"), True)
+                            assert repaired["packaged"] and repaired["checks"] == data["checks"], log
                     if cold:
                         assert data["ready_ns"] == cold["ready_ns"], log
                     else:
@@ -115,5 +124,5 @@ if args.verify:
         for bits in [1 << i for i in range(11)] + [2047, 264, 7, 33, 63, 96, 1025, 2046]:
             compare(layout, bits, "verify", 1)
 else:
-    for bits, mode in [(256, "prepare"), (264, "prepare"), (256, "first"), (264, "first")]:
+    for bits, mode in [(256, "prepare"), (264, "prepare"), (7, "prepare"), (256, "first"), (264, "first"), (7, "first")]:
         compare("quanpin", bits, mode, args.rounds)

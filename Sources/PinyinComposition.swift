@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import CoreText
 import OSLog
 
 /// Shared by all IMK clients in this process. Never persisted.
@@ -75,12 +76,24 @@ final class PinyinComposition {
     // A spare has never had a client or text. Never recycle a used window
     // across clients or pay the AppKit initialization cost per inactive field.
     private static var spare: CandidateWindow?
+    // Let Core Text resolve the Chinese fallback once while AppKit creates the first panel.
+    private static let warmTextLayout: Void = DispatchQueue.global(qos: .userInitiated).async {
+        guard let font = CTFontCreateUIFontForLanguage(.system, 15, nil) else { return }
+        let text = NSAttributedString(string: "中", attributes: [.font: font])
+        _ = CTLineCreateWithAttributedString(text)
+    }
+
     func preparePanel() {
         guard panel == nil, Self.spare == nil, !english, !isPrivate else { return }
-        Self.spare = CandidateWindow()
+        _ = Self.warmTextLayout
+        // Create the hidden backing window here so ordering the first page doesn't block on it.
+        let spare = CandidateWindow(deferCreation: false)
+        spare.prepareForTyping(pageSize: engine.candidateSettings.pageSize)
+        Self.spare = spare
     }
 
     private func takePanel() -> CandidateWindow {
+        _ = Self.warmTextLayout
         defer { Self.spare = nil }
         return Self.spare ?? CandidateWindow()
     }
@@ -150,6 +163,8 @@ final class PinyinComposition {
     /// The last text this composition inserted and where it ended, to learn which word the user writes next.
     private var lastCommit: (text: String, end: Int, target: CompositionTarget)?
     private var anchor: InputAnchor?
+    private var startingClient: CompositionTarget?
+    private var checkingFinish: (target: CompositionTarget, letters: [NSEvent])?
     private var initialContext: (target: CompositionTarget, anchor: InputAnchor)?
     /// The client's window level, asked once per composition instead of on every keystroke.
     private var clientLevel: (target: CompositionTarget, level: Int)?
@@ -157,14 +172,16 @@ final class PinyinComposition {
     private let actionMenu: EditorActionMenu
     private let statistics: UsageStatistics?
     private let englishCounter = EnglishInputCounter()
-    private var compositionOrigin: Int?
+    private var initialSelection: NSRange?
+    private var lastInline: (text: String, caret: Int)?
     private enum DictationState {
         case listening(hint: String?, partialLength: Int = 0), waitingForResult, finalBeforeRelease(String, hint: String)
+        case polishing(String)
 
         var style: CandidateDetailStyle {
             switch self {
             case .listening(let hint, let length): return .dictation(hint: hint, partialLength: length)
-            case .waitingForResult: return .dictation(hint: nil)
+            case .waitingForResult, .polishing: return .dictation(hint: nil)
             case .finalBeforeRelease(_, let hint): return .dictation(hint: hint)
             }
         }
@@ -280,7 +297,8 @@ final class PinyinComposition {
         actionMenu.forgetEdits()
         englishCounter.cancel()
         initialContext = nil
-        compositionOrigin = nil
+        initialSelection = nil
+        lastInline = nil
         localSentences = LocalSentenceSchedule()
         candidateUndo = nil
         reopenable = nil
@@ -337,6 +355,12 @@ final class PinyinComposition {
             }
         }
         guard event.type == .keyDown else { return false }
+        // IMK can deliver the next spelling while the previous one is checking its selection.
+        if checkingFinish?.target.isSameClient(as: target) == true, !english,
+           event.modifierFlags.intersection([.command, .control, .option]).isEmpty, isLetter(event.characters ?? "") {
+            checkingFinish?.letters.append(event)
+            return true
+        }
         if acceptedFollowup != nil {
             if event.keyCode == kVK_ANSI_Z && event.modifierFlags.contains(.command) {
                 Task { @MainActor [weak self] in
@@ -359,7 +383,8 @@ final class PinyinComposition {
             ? CompositionTarget.KeyReads(target) : nil)
         if terminalMenuActive { englishCounter.cancel() }
         else { englishCounter.finish(using: reads) }
-        if let activeTarget, !target.allowsAssistance || !activeTarget.isSameClient(as: target) {
+        if let owner = activeTarget ?? candidateTarget,
+           !owner.isSameClient(as: target) || (activeTarget != nil && !target.allowsAssistance) {
             reset()
         }
         // A second key can arrive before the queued IMK cleanup runs.
@@ -369,6 +394,15 @@ final class PinyinComposition {
         let modifiers = event.modifierFlags.intersection([.control, .command, .option, .shift])
         let noModifiers = modifiers.isEmpty
         let plainOrShift = noModifiers || modifiers == .shift
+        if let startingClient {
+            self.startingClient = nil
+            if !startingClient.isSameClient(as: target) {
+                reset()
+            } else if !plainOrShift || !isLetter(text) {
+                // An immediate selection key needs the first menu before the context query returns.
+                update(target)
+            }
+        }
         if predicting, handlePrediction(event, plain: noModifiers, in: target) { return true }
         if spelling.isEmpty, !isLetter(text) || !plainOrShift {
             recentWords.removeAll()
@@ -473,22 +507,29 @@ final class PinyinComposition {
             if aiRound { clearAssistance(); show(target) }
             return false
         }
-        if isLetter(text) || (text == "'" && !spelling.isEmpty) || (text == ";" && engine.scheme.usesSemicolon && caret > 0) {
-            if spelling.isEmpty {
-                // anchor() checks focus and secure input before reading the selection.
-                // Only the selection-only path needs its own permission check.
-                if let start = initialAnchor(target, using: reads) {
-                    initialContext = (target, start)
-                    compositionOrigin = start.selection.location
+        let firstKey = spelling.isEmpty
+        if isLetter(text) || (text == "'" && !firstKey) || (text == ";" && engine.scheme.usesSemicolon && caret > 0),
+           preedit.insert(text) {
+            if firstKey {
+                // Record the key before asking IMK for context. The host may send the next key synchronously.
+                let ticket = presentation
+                startingClient = target
+                defer { startingClient = nil }
+                if needsInitialAnchor {
+                    let start = initialAnchor(target, using: reads)
+                    guard ticket == presentation else { return true }
+                    if let start {
+                        initialContext = (target, start)
+                        initialSelection = start.selection
+                    }
                 } else if !isPrivate, target.allowsAssistance {
-                    compositionOrigin = (reads?.selection(in: target) ?? target.selection).location
+                    let selection = reads?.selection(in: target) ?? target.selection
+                    guard ticket == presentation else { return true }
+                    if selection.location != NSNotFound { initialSelection = selection }
                 }
             }
-            // A semicolon is punctuation unless it completes a shuangpin pair.
-            if preedit.insert(text) {
-                update(target)
-                return true
-            }
+            update(target)
+            return true
         }
         if !spelling.isEmpty {
             if noModifiers, !inVMode, (text == "[" || text == "]"), !words.isEmpty {
@@ -499,14 +540,13 @@ final class PinyinComposition {
                    words[index].unicodeScalars.contains(where: \.properties.isIdeographic) {
                     let word = words[index]
                     let chosen = String(text == "[" ? word.first! : word.last!)
-                    if let rest = select(index, in: target) {
-                        if preedit.choose(chosen, remainder: rest) == .commit {
-                            finish(converted + chosen, target, learning: nil)
-                        } else {
-                            update(target)
-                        }
-                        return true
+                    guard let rest = select(index, in: target) else { return true }
+                    if preedit.choose(chosen, remainder: rest) == .commit {
+                        finish(converted + chosen, target, learning: nil)
+                    } else {
+                        update(target)
                     }
+                    return true
                 }
             }
             switch event.keyCode {
@@ -519,6 +559,7 @@ final class PinyinComposition {
             default: break
             }
         }
+        let shown = presentation
         let matchedSymbol: String? = {
             if text == "\"" || text == "'" {
                 let inline = converted + spelling
@@ -529,13 +570,15 @@ final class PinyinComposition {
             return PinyinEngine.punctuation(for: text, preceding: nil) ?? (text == "{" || text == "}" ? text : nil)
         }()
         if let symbol = matchedSymbol {
-            _ = refreshCandidatesIfChanged(target)
+            guard presentation == shown else { return true }
+            if refreshCandidatesIfChanged(target) { return true }
             var prefix = spelling
             var confirmed: String?
             let index = page + selectedSlot
             let learn = !engine.isNonLearning(at: index)
-            if words.indices.contains(index), let suffix = select(index, in: target),
-               let remainder = preedit.remainderForPunctuation(suffix) {
+            if words.indices.contains(index) {
+                guard let suffix = select(index, in: target),
+                      let remainder = preedit.remainderForPunctuation(suffix) else { return true }
                 prefix = words[index] + remainder
                 if learn && remainder.isEmpty { confirmed = converted + words[index] }
             }
@@ -552,16 +595,20 @@ final class PinyinComposition {
     }
 
     /// Some IMK clients expose the insertion point only before the first marked text.
-    private func initialAnchor(_ target: CompositionTarget, using reads: CompositionTarget.KeyReads? = nil) -> InputAnchor? {
-        guard !isPrivate else { return nil }
+    private var needsInitialAnchor: Bool {
+        guard !isPrivate else { return false }
         let needsAI = (try? aiSettings.configuration()).map {
             $0.sentenceMode.allowsLocal || ($0.sentenceMode.allowsCloud && $0.isConfigured && ($0.manualEnabled || $0.automaticEnabled))
         } ?? false
-        guard needsAI || (engine.currentSettings?.neuralRerankEnabled ?? engine.candidateSettings.neuralRerankEnabled)
-                || canReopenCommit else { return nil }
+        return needsAI || (engine.currentSettings?.neuralRerankEnabled ?? engine.candidateSettings.neuralRerankEnabled)
+            || canReopenCommit
+    }
+
+    private func initialAnchor(_ target: CompositionTarget, using reads: CompositionTarget.KeyReads? = nil) -> InputAnchor? {
         let timing = InputPerformance.start()
         defer { InputPerformance.end(timing, .anchor) }
-        return target.anchor(using: reads)
+        // Before marking, only the selection and its surrounding text feed the engine.
+        return target.anchor(using: reads, readMarked: false)
     }
 
     /// Turns the selected Chinese back into its reading and composes it again; the marked text replaces the
@@ -584,8 +631,8 @@ final class PinyinComposition {
         englishCounter.finish()
         clearAssistance()
         inputMode = .chinese
-        compositionOrigin = range.location
-        if let start = initialAnchor(target) { initialContext = (target, start) }
+        initialSelection = range
+        if needsInitialAnchor, let start = initialAnchor(target) { initialContext = (target, start) }
         guard preedit.reconvert(keys) else {
             flash("没有找到「\(text)」的读音。", target)
             return true
@@ -675,13 +722,12 @@ final class PinyinComposition {
         actionMenu.forgetEdits()
         lastCommit = nil
         preedit = saved.session
-        compositionOrigin = saved.range.location
+        initialSelection = saved.range
         initialContext = saved.initial.map { (target, $0) }
         reconverting = saved.text
         reselecting = true
         reloadWords()
-        target.mark(converted + spelling, caret: converted.utf16.count + caret, replacing: saved.range)
-        show(target)
+        mark(target, replacing: saved.range)
     }
 
     func cancelGestures() {
@@ -759,7 +805,7 @@ final class PinyinComposition {
         work?.cancel()
         if aiRound { detail = nil; suggestion = nil }
         reloadWords()
-        mark(target)
+        guard mark(target) else { return }
         scheduleSuggestion(target, manual: false, alreadyShown: true)
     }
 
@@ -854,14 +900,21 @@ final class PinyinComposition {
         return true
     }
 
-    private func mark(_ target: CompositionTarget) {
+    @discardableResult
+    private func mark(_ target: CompositionTarget, replacing range: NSRange? = nil) -> Bool {
         let timing = InputPerformance.start()
-        target.mark(converted + spelling, caret: converted.utf16.count + caret)
+        // setMarkedText can dispatch a newer edit before returning to this handler.
+        let shown = presentation
+        candidateTarget = target
+        let inline = converted + spelling, position = converted.utf16.count + caret
+        if initialSelection != nil { lastInline = (inline, position) }
+        target.mark(inline, caret: position, replacing: range)
         InputPerformance.end(timing, .mark)
-        show(target)
+        return shown == presentation && show(target)
     }
 
-    private func show(_ target: CompositionTarget) {
+    @discardableResult
+    private func show(_ target: CompositionTarget) -> Bool {
         let timing = InputPerformance.start()
         defer { InputPerformance.end(timing, .layout) }
         let ticket = version
@@ -870,12 +923,12 @@ final class PinyinComposition {
         presentation &+= 1
         let shown = presentation
         let candidates = pageWords
-        candidateTarget = candidates.isEmpty ? nil : target
-        guard !candidates.isEmpty || detail != nil || followup != nil else { panel?.dismiss(); return }
+        candidateTarget = candidates.isEmpty && spelling.isEmpty ? nil : target
+        guard !candidates.isEmpty || detail != nil || followup != nil else { panel?.dismiss(); return true }
         let position = predicting ? anchor?.selection.location ?? 0 : converted.utf16.count + caret
         let known = clientLevel.flatMap { $0.target.isSameClient(as: target) ? $0.level : nil }
-        let (rect, level) = target.placement(caret: position, knownLevel: known)
-        guard ticket == version, presentation == shown else { return }
+        let (rect, level) = target.placement(caret: position, knownLevel: known, documentStart: initialSelection?.location)
+        guard ticket == version, presentation == shown else { return false }
         if known == nil { clientLevel = (target, level) }
         if panel == nil { panel = takePanel() }
         let style: CandidateDetailStyle = dictation?.style
@@ -919,6 +972,7 @@ final class PinyinComposition {
                 if self.words.indices.contains(self.page + slot) { _ = self.acceptPrediction(self.words[self.page + slot], in: target) }
             } else if !self.spelling.isEmpty { self.choose(slot, target) }
         }
+        return ticket == version && presentation == shown
     }
 
     private func sentenceMenu(at offset: Int, shown: Int, in target: CompositionTarget) -> NSMenu? {
@@ -1013,7 +1067,17 @@ final class PinyinComposition {
     }
 
     private func select(_ index: Int, in target: CompositionTarget, learningAfter context: String? = nil) -> String? {
-        !isPrivate && target.allowsAssistance ? engine.select(index, learningAfter: context) : engine.remainder(after: index)
+        let shown = presentation
+        let learning = !isPrivate && target.allowsAssistance
+        guard presentation == shown else { return nil }
+        let rest = learning ? engine.select(index, learningAfter: context) : engine.remainder(after: index)
+        if rest == nil {
+            // The displayed word disappeared. Keep the preedit for every selection key, including punctuation.
+            engine.endEdits()
+            reloadWords()
+            show(target)
+        }
+        return rest
     }
 
     private func choose(_ slot: Int, _ target: CompositionTarget, defaultCommit: Bool = false) {
@@ -1102,6 +1166,8 @@ final class PinyinComposition {
 
     func reset(keepingEdits: Bool = false, animateDismissal: Bool = false) {
         engine.endEdits()
+        startingClient = nil
+        checkingFinish = nil
         leadingDigits = nil
         acceptedFollowup = nil
         localSentences = LocalSentenceSchedule()
@@ -1114,7 +1180,8 @@ final class PinyinComposition {
         clearAssistance(animateDismissal: animateDismissal)
         initialContext = nil
         clientLevel = nil
-        compositionOrigin = nil
+        initialSelection = nil
+        lastInline = nil
         preedit.reset()
         privatePreedit = false
         expanded = false
@@ -1132,11 +1199,15 @@ final class PinyinComposition {
     }
 
     func end(client: CompositionTarget, commit: Bool) {
+        if let owner = candidateTarget ?? startingClient ?? activeTarget, !owner.isSameClient(as: client) { return }
+        // IMK can request a preedit commit while dictation is still waiting for its text.
+        // There is nothing inline to commit. Focus loss and the position watcher still cancel it.
+        if commit, recording, spelling.isEmpty { return }
         candidateUndo = nil
         cancelGestures()
         clearNavigationMark = nil
         flushNavigationMark(in: client)
-        if commit, spelling.isEmpty, !recording {
+        if commit, spelling.isEmpty {
             // A host may confirm an already committed range when the user selects a word to correct.
             englishCounter.finish()
             clearAssistance()
@@ -1145,7 +1216,7 @@ final class PinyinComposition {
         if spelling.isEmpty { reset() }
         else {
             finish(commit ? (converted + spelling) : "", client, animateDismissal: false)
-            if !commit { actionMenu.forgetEdits() }
+            if !commit, spelling.isEmpty { actionMenu.forgetEdits() }
         }
     }
 
@@ -1158,60 +1229,96 @@ final class PinyinComposition {
         actionMenu.forgetEdits(keepingCorrection: true)
     }
 
-    private func insertionOrigin(in target: CompositionTarget) -> Int {
-        guard target.allowsAssistance else { return NSNotFound }
+    private func insertionOrigin(of text: String, in target: CompositionTarget, initial: Int?) -> Int {
+        let original = initial ?? NSNotFound
+        let size = text.utf16.count
         let selection = target.selection
-        let original = compositionOrigin ?? selection.location
-        // Some hosts keep a stale marked range origin and hide the inline text from IMK.
-        guard case .system = target, !spelling.isEmpty, selection.length == 0,
-              selection.location < NSNotFound, selection.location >= converted.utf16.count + caret else { return original }
-        let start = selection.location - converted.utf16.count - caret
-        guard start != original else { return original }
-        let inline = converted + spelling
-        let range = NSRange(location: start, length: inline.utf16.count)
-        if let matches = target.containsText(inline, in: range) { return matches ? start : original }
-        let mark = target.marked
-        return mark.location != NSNotFound && mark.length == range.length ? start : original
+        guard selection.length == 0, selection.location < NSNotFound, selection.location >= size,
+              spelling.isEmpty, !isPrivate, target.allowsAssistance else { return original }
+        let start = selection.location - size
+        guard start != original, target.matchesText(text, in: NSRange(location: start, length: size)) else { return original }
+        return start
+    }
+
+    private func canFinishWithoutMark(at selection: NSRange, cancelling: Bool, in target: CompositionTarget) -> Bool {
+        guard let initialSelection else { return selection.length == 0 }
+        if selection == initialSelection { return !cancelling || selection.length == 0 }
+        // Some clients move the caret with our inline text but never report a marked range.
+        let start = initialSelection.location
+        guard selection.length == 0, let lastInline, start >= 0, selection.location >= start,
+              selection.location - start == lastInline.caret, !isPrivate else { return false }
+        return target.matchesText(lastInline.text, in: NSRange(location: start, length: lastInline.text.utf16.count))
     }
 
     private func finish(_ text: String, _ target: CompositionTarget, learning word: String? = nil,
                         alternatives: [String] = [], candidateSelected: Bool = false, confirmedRepair: Bool = false,
                         animateDismissal: Bool = true) {
-        // Cancelling a reconversion (Esc, deleting every key, losing focus) restores the text it replaced.
-        if text.isEmpty, let original = reconverting {
-            reset(keepingEdits: true, animateDismissal: animateDismissal)
-            target.insert(original)
-            return
+        // An editor can withdraw its mark and select other text before the next key or end notification.
+        if !spelling.isEmpty || text.isEmpty {
+            let shown = presentation
+            checkingFinish = (target, [])
+            let selection = target.hasMarkedText || shown != presentation ? nil : target.selection
+            guard shown == presentation else { checkingFinish = nil; return }
+            if let selection, selection.location != NSNotFound {
+                let allowed = canFinishWithoutMark(at: selection, cancelling: text.isEmpty, in: target)
+                guard shown == presentation else { checkingFinish = nil; return }
+                if !allowed {
+                    reset()
+                    return
+                }
+            }
         }
+        // Cancelling a reconversion restores the text it replaced.
+        let insertion = text.isEmpty ? (reconverting ?? "") : text
         let originalSpelling = word == nil ? "" : rawInput
-        let clearingMark = text.isEmpty
         let privateInput = isPrivate
-        let origin = clearingMark || privateInput ? NSNotFound : insertionOrigin(in: target)
+        let origin = initialSelection?.location
+        let initial = initialContext?.anchor
         let previous = recentWords
         let replacingCommit = reselecting
-        var saved: CommittedInput?
-        if candidateSelected, word != nil, origin >= 0, origin < NSNotFound - text.utf16.count,
-           !text.isEmpty, text.utf16.count <= 128, rawInput.utf8.count <= 512,
-           canReopenCommit, target.allowsAssistance {
-            saved = CommittedInput(session: preedit, text: text,
-                                   range: NSRange(location: origin, length: text.utf16.count),
-                                   scheme: engine.candidateSettings.scheme, initial: initialContext?.anchor)
+        var saved: CompositionBridge?
+        if candidateSelected, word != nil, !privateInput, text.utf16.count <= 128,
+           rawInput.utf8.count <= 512, canReopenCommit {
+            saved = preedit
             preedit = CompositionBridge()
         }
+        let pending = checkingFinish
         reset(keepingEdits: true, animateDismissal: animateDismissal)
+        if let pending, !pending.letters.isEmpty { checkingFinish = pending }
         let insertionTicket = version
-        if clearingMark { target.mark("", caret: 0) }
-        if case .system(let host) = target, !text.isEmpty, !privateInput {
+        if insertion.isEmpty {
+            let shown = presentation
+            target.mark("", caret: 0)
+            // Only retry hosts that kept the old mark. An empty insert can erase a new selection.
+            if shown == presentation, target.hasMarkedText, shown == presentation { target.insert("") }
+        } else {
+            target.insert(insertion)
+        }
+        if let pending = checkingFinish {
+            checkingFinish = nil
+            for event in pending.letters {
+                if let owner = candidateTarget, !owner.isSameClient(as: target) { break }
+                _ = handle(event, client: target)
+            }
+        }
+        guard !text.isEmpty else { return }
+        if case .system(let host) = target, !privateInput {
             let bundle = host.bundleIdentifier()
             TerminalEdits.shared.noteInput(in: bundle?.isEmpty == false ? bundle : NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
                                            at: ProcessInfo.processInfo.systemUptime)
         }
-        target.insert(text)
         let inserted = text
-        if !privateInput, !isPrivate, !clearingMark, target.allowsAssistance {
+        if !privateInput, !isPrivate, target.allowsAssistance {
             if !replacingCommit { statistics?.record(text: inserted) }
             guard version == insertionTicket, spelling.isEmpty else { return }
-            reopenable = saved
+            // Reading an uncertain caret before insertText can append the next key to the old spelling.
+            let trusted = initial != nil && (origin == 0 || initial?.before.isEmpty == false)
+            let origin = trusted ? (origin ?? NSNotFound) : insertionOrigin(of: text, in: target, initial: origin)
+            guard version == insertionTicket, spelling.isEmpty, !isPrivate else { return }
+            if let saved, origin >= 0, origin < NSNotFound - text.utf16.count {
+                reopenable = CommittedInput(session: saved, text: text, range: NSRange(location: origin, length: text.utf16.count),
+                                            scheme: engine.candidateSettings.scheme, initial: initial)
+            }
             actionMenu.noteInsertion(inserted, at: origin, in: target)
             let adjacent = lastCommit?.end == origin && lastCommit?.target.isSameClient(as: target) == true
             let learnedAfter = notePredictionHabit(inserted, at: origin, weight: word == inserted ? 1 : 0, in: target)
@@ -1284,7 +1391,7 @@ final class PinyinComposition {
                 return false
             }
         }
-        return anchor == target.anchor(using: reads, includeSelected: recording)
+        return anchor == target.anchor(using: reads, dictating: recording)
     }
 
     private func suggestionAnchor(_ target: CompositionTarget, using reads: CompositionTarget.KeyReads? = nil) -> InputAnchor? {
@@ -1337,6 +1444,8 @@ extension PinyinComposition {
         dictation = nil
         reset()
         switch state {
+        case .polishing(let original):
+            deliverOrphan(original, polish: false)
         case .finalBeforeRelease(let final, _):
             voice.cancel()
             deliverOrphan(final)
@@ -1359,7 +1468,7 @@ extension PinyinComposition {
         }
     }
 
-    private func deliverOrphan(_ raw: String) {
+    private func deliverOrphan(_ raw: String, polish: Bool = true) {
         let target = dictationTarget
         orphanTicket = nil
         orphanText = ""
@@ -1374,14 +1483,14 @@ extension PinyinComposition {
                                  : "剪贴板已有新内容或已开始新听写。本次结果仅保存在输入法菜单「最近听写」。"
             self.notice(message, near: target)
         }
-        guard (try? aiSettings.configuration())?.isConfigured == true else { handOver(text); return }
+        guard polish, (try? aiSettings.configuration())?.isConfigured == true else { handOver(text); return }
         // Polish first, so the clipboard and the menu get the same text an insertion would have ended with.
         if let target { notice("输入位置已改变，正在润色听写内容…", near: target) }
         let id = UUID()
         orphanWork[id] = Task { @MainActor in
             defer { orphanWork[id] = nil }
             guard !Task.isCancelled, !isPrivate else { return }
-            let polished = await actionMenu.polishOrphanedDictation(text, domains: domains)
+            let polished = await actionMenu.polishBeforeInsertion(text, domains: domains)
             guard !Task.isCancelled, !isPrivate else { return }
             handOver(polished)
         }
@@ -1698,12 +1807,25 @@ private extension PinyinComposition {
         // Let the next strip reuse the one fading out from the previous commit.
         let startsWord = plain && isLetter(event.characters ?? "")
         let action = settings.action(for: event, phase: .composing)
-        guard work == nil, !words.isEmpty || followup != nil,
-              matchesPredictionInput(target, allowRounding: action == .cancel) else {
+        guard work == nil, !words.isEmpty || followup != nil else {
             clearAssistance(animateDismissal: (work != nil || postCommitWork != nil) && startsWord)
             return false
         }
-        if let followup, settings.action(for: event, phase: .suggesting) == .acceptSuggestion {
+        let key = Int(event.keyCode)
+        let accept = followup != nil && settings.action(for: event, phase: .suggesting) == .acceptSuggestion
+        let number = plain && event.characters?.utf8.count == 1 ? event.characters.flatMap { Int($0) } : nil
+        let pageKey = action == .nextPage || (action == .previousPage && expanded)
+        let rowKey = expanded && plain && (key == kVK_UpArrow || key == kVK_DownArrow)
+        // A pass-through key cannot accept a prediction. Avoid reading the document twice on the next letter.
+        if !accept && (plain && key == kVK_Space || (action != .cancel && number == nil && !pageKey && !rowKey)) {
+            clearAssistance(animateDismissal: startsWord || (plain && key == kVK_Space))
+            return false
+        }
+        let ticket = version
+        let matches = matchesPredictionInput(target, allowRounding: action == .cancel)
+        guard version == ticket else { return false }
+        guard matches else { clearAssistance(); return false }
+        if accept, let followup {
             acceptFollowup(followup, in: target)
             return true
         }
@@ -1713,25 +1835,21 @@ private extension PinyinComposition {
             clearAssistance(animateDismissal: cancel || startsWord)
             return cancel
         }
-        if plain, let text = event.characters, text.utf8.count == 1, let number = Int(text) {
+        if let number {
             guard let slot = numberedSlot(number), slot < pageWords.count else { clearAssistance(); return false }
             return choosePrediction(words[page + slot], in: target)
         }
 
         let screenCaret = screenOnlyPrediction ? predictionCaret : nil
         let field = predictionField
-        let key = Int(event.keyCode)
         // Predictions own only the keys that open or move through the grid. On the single row, the previous-page
         // key and the arrow keys keep their usual meaning in the document and close the predictions.
-        if plain && key == kVK_Space {
-            clearAssistance(animateDismissal: true)
-            return false
-        } else if action == .cancel {
+        if action == .cancel {
             recentWords.removeAll()
             clearAssistance(animateDismissal: true)
-        } else if action == .nextPage || (action == .previousPage && expanded) {
-            _ = perform(action!, target)
-        } else if expanded && plain && (key == kVK_UpArrow || key == kVK_DownArrow) {
+        } else if pageKey, let action {
+            _ = perform(action, target)
+        } else if rowKey {
             moveVertically(by: key == kVK_DownArrow ? 1 : -1, in: target)
         } else {
             clearAssistance(animateDismissal: startsWord)
@@ -1916,7 +2034,7 @@ private extension PinyinComposition {
             }
             do {
                 let initial = self.initialContext?.anchor
-                self.contextLog.debug("initialSelection=\(initial?.selection.location ?? -1),\(initial?.selection.length ?? -1) initialMark=\(initial?.marked.location ?? -1),\(initial?.marked.length ?? -1) initialBefore=\(initial?.before.utf16.count ?? -1) initialAfter=\(initial?.after.utf16.count ?? -1) selection=\(snapshot.selection.location),\(snapshot.selection.length) mark=\(snapshot.marked.location),\(snapshot.marked.length) before=\(snapshot.before.utf16.count) after=\(snapshot.after.utf16.count)")
+                self.contextLog.debug("initialSelection=\(initial?.selection.location ?? -1),\(initial?.selection.length ?? -1) initialBefore=\(initial?.before.utf16.count ?? -1) initialAfter=\(initial?.after.utf16.count ?? -1) selection=\(snapshot.selection.location),\(snapshot.selection.length) mark=\(snapshot.marked.location),\(snapshot.marked.length) before=\(snapshot.before.utf16.count) after=\(snapshot.after.utf16.count)")
                 // AI only understands full pinyin; shuangpin keys are decoded first.
                 let selected = try await self.service.convert(spelling: self.engine.fullPinyin(for: self.spelling),
                                                               before: context,
@@ -1952,7 +2070,7 @@ private extension PinyinComposition {
 
     func startRecording(_ target: CompositionTarget, held: Bool) {
         guard target.allowsAssistance else { return }
-        guard let snapshot = target.anchor(includeSelected: true) else { flash("未检测到光标位置，请先点击输入框后再听写。", target); return }
+        guard let snapshot = target.anchor(dictating: true) else { flash("未检测到光标位置，请先点击输入框后再听写。", target); return }
         // A new dictation replaces the voice session that an orphaned one is still waiting on.
         let next = UUID()
         DictationHistory.shared.begin(next)
@@ -2047,17 +2165,48 @@ private extension PinyinComposition {
             show(target)
         case .finalBeforeRelease(let text, _):
             commitDictation(text, to: target)
-        case .waitingForResult: break
+        case .waitingForResult, .polishing: break
         }
     }
 
-    func commitDictation(_ raw: String, to target: CompositionTarget) {
+    func commitDictation(_ raw: String, to target: CompositionTarget, polished: String? = nil) {
         let text = DictationText.clean(raw)
-        let privateInput = isPrivate
-        guard let range = anchor?.selection, matchesAnchor(target) else {
+        let ticket = version, privateInput = isPrivate
+        let autoPolish = polished == nil && !privateInput && !text.isEmpty
+            && (try? aiSettings.configuration())?.isConfigured == true
+        let singleInsert: Bool
+        if autoPolish, let anchor {
+            singleInsert = !target.canReplaceAfterDictation(at: anchor.selection) && TerminalEdits.forClient(target) == nil
+        } else { singleInsert = false }
+        // IMK and AX queries can reenter the controller and cancel this recording.
+        let current = matchesAnchor(target)
+        guard version == ticket else { return }
+        guard let anchor, current else {
             dictation = nil
             reset()
-            deliverOrphan(text)
+            deliverOrphan(text, polish: polished == nil)
+            return
+        }
+        if singleInsert {
+            // Keep the original anchor live until we can commit exactly once, even if the model stalls.
+            dictation = .polishing(text)
+            detail = "正在润色听写文字…"
+            show(target)
+            guard version == ticket else { return }
+            let domains = recordingDomains
+            work = Task { @MainActor [weak self, actionMenu] in
+                guard !Task.isCancelled, let current = self?.matchesAnchor(target),
+                      self?.version == ticket, self?.isPrivate == false else { return }
+                guard current else { self?.releaseDictation(); return }
+                let value = await actionMenu.polishBeforeInsertion(text, domains: domains, anchor: anchor)
+                guard !Task.isCancelled, let self, self.version == ticket else { return }
+                self.commitDictation(raw, to: target, polished: value)
+            }
+            postCommitWork = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                guard let self, self.version == ticket else { return }
+                self.commitDictation(raw, to: target, polished: text)
+            }
             return
         }
         reset()
@@ -2069,11 +2218,12 @@ private extension PinyinComposition {
             return
         }
         let id = recordingID, domains = recordingDomains
-        DictationHistory.shared.add(text, id: id)
-        target.insert(text)
+        let value = polished ?? text
+        DictationHistory.shared.add(value, original: text, id: id)
+        target.insert(value)
         statistics?.record(text: text)
-        if !isPrivate, (try? aiSettings.configuration())?.isConfigured == true {
-            actionMenu.polishDictation(text, at: range.location, in: target, id: id, domains: domains)
+        if autoPolish, !isPrivate {
+            actionMenu.polishDictation(text, at: anchor.selection.location, in: target, id: id, domains: domains)
         }
     }
 }

@@ -45,7 +45,7 @@ int main(int argc, char **argv) {
                                "dictionaries INTEGER NOT NULL,PRIMARY KEY(code,term)) WITHOUT ROWID",
                           NULL, NULL, NULL) == SQLITE_OK &&
              index_table(db, argv[2], 2) &&
-             sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+             sqlite3_exec(db, "COMMIT; VACUUM", NULL, NULL, NULL) == SQLITE_OK;
     sqlite3_close(db);
     return ok ? 0 : 1;
 }
