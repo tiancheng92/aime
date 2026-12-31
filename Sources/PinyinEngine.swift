@@ -292,7 +292,7 @@ final class PinyinEngine {
     private static let typoCorrection = PinyinTypoCorrection(resources: resourceRoot)
 
     /// Only the preload queue may enter the shared model cache. Its lock can
-    /// be held for seconds while Core ML compiles or loads an encoder.
+    /// be held for seconds while the 800M weights load.
     private static func neuralReranker(startingWith root: URL? = nil) -> NeuralReranker? {
         rerankerState.withLock { state in
             if let instance = state.instance { return instance }
@@ -1005,7 +1005,7 @@ final class PinyinEngine {
         guard candidateSettings.neuralRerankEnabled, let reranker = menuReranker, Self.initialized,
               !input.contains(where: \.isUppercase) else { return }
 
-        // Zhiyi reads full pinyin; shuangpin keystrokes are decoded first.
+        // Use the expanded spelling to determine eligibility for shuangpin.
         let spelling = candidateSettings.scheme.isShuangpin ? (decoder?.pinyin(for: input) ?? "") : input
         guard !spelling.isEmpty else { return }
         let trimmedContext = context.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1267,7 +1267,7 @@ final class PinyinEngine {
                                                syllables: Self.syllables, candidates: pair), scores.count == 2 else { return nil }
                 return scores[1] - scores[0]
             }
-            guard let fixed = lead(correction.spelling), fixed >= 4.5,
+            guard let fixed = lead(correction.spelling), fixed >= 4,
                   let original = lead(input), fixed - original >= 1.5, let neutral = lead("") else { return false }
             return neutral - original >= 0.5
         case .repeatedVowel:
@@ -1387,12 +1387,14 @@ final class PinyinEngine {
                let other = generated.first(where: { $0.code == choices[best].code }),
                !Self.localHomophone(other.word, choices[best].word) { return nil }
             if close {
+                // Against raw keystrokes a personal phrase can win with a smaller lead in both passes.
+                let savedFallback = first == input && choices[best].personal
                 guard margin >= 3, scores[best] >= 0,
-                      scores.indices.allSatisfy({ $0 == best || scores[best] - scores[$0] >= 1.75 }),
+                      scores.indices.allSatisfy({ $0 == best || scores[best] - scores[$0] >= (savedFallback ? 1 : 1.75) }),
                       let typed = model.score(context: context, spelling: input, syllables: Self.syllables,
                                               candidates: choices.map(\.word), requireCompleteCandidates: true),
                       typed.count == choices.count,
-                      typed.indices.allSatisfy({ $0 == best || typed[best] - typed[$0] >= 2 }) else { return nil }
+                      typed.indices.allSatisfy({ $0 == best || typed[best] - typed[$0] >= (savedFallback ? 1.5 : 2) }) else { return nil }
             } else if scores[best] < 0 || margin < 2 {
                 // Only the raw fallback may be clipped. The proposed text must fit in full.
                 let raw = first == input && margin >= 6 && scores[best] >= -0.05
@@ -1568,7 +1570,7 @@ final class PinyinEngine {
             let before = context + String(chars[..<i])
             let other = chars[i] == "在" ? "再" : "在"
             let old = String(chars[i...]), new = other + String(chars[(i + 1)...])
-            let margin: Float = other == "在" ? 4 : 1.5
+            let margin: Float = other == "在" ? 4 : 2.25
             guard let result = preferred(i, other, aligned: short),
                   lead(old, new, after: before) >= margin,
                   lead(old, new, after: before, code: units[i...].joined()) >= margin else { continue }
@@ -1706,12 +1708,14 @@ final class PinyinEngine {
         let strong = contextual >= (sentence ? 5.5 : 4)
         let canUseSuffix = right.count >= 3 && contextual >= 0 && Self.typoCorrection.frequency(of: fix.spelling) >= 10_000
         guard strong || canUseSuffix, let neutral = lead("") else { return false }
-        let leftWins = strong && contextual - neutral >= (sentence ? 4 : 3)
+        // A popular substitute can win even without context. Require stronger evidence in either direction.
+        let prior = 1.5 * neutral
+        let leftWins = strong && contextual - neutral >= max(sentence ? 4 : 3, prior)
         guard right.count >= 2, let reading = readingSyllables(of: right)?.joined() else { return leftWins }
         // Compare the same complete phrase with and without spelling. Never commit the suffix.
         guard let support = lead("", right, spelling: input + reading), support >= 1 else { return false }
         if leftWins { return true }
-        guard canUseSuffix, neutral >= 1, support >= 4, support - neutral >= 2.5,
+        guard canUseSuffix, neutral >= 1, support >= 4, support - neutral >= max(2.5, prior),
               (try? lexicon?.systemTerms(for: input)) == [first] else { return false }
         return model.preferredHomophone(context: context, original: first, alternatives: [word],
                                         following: right, correctingSpelling: true) == word
@@ -1944,14 +1948,58 @@ final class PinyinEngine {
         return false
     }
 
+    private static func fullSpelling(_ input: Substring) -> Bool {
+        input.split(separator: "'").allSatisfy(isFullPinyin)
+    }
+
+    // A name can cut through a syllable (ai-shang → AIS-hang). A registered
+    // phrase such as Redis缓存 supplies its own boundary even in a longer sentence.
+    private func prefersPinyin(_ input: String, over term: String, matches: [PinyinMixedMatch] = []) -> Bool {
+        guard !candidateSettings.scheme.isShuangpin,
+              let run = term.split(whereSeparator: { !$0.isASCII || !$0.isLetter }).first,
+              input.utf8.allSatisfy({ (97...122).contains($0) || $0 == 39 }) else { return false }
+        // Protect unfinished words too (ais → aishang), without treating every initial as pinyin.
+        let code = lookupCode(for: input)
+        if Self.typoCorrection.frequency(of: code) > 0 || (try? lexicon?.hasSystemPrefix([code])) == true { return true }
+        guard Self.fullSpelling(input[...]) else { return false }
+        let name = run.lowercased()
+        if Self.syllables.contains(name[...]) || (try? lexicon?.systemTerms(for: name))?.isEmpty != true { return true }
+        if matches.contains(where: {
+            PinyinLexicon.latinParts(of: $0.text).contains(String(run)) && Self.fullSpelling(input[$0.range])
+        }) { return false }
+        return !Self.isFullPinyin(name[...]) || run.allSatisfy(\.isLowercase)
+            || Self.typoCorrection.containsWord(covering: name, in: code)
+    }
+
     private func latinNames(in input: String, digit: Bool = false,
                             snapshot: PinyinLexicon.PersonalWordIndex? = nil) -> (names: [PinyinMixedMatch], acceptsDigit: Bool) {
         guard !candidateSettings.scheme.isShuangpin, (3...192).contains(input.utf8.count),
               let table = Self.syllableTable.index, let lexicon else { return ([], false) }
         let personal = snapshot ?? (try? lexicon.personalWordIndex(lookup: lookupCode(for: input)))
         guard personal?.latinNames != nil || !candidateSettings.domains.isEmpty else { return ([], false) }
-        return NativeLatinNames.query(input, syllables: table, personal: personal?.latinNames,
-                                      domains: lexicon.domainNames(enabled: candidateSettings.domains), digit: digit)
+        let result = NativeLatinNames.query(input, syllables: table, personal: personal?.latinNames,
+                                           domains: lexicon.domainNames(enabled: candidateSettings.domains), digit: digit)
+        // Respect a typed acronym boundary in both directions (AI-de, AI-shuru).
+        for match in result.names {
+            let typed = input[match.range]
+            if input[..<match.range.lowerBound].last?.isUppercase == true { return ([], false) }
+            if typed.first?.isUppercase == true, typed.last?.isLowercase == true,
+               Self.latinEnd(in: input[match.range.lowerBound...]) < match.range.upperBound { return ([], false) }
+        }
+        return result
+    }
+
+    private func mixedTerms(in input: String) -> [PinyinMixedMatch] {
+        let domains = candidateSettings.domains
+        guard !domains.isEmpty, !candidateSettings.scheme.isShuangpin else { return [] }
+        return (try? lexicon?.mixedMatches(in: input, enabled: domains, syllables: Self.syllables)) ?? []
+    }
+
+    private func sentenceNames(in input: String) -> [PinyinMixedMatch] {
+        let names = latinNames(in: input).names
+        guard !names.isEmpty else { return [] }
+        let matches = mixedTerms(in: input)
+        return names.filter { !prefersPinyin(input, over: $0.text, matches: matches) }
     }
 
     func acceptsNameDigit(_ digit: String, after input: String) -> Bool {
@@ -1960,15 +2008,13 @@ final class PinyinEngine {
 
     func nameHints(for input: String) -> [String] {
         var seen = Set<String>()
-        return Array(latinNames(in: input).names.map(\.text).filter { seen.insert($0).inserted }.prefix(3))
+        return Array(sentenceNames(in: input).map(\.text).filter { seen.insert($0).inserted }.prefix(3))
     }
 
     private func localCandidates(for input: String, limit: Int) -> [String] {
         let domains = candidateSettings.domains
         let snapshot = try? lexicon?.personalWordIndex(lookup: lookupCode(for: input))
-        // Mixed professional-term matching aligns full-pinyin readings with keystrokes; not in shuangpin.
-        let matches = domains.isEmpty || candidateSettings.scheme.isShuangpin ? []
-            : (try? lexicon?.mixedMatches(in: input, enabled: domains, syllables: Self.syllables)) ?? []
+        let matches = mixedTerms(in: input)
         var mixed = mixedCandidates(for: input, matches: matches, limit: limit)
         let names = latinNames(in: input, snapshot: snapshot).names
         if !names.isEmpty, !names.allSatisfy({ name in matches.contains { $0.range.contains(name.range) } }) {
@@ -1999,20 +2045,30 @@ final class PinyinEngine {
         }
         guard !terms.isEmpty || !mixed.isEmpty || !explicitImports.isEmpty || importedEnglish else { return base }
 
-        // Preview only the eligible first system row. Its live session stays
-        // in Swift; Rust decides whether and where to include each source.
-        let firstSystem = baseActions.prefix {
+        // Keep the full Chinese choices together before an inferred mixed reading.
+        // The native merger pins the row at the end of the protected prefix.
+        var priorityPrefix = baseActions.prefix {
             if case .imported = $0 { return true }
             return false
         }.count
         var completeFirst = false
-        if base.indices.contains(firstSystem), mixed.isEmpty {
-            let first = base[firstSystem]
-            let shortChinese = first.count <= 3 && first.unicodeScalars.allSatisfy { $0.properties.isIdeographic }
-            completeFirst = (shortChinese || terms.contains(first)) && menuRemainder(after: firstSystem) == ""
+        if base.indices.contains(priorityPrefix) {
+            let first = base[priorityPrefix]
+            let chinese = first.unicodeScalars.allSatisfy(\.properties.isIdeographic)
+            let usual = mixed.isEmpty && ((chinese && first.count <= 3) || terms.contains(first))
+            let alternative = mixed.first?.0 ?? terms.first
+            let ambiguous = chinese && alternative.map { prefersPinyin(input, over: $0, matches: matches) } == true
+            completeFirst = (usual || ambiguous) && menuRemainder(after: priorityPrefix) == ""
+            if completeFirst && ambiguous {
+                while priorityPrefix + 1 < base.count,
+                      base[priorityPrefix + 1].unicodeScalars.allSatisfy(\.properties.isIdeographic),
+                      menuRemainder(after: priorityPrefix + 1) == "" {
+                    priorityPrefix += 1
+                }
+            }
         }
         guard let selection = NativeLocalMenu.merge(
-            base: base, importedPrefix: firstSystem, explicit: explicitImports, mixed: mixed, terms: terms,
+            base: base, priorityPrefix: priorityPrefix, explicit: explicitImports, mixed: mixed, terms: terms,
             input: input, limit: limit, importedEnglish: importedEnglish, completeFirst: completeFirst,
             noLocalWord: maxLocalCandidateLength == 0
         ) else {
@@ -2210,7 +2266,8 @@ final class PinyinEngine {
             return false
         }.count
         for tail in tails where !words.contains(tail.text) {
-            var at = min(words.count, tail.leads ? slot : slot + 1)
+            let leads = tail.leads && !prefersPinyin(input, over: tail.word.text)
+            var at = min(words.count, leads ? slot : slot + 1)
             // Both endings must split into familiar words, e.g. 重启 + 服务 / 服务器.
             if at == 0, decoder == nil, candidateSettings.fuzzyMask == 0,
                tail.text != tail.word.text, (5...7).contains(tail.word.text.count),
@@ -2375,11 +2432,14 @@ final class PinyinEngine {
         }
         var seen = Set(words)
         // Also surface multi-character personal phrases as prefix segments in longer sentences.
+        var beforeMixedPrefix: Int?
         if words.count < limit, code.count >= 5, let index, index.hasPrefixEntries {
             let prefixes = PinyinLexicon.personalPrefixMatches(for: code, fuzzyMask: candidateSettings.fuzzyMask,
                                                               limit: 3, in: index)
             for (word, pinyinRest) in prefixes {
-                guard words.count < limit else { break }
+                if beforeMixedPrefix == nil, prefersPinyin(input, over: word.text) { beforeMixedPrefix = words.count }
+                let prefixLimit = beforeMixedPrefix == nil ? limit : limit - 1
+                guard words.count < prefixLimit else { break }
                 var rest = pinyinRest
                 if let shuangpin {
                     guard let raw = shuangpin.rawSuffix(of: input, pinyinSuffix: pinyinRest) else { continue }
@@ -2402,7 +2462,7 @@ final class PinyinEngine {
                         maxLocalCandidateLength = max(maxLocalCandidateLength, combined.count)
                     }
                 }
-                guard words.count < limit else { break }
+                guard words.count < prefixLimit else { break }
                 if seen.insert(word.text).inserted {
                     words.append(word.text)
                     displayed.append(.segment(rest))
@@ -2422,6 +2482,12 @@ final class PinyinEngine {
         }
         var selectedSession = session
         let first = preview(session: session, index: 0)
+        if let slot = beforeMixedPrefix, let first, first.suffix.isEmpty,
+           first.word.unicodeScalars.allSatisfy(\.properties.isIdeographic), seen.insert(first.word).inserted {
+            words.insert(first.word, at: slot)
+            displayed.insert(.rime(session, 0, first.suffix), at: slot)
+            maxLocalCandidateLength = max(maxLocalCandidateLength, first.word.count)
+        }
         if candidateSettings.fuzzyMask != 0, let schema = Self.fuzzySchema(candidateSettings) {
             if fuzzySession == 0 { fuzzySession = api.create_session() }
             if fuzzySession != 0 {
@@ -2748,7 +2814,7 @@ extension PinyinEngine {
         guard !input.isEmpty, input.utf8.count <= 192,
               candidateSettings.scheme.isShuangpin || !Self.isEnglishWord(input[...]) else { return [] }
         var parts = [(text: String, literal: Bool)]()
-        let names = latinNames(in: input).names
+        let names = sentenceNames(in: input)
         if !names.isEmpty {
             var cursor = input.startIndex
             func appendPinyin(until end: String.Index) {

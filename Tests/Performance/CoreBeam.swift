@@ -20,7 +20,7 @@ enum CoreBeam {
             self.eos = eos
             self.first = first
             var data = Data()
-            for row in rows { data.append(contentsOf: UnsafeRawBufferPointer(start: row.scores, count: 64_000)) }
+            for row in rows { data.append(contentsOf: UnsafeRawBufferPointer(start: row.scores, count: 24_576)) }
             scores = data
             ids = rows.map { $0.ids.withUnsafeBytes { Data($0) } }
             parents = rows.map(\.score)
@@ -28,17 +28,17 @@ enum CoreBeam {
 
         // Restore aligned native arrays once, outside both the search and the timer.
         func replay(_ run: ([DecoderSearch.Row]) -> Void) {
-            precondition((1...8).contains(parents.count) && ids.count == parents.count)
-            precondition(scores.count == parents.count * 64_000)
-            var values = [Float16](repeating: 0, count: parents.count * 32_000)
+            precondition((1...16).contains(parents.count) && ids.count == parents.count)
+            precondition(scores.count == parents.count * 24_576)
+            var values = [Float16](repeating: 0, count: parents.count * 12_288)
             _ = values.withUnsafeMutableBytes { scores.copyBytes(to: $0) }
             values.withUnsafeBufferPointer { buffer in
                 let rows = ids.indices.map { i in
                     let length = ids[i].count / MemoryLayout<Int>.stride
                     var tokens = [Int](repeating: 0, count: length)
                     _ = tokens.withUnsafeMutableBytes { ids[i].copyBytes(to: $0) }
-                    precondition(tokens.allSatisfy { (0..<32_000).contains($0) })
-                    return DecoderSearch.Row(scores: buffer.baseAddress! + i * 32_000, ids: tokens, score: parents[i])
+                    precondition(tokens.allSatisfy { (0..<12_288).contains($0) })
+                    return DecoderSearch.Row(scores: buffer.baseAddress! + i * 12_288, ids: tokens, score: parents[i])
                 }
                 run(rows)
             }
@@ -49,7 +49,7 @@ enum CoreBeam {
     private static func capture(_ resources: URL, to path: URL) throws {
         let source = try String(contentsOf: resources.appendingPathComponent("syllables.txt"), encoding: .utf8)
         let syllables = Set(source.split(whereSeparator: \.isWhitespace))
-        guard let model = ZhiyiDecoder.shared(resources: resources) else { throw CocoaError(.fileReadCorruptFile) }
+        guard let model = VimeDecoder.shared(resources: resources) else { throw CocoaError(.fileReadCorruptFile) }
         let steps = Mutex([Step]())
         func record(_ scene: String, _ work: () -> Void) {
             DecoderSearch.$capture.withValue({ rows, keep, eos, first in

@@ -89,8 +89,11 @@ final class PinyinSettingsPane: NSObject {
     private let sentenceModeMenu = NSPopUpButton()
     var didChangeSentenceMode: (() -> Void)?
     private lazy var predictionToggle = NSButton(checkboxWithTitle: "上屏预测", target: self, action: #selector(changePredictionSetting(_:)))
+    private lazy var inlinePredictionToggle = NSButton(checkboxWithTitle: "悬浮补全", target: self, action: #selector(changePredictionSetting(_:)))
     private lazy var continuationToggle = NSButton(checkboxWithTitle: "连续预测", target: self, action: #selector(changePredictionSetting(_:)))
+    private lazy var continuationRow = SettingsLayout.toggleRow(continuationToggle, detail: "选择预测词后继续联想，选择标点后停止。")
     private let predictionCountMenu = NSPopUpButton()
+    private lazy var predictionCountRow = SettingsLayout.row(title: "预测数量", subtitle: "默认最多显示 3 个，没把握的词不会凑数。", control: predictionCountMenu)
     private let predictionHint = SettingsLayout.caption("")
     private lazy var clearHabitsButton = NSButton(title: "清除…", target: self, action: #selector(clearPredictionHabits))
     private lazy var clearChoicesButton = NSButton(title: "清除选词偏好…", target: self, action: #selector(clearContextChoices))
@@ -291,11 +294,14 @@ final class PinyinSettingsPane: NSObject {
         SettingsLayout.group("拼音与整句", symbol: "character.cursor.ibeam", tint: .systemBlue, in: left,
                              rows: [schemeRow, sentenceRow, sentenceHint], separated: false, rowSpacing: 10, spacingAfter: 17)
 
-        neuralRerankToggle.toolTip = "知意模型在本机结合前后文重排候选。手动选词时只记录前两个汉字、所选短词、次数和日期。关闭后停止学习和使用偏好，已有记录保留。"
+        neuralRerankToggle.toolTip = "VimeML 800M 8 位模型在本机结合前后文重排候选。手动选词时只记录前两个汉字、所选短词、次数和日期。关闭后停止学习和使用偏好，已有记录保留。"
         clearChoicesButton.controlSize = .small
         clearChoicesButton.setAccessibilityLabel("清除选词偏好")
         let ranking = SettingsLayout.toggleRow(neuralRerankToggle, detail: "本机学习短词对，关闭后停用。")
-        let rerankRow = NSStackView(views: [ranking, clearChoicesButton])
+        let notice = NSButton(title: "模型许可", target: self, action: #selector(openModelNotice))
+        notice.controlSize = .small
+        notice.toolTip = "VimeML 800M（8 位）许可和训练数据来源"
+        let rerankRow = NSStackView(views: [ranking, notice, clearChoicesButton])
         rerankRow.alignment = .top
         rerankRow.spacing = 6
         let correctionRow = SettingsLayout.toggleRow(correctionToggle, detail: "拼音打错时，在本机尝试纠正并推荐候选。")
@@ -311,16 +317,15 @@ final class PinyinSettingsPane: NSObject {
         }
         predictionCountMenu.target = self
         predictionCountMenu.action = #selector(changePredictionSetting(_:))
-        let predictionRow = SettingsLayout.toggleRow(predictionToggle, detail: "中文模式下选词上屏后，本机可预测下一个词或标点。")
-        let countRow = SettingsLayout.row(title: "预测数量", subtitle: "最多显示几个，默认 3 个。没把握的词不会凑数。", control: predictionCountMenu)
-        let continuationRow = SettingsLayout.toggleRow(continuationToggle, detail: "选择预测词后继续联想，选择标点后停止。")
+        let predictionRow = SettingsLayout.toggleRow(predictionToggle, detail: "根据上下文在本机补全整句、短语和标点。")
+        let inlineRow = SettingsLayout.toggleRow(inlinePredictionToggle, detail: "关闭后使用自动预测栏。")
         clearHabitsButton.setAccessibilityLabel("清除预测习惯")
         let habitsRow = SettingsLayout.row(title: "预测习惯",
                                            subtitle: "记住你选过的预测和常接着打的词，下次优先显示。只保存在本机。",
                                            control: clearHabitsButton)
-        refreshShortcutHints()
         SettingsLayout.group("上屏预测", symbol: "text.bubble.fill", tint: .systemTeal, in: right,
-                             rows: [predictionRow, countRow, continuationRow, habitsRow, predictionHint], rowSpacing: 11, spacingAfter: 0)
+                             rows: [predictionRow, inlineRow, predictionCountRow, continuationRow, habitsRow, predictionHint],
+                             separated: false, rowSpacing: 10, spacingAfter: 0)
 
         let options = NSGridView()
         options.columnSpacing = 22
@@ -501,17 +506,30 @@ final class PinyinSettingsPane: NSObject {
         }
     }
 
-    /// The grid keys follow the page shortcuts chosen under 快捷键.
     func refreshShortcutHints() {
         let shortcuts = ShortcutSettings.shared
-        let next = shortcuts.label(for: .nextPage), previous = shortcuts.label(for: .previousPage)
-        predictionHint.stringValue = "每行最多显示「通用」中的「每页候选数」。按 \(next) 展开或下移，展开后按 \(previous) 上移或在首行收起。"
-            + "按词前的数字或点击选词。Esc 关闭，空格、方向键和其他按键正常输入。"
+        if inlinePredictionToggle.state == .on {
+            let accept = shortcuts.key(for: .acceptSuggestion) ?? .unbound
+            let triggers = shortcuts.gestures(for: .completion).compactMap { binding -> String? in
+                guard !binding.key.chord.isEmpty else { return nil }
+                let key = binding.key.chord == ShortcutKey.backtab.chord ? "Shift + Tab" : binding.key.label
+                return "\(binding.gesture.title) \(key)"
+            }
+            if triggers.isEmpty || accept.chord.isEmpty {
+                let missing = triggers.isEmpty ? GestureAction.completion.title : ShortcutAction.acceptSuggestion.title
+                predictionHint.stringValue = "请在「快捷键」中绑定「\(missing)」。"
+            } else {
+                predictionHint.stringValue = "文中或文末\(triggers.joined(separator: " 或 ")) 调出，\(accept.label) 接受，Esc 关闭。"
+            }
+        } else {
+            let next = shortcuts.label(for: .nextPage), previous = shortcuts.label(for: .previousPage)
+            predictionHint.stringValue = "按 \(next) 展开预测栏或下移，按 \(previous) 上移或在首行收起。"
+                + "每行数量由「通用」中的「每页候选数」决定。按数字或点击选词，Esc 关闭，空格正常输入。"
+        }
     }
 
     func refresh() {
         refreshSystemIntegration()
-        refreshShortcutHints()
         refreshSentenceMode()
         refreshTheme()
         do {
@@ -524,6 +542,7 @@ final class PinyinSettingsPane: NSObject {
             correctionToggle.state = settings.offlineCorrectionEnabled ? .on : .off
             followupCorrectionToggle.state = settings.followupCorrectionEnabled ? .on : .off
             predictionToggle.state = settings.predictionEnabled ? .on : .off
+            inlinePredictionToggle.state = settings.inlinePredictionEnabled ? .on : .off
             predictionCountMenu.selectItem(withTag: settings.predictionCount)
             continuationToggle.state = settings.continuousPredictionEnabled ? .on : .off
             neuralRerankToggle.state = settings.neuralRerankEnabled ? .on : .off
@@ -562,6 +581,11 @@ final class PinyinSettingsPane: NSObject {
         manageButton.isEnabled = store != nil
         lexiconPage?.reload()
         updateImportButton()
+    }
+
+    @objc private func openModelNotice() {
+        guard let file = Bundle.main.resourceURL?.appendingPathComponent("Licenses/VimeML.txt") else { return }
+        NSWorkspace.shared.open(file)
     }
 
     @objc private func showPersonalLexicon() {
@@ -747,9 +771,14 @@ final class PinyinSettingsPane: NSObject {
     }
 
     private func updatePredictionControls() {
-        for control in [predictionCountMenu, continuationToggle] {
-            control.isEnabled = store != nil && predictionToggle.state == .on
-        }
+        let enabled = store != nil && predictionToggle.state == .on
+        inlinePredictionToggle.isEnabled = enabled
+        let floating = inlinePredictionToggle.state == .on
+        continuationRow.isHidden = floating
+        continuationToggle.isEnabled = enabled && !floating
+        predictionCountRow.isHidden = floating
+        predictionCountMenu.isEnabled = enabled && !floating
+        refreshShortcutHints()
         let habits = (try? store?.predictionHabitCount()) ?? 0
         clearHabitsButton.title = habits > 0 ? "清除 \(habits) 条…" : "清除…"
         clearHabitsButton.isEnabled = store != nil && habits > 0
@@ -802,6 +831,7 @@ final class PinyinSettingsPane: NSObject {
             case correctionToggle: try store.setOfflineCorrectionEnabled(sender.state == .on)
             case followupCorrectionToggle: try store.setFollowupCorrectionEnabled(sender.state == .on)
             case predictionToggle: try store.setPredictionEnabled(sender.state == .on)
+            case inlinePredictionToggle: try store.setInlinePredictionEnabled(sender.state == .on)
             case predictionCountMenu: try store.setPredictionCount(predictionCountMenu.selectedTag())
             case continuationToggle: try store.setContinuousPredictionEnabled(sender.state == .on)
             default: return

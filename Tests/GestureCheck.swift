@@ -12,6 +12,19 @@ enum GestureCheck {
         precondition(settings.gestures(for: .convert) == GestureAction.convert.standards)
         precondition(settings.gestures(for: .menu) == GestureAction.menu.standards)
         precondition(settings.gestures(for: .dictate) == GestureAction.dictate.standards)
+        precondition(settings.gesture(for: .completion) == .init(key: .backtab, gesture: .single))
+        precondition(settings.gesture(for: .completion, slot: 1) == .init(key: .unbound, gesture: .double))
+        precondition(settings.usesCompletionBacktab && GestureAction.completion.allowedGestures == [.single, .double])
+        try settings.setGesture(.init(key: .shift, gesture: .double), for: .completion, slot: 1)
+        let saved = ShortcutSettings(databaseURL: db)
+        precondition(saved.usesShiftGesture && saved.usesCompletionBacktab)
+        precondition(saved.gestureActions(for: ShortcutKey.shift.chord) == [.double: .completion])
+        do {
+            try settings.setGesture(.init(key: .shift, gesture: .hold), for: .dictate)
+            preconditionFailure("不能占用长按 Shift")
+        } catch is ShortcutSettingsError {}
+        try settings.setGesture(.init(key: .globeKey, gesture: .double), for: .completion, slot: 1)
+        precondition(!settings.usesShiftGesture)
         let optCmdSpace = ShortcutKey(kVK_Space, "空格", modifiers: [.command, .option])
         precondition(settings.gesture(for: .menu, slot: 0) == .init(key: .languageKey, gesture: .double))
         precondition(settings.gesture(for: .menu, slot: 1) == .init(key: .unbound, gesture: .single))
@@ -23,6 +36,15 @@ enum GestureCheck {
         // Action menu allows single Opt+Cmd+Space in slot 2 while keeping double 中/英 in slot 1.
         try settings.setGesture(.init(key: optCmdSpace, gesture: .single), for: .menu, slot: 1)
         let reopened = ShortcutSettings(databaseURL: db)
+        precondition(reopened.gestureActions(for: ShortcutKey.globeKey.chord) == [.double: .completion, .hold: .dictate])
+        do {
+            try settings.setGesture(.init(key: .backtab, gesture: .single), for: .menu, slot: 1)
+            preconditionFailure("联想补全应检查手势冲突")
+        } catch is ShortcutSettingsError {}
+        do {
+            try settings.setGesture(.init(key: .backtab, gesture: .hold), for: .completion)
+            preconditionFailure("联想补全不应允许长按")
+        } catch is ShortcutSettingsError {}
         precondition(reopened.gesture(for: .menu, slot: 0) == .init(key: .languageKey, gesture: .double))
         precondition(reopened.gesture(for: .menu, slot: 1) == .init(key: optCmdSpace, gesture: .single))
         precondition(reopened.gestureActions(for: optCmdSpace.chord) == [.single: .menu])
@@ -57,7 +79,7 @@ enum GestureCheck {
                                         for: action, slot: slot)
             }
         }
-        precondition(!settings.usesLanguageKey && !settings.usesGlobeGesture)
+        precondition(!settings.usesLanguageKey && !settings.usesGlobeGesture && !settings.usesCompletionBacktab)
 
         let detector = ShortcutGestureRecognizer()
         var result: [String] = []
@@ -91,6 +113,27 @@ enum GestureCheck {
         }
         wait(0.45); detector.cancel()
         precondition(cancellations == 1 && !detector.up("F20") && result == ["dictate"])
+
+        var shift = ShiftTapState()
+        func edge(_ code: Int, _ flags: NSEvent.ModifierFlags, _ time: TimeInterval,
+                  type: NSEvent.EventType = .flagsChanged) -> ShiftTapState.Edge? {
+            let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: time,
+                                        windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+                                        isARepeat: false, keyCode: UInt16(code))!
+            return shift.consume(event)
+        }
+        for key in [kVK_Shift, kVK_RightShift] {
+            precondition(edge(key, .shift, 1) == nil && edge(key, .shift, 1) == nil)
+            precondition(edge(key, [], 1.08) == .tap && edge(key, [], 1.08) == nil)
+            precondition(edge(key, .shift, 2) == nil && edge(key, [], 2.6) == .cancelled)
+            for chord in [kVK_ANSI_A, kVK_LeftArrow, kVK_Tab] {
+                precondition(edge(key, .shift, 3) == nil && edge(chord, .shift, 3.02, type: .keyDown) == .cancelled)
+                precondition(edge(key, [], 3.06) == nil)
+            }
+            precondition(edge(key, [.shift, .command], 4) == .cancelled && edge(key, [], 4.1) == nil)
+        }
+        precondition(edge(kVK_Shift, .shift, 5) == nil && edge(kVK_RightShift, .shift, 5.03) == .cancelled)
+        precondition(edge(kVK_RightShift, .shift, 5.06) == nil && edge(kVK_Shift, [], 5.09) == .cancelled)
 
         let src = CapsLockMapping.source, dst = CapsLockMapping.destination
         let userCaps = [src: CapsLockMapping.caps, dst: 0x7000000E0]

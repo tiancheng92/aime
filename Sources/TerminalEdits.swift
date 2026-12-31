@@ -43,15 +43,19 @@ final class TerminalEdits {
         self.foreground = foreground
     }
 
+    // The shell can report focus after prediction has started, even with Tab completion off.
+    static var terminalFocused: Bool {
+        if AppInputModeSession.terminalFocused { return true }
+        guard let prompt = shared.current else { return false }
+        return prompt.host == shared.foreground()?.0
+    }
+
     static func forClient(_ client: CompositionTarget) -> TerminalEdits? {
-        guard case .system(let host) = client, let (pid, _) = shared.foreground() else { return nil }
-        // The ZLE input event is also available when Tab completion is off.
-        if shared.current?.host == pid { return shared }
-        // Never treat the scrollback of a known terminal as a writable document.
-        if AppInputModeSession.terminalFocused { return shared }
-        // Both terminal preferences may be off. Probe on an explicit action,
-        // outside the key callback, without querying a URL or terminal text.
-        guard AXIsProcessTrusted() else { return nil }
+        guard case .system(let host) = client else { return nil }
+        if terminalFocused { return shared }
+        // Both terminal preferences may be off. Probe outside the key callback,
+        // without querying a URL or terminal text.
+        guard AXIsProcessTrusted(), let (pid, _) = shared.foreground() else { return nil }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.08)
         switch InputFocus.read(app, request: .init(terminal: true)).terminal {

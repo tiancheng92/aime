@@ -38,6 +38,23 @@ enum SettingsWindowCheck {
         }
     }
 
+    // performClick bypasses the radio cell's hit testing. Send a press and
+    // release through the window so the picture, label and edges all count.
+    private static func click(_ button: NSButton, at point: NSPoint) {
+        let window = button.window!
+        func event(_ type: NSEvent.EventType) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: button.convert(point, to: nil), modifierFlags: [],
+                               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                               context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+        }
+        let press = event(.leftMouseDown)
+        NSApp.postEvent(event(.leftMouseUp), atStart: true)
+        window.sendEvent(press)
+        if let release = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) {
+            window.sendEvent(release)
+        }
+    }
+
     private static func checkCandidateTheme(_ page: [NSView]) {
         let buttons = page.compactMap { $0 as? ThemeSwatch }
         precondition(buttons.map(\.title) == ["冰蓝光轨", "琥珀点阵", "极光流纱", "量子电路", "霓虹频谱"])
@@ -45,21 +62,6 @@ enum SettingsWindowCheck {
         precondition(buttons.filter { $0.state == .on }.map(\.theme) == [.ice] && CandidateTheme.current == .ice)
         let preview = page.compactMap { $0 as? SettingsCandidatePreview }.first!
         let window = preview.window!
-        // performClick bypasses the radio cell's hit testing. Send a press and
-        // release through the window so the picture, label and edges all count.
-        func click(_ button: ThemeSwatch, at point: NSPoint) {
-            func event(_ type: NSEvent.EventType) -> NSEvent {
-                NSEvent.mouseEvent(with: type, location: button.convert(point, to: nil), modifierFlags: [],
-                                   timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                                   context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
-            }
-            let press = event(.leftMouseDown)
-            NSApp.postEvent(event(.leftMouseUp), atStart: true)
-            window.sendEvent(press)
-            if let release = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) {
-                window.sendEvent(release)
-            }
-        }
         let selection = preview.layer!.sublayers!.first { $0.name == "candidate-selection" }!
         let face = selection.sublayers!.first { $0.name == "candidate-key-face" }!
         let rail = selection.sublayers!.first { $0.name == "candidate-light-rail" }!
@@ -571,6 +573,12 @@ enum SettingsWindowCheck {
             CREATE TABLE app_input_rules(bundle_id TEXT PRIMARY KEY COLLATE NOCASE,name TEXT NOT NULL,mode TEXT NOT NULL,
                                          prediction_disabled INTEGER NOT NULL DEFAULT 0);
             INSERT INTO app_input_rules VALUES('example.legacy','旧应用','english',1);
+            CREATE TABLE pinyin_preferences(name TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO pinyin_preferences VALUES('prediction_count','7');
+            CREATE TRIGGER pinyin_preferences_revision_v1_INSERT AFTER INSERT ON pinyin_preferences
+            WHEN NEW.name='prediction_count' BEGIN UPDATE pinyin_cache_versions SET settings=settings+1; END;
+            CREATE TRIGGER pinyin_preferences_revision_v1_UPDATE AFTER UPDATE ON pinyin_preferences
+            WHEN NEW.name='prediction_count' BEGIN UPDATE pinyin_cache_versions SET settings=settings+1; END;
             """, nil, nil, nil) == SQLITE_OK)
         sqlite3_close(db)
         let store = try PinyinLexicon(url: url, domainDatabaseURL: nil)
@@ -578,6 +586,15 @@ enum SettingsWindowCheck {
         precondition(rules == [AppInputRule(bundleID: "example.legacy", name: "旧应用", mode: .english)])
         let initial = try store.candidateSettings()
         precondition(!initial.predictionEnabled, "旧配置未保存全局预测偏好时应默认关闭")
+        precondition(initial.inlinePredictionEnabled && initial.predictionCount == 7)
+        let writer = try PinyinLexicon(url: url, domainDatabaseURL: nil)
+        for enabled in [false, true] {
+            try writer.setInlinePredictionEnabled(enabled)
+            var expected = initial
+            expected.inlinePredictionEnabled = enabled
+            let updated = try store.candidateSettings()
+            precondition(updated == expected, "旧库行内预测开关应跨连接生效并保留其它设置")
+        }
         precondition(initial.followupCorrectionEnabled, "旧配置未保存后文纠错偏好时应默认开启")
         for invalid in [0, 21] {
             do { try store.setPredictionCount(invalid); preconditionFailure("越界预测数量被保存") }
@@ -625,17 +642,25 @@ enum SettingsWindowCheck {
             popup.selectItem(withTitle: title)
             precondition(popup.sendAction(popup.action, to: popup.target))
         }
-        let sentence = menu("整句建议"), count = menu("预测数量")
+        let sentence = menu("整句建议")
+        func visibleCount() -> NSPopUpButton? {
+            root.layoutSubtreeIfNeeded()
+            return views(root).compactMap { $0 as? NSPopUpButton }.first {
+                $0.accessibilityLabel() == "预测数量" && !$0.isHiddenOrHasHiddenAncestor
+            }
+        }
         let correction = buttons.first { $0.title == "智能纠错" }!
         let followup = buttons.first { $0.title == "后文纠错" }!
         let prediction = buttons.first { $0.title == "上屏预测" }!
+        let inline = buttons.first { $0.title == "悬浮补全" }!
         let continuous = buttons.first { $0.title == "连续预测" }!
-        for control in [sentence, count, correction, followup, prediction, continuous] {
+        for control in [sentence, correction, followup, prediction, inline] {
             let rect = control.convert(control.bounds, to: root)
             precondition(!rect.isEmpty && root.visibleRect.contains(rect))
         }
         precondition(sentence.isEnabled && correction.isEnabled && prediction.isEnabled && prediction.state == .off)
-        precondition(!count.isEnabled && !continuous.isEnabled && continuous.state == .on)
+        precondition(visibleCount() == nil && !continuous.isEnabled && continuous.state == .on)
+        precondition(!inline.isEnabled && inline.state == .on)
         precondition(sentence.itemTitles == ["关闭", "仅本机", "仅云端", "本机优先", "云端优先"] && sentence.titleOfSelectedItem == "本机优先")
         let cloud = views(aiView).compactMap { $0 as? NSButton }
         let manual = cloud.first { $0.title == "允许通过「直接转换」手势请求 AI 候选" }!
@@ -661,13 +686,23 @@ enum SettingsWindowCheck {
         expected.followupCorrectionEnabled = false
         let withoutFollowup = try store.candidateSettings()
         precondition(withoutFollowup == expected && initial.matchesConversionSettings(withoutFollowup))
-        precondition(initial.predictionCount == 3 && count.selectedTag() == 3)
-        precondition(PinyinCandidateSettings.predictionCounts == 1...20)
-        precondition(count.itemTitles == PinyinCandidateSettings.predictionCounts.map { String($0) })
         let clearHabits = buttons.first { $0.accessibilityLabel() == "清除预测习惯" }!
         try store.recordPredictionHabit(after: "请", next: "查收", weight: 2)
         prediction.performClick(nil)
-        precondition(prediction.state == .on && count.isEnabled && continuous.isEnabled)
+        precondition(prediction.state == .on && inline.isEnabled && visibleCount() == nil && continuous.isHiddenOrHasHiddenAncestor)
+        precondition(views(root).compactMap { $0 as? NSTextField }.contains {
+            !$0.isHiddenOrHasHiddenAncestor && $0.stringValue.contains("Shift + Tab") && $0.stringValue.contains("Esc")
+        })
+        precondition(!views(root).compactMap { $0 as? NSTextField }.contains {
+            !$0.isHiddenOrHasHiddenAncestor && ($0.stringValue == "预测数量" || $0.stringValue.contains("展开预测栏"))
+        })
+        inline.performClick(nil)
+        precondition(!continuous.isHiddenOrHasHiddenAncestor && continuous.isEnabled)
+        guard let count = visibleCount() else { preconditionFailure("关闭行内预测后没有恢复预测数量") }
+        precondition(count.isEnabled && root.visibleRect.contains(count.convert(count.bounds, to: root)))
+        precondition(initial.predictionCount == 3 && count.selectedTag() == 3)
+        precondition(PinyinCandidateSettings.predictionCounts == 1...20)
+        precondition(count.itemTitles == PinyinCandidateSettings.predictionCounts.map { String($0) })
         precondition(clearHabits.isEnabled && clearHabits.title == "清除 1 条…", "预测习惯按钮未显示条数：\(clearHabits.title)")
         let window = root.window!
         clearHabits.performClick(nil)
@@ -683,8 +718,12 @@ enum SettingsWindowCheck {
         precondition(remaining == 0 && window.attachedSheet == nil, "确认后未清除预测习惯")
         precondition(!clearHabits.isEnabled && clearHabits.title == "清除…")
         choose(count, "20")
+        inline.performClick(nil)
+        precondition(visibleCount() == nil)
         let maximum = try store.candidateSettings()
         precondition(maximum.predictionEnabled && maximum.predictionCount == 20 && maximum.pageSize == initial.pageSize)
+        inline.performClick(nil)
+        precondition(visibleCount()?.selectedTag() == 20)
         correction.performClick(nil)
         let corrected = try store.candidateSettings()
         precondition(!corrected.offlineCorrectionEnabled && corrected.pinyinCorrectionHintEnabled && corrected.neuralRerankEnabled)
@@ -698,13 +737,15 @@ enum SettingsWindowCheck {
         continuous.performClick(nil)
         prediction.performClick(nil)
         let disabled = try store.candidateSettings()
-        precondition(!disabled.predictionEnabled && !disabled.continuousPredictionEnabled)
+        precondition(!disabled.predictionEnabled && !disabled.inlinePredictionEnabled && !disabled.continuousPredictionEnabled)
         precondition(disabled.predictionCount == 1 && initial.matchesConversionSettings(disabled))
-        precondition(!count.isEnabled && !continuous.isEnabled)
+        precondition(!inline.isEnabled && !count.isEnabled && !continuous.isEnabled)
         prediction.performClick(nil)
         precondition(count.isEnabled && continuous.isEnabled && continuous.state == .off)
-        continuous.performClick(nil)
+        precondition(inline.isEnabled && inline.state == .off)
         choose(count, "3")
+        continuous.performClick(nil)
+        inline.performClick(nil)
         prediction.performClick(nil)
         precondition(!count.isEnabled && !continuous.isEnabled)
         let restored = try store.candidateSettings()
@@ -780,12 +821,16 @@ enum SettingsWindowCheck {
         let restored = controller.menu()!
         precondition(restored.items[3].state == .off && restored.items.last?.title == "历史示例")
         let item = menu.items[0]
+        _ = SettingsWindow.shared
+        let window = app.windows.first { $0.title == "AIME 设置" }!
+        let tabs = views(window.contentView!).compactMap { $0 as? NSTabView }.first!
+        precondition(!tabs.bounds.isEmpty && tabs.selectedTabViewItem?.view?.bounds.size == tabs.contentRect.size,
+                     "首次显示前，首页应已获得标签容器的实际尺寸")
         _ = controller.perform(item.action!, with: item)
 
         func settingsWindows() -> [NSWindow] {
             app.windows.filter { $0.isVisible && $0.styleMask.contains(.titled) }
         }
-        let window = settingsWindows().first!
         defer { window.close() }
         precondition(!window.styleMask.contains(.resizable), "设置窗口应禁止变更大小")
         precondition(window.standardWindowButton(.zoomButton)?.isEnabled == false, "设置窗口应禁止最大化")
@@ -795,9 +840,21 @@ enum SettingsWindowCheck {
                          "设置入口打开了另一个窗口")
         }
         precondition(window.title == "AIME 设置")
+        func checkFirstClick() {
+            let controls = views(window.contentView!)
+            let search = controls.compactMap { $0 as? NSSearchField }.first { $0.accessibilityLabel() == "搜索设置" }!
+            precondition(search.currentEditor() != nil && window.firstResponder === search.currentEditor(),
+                         "打开设置后应直接建立搜索框焦点")
+            for title in ["快捷键", "通用"] {
+                let button = controls.compactMap { $0 as? NSButton }.first { $0.identifier?.rawValue == "sidebar." + title }!
+                click(button, at: NSPoint(x: button.bounds.midX, y: button.bounds.midY))
+                precondition(tabs.selectedTabViewItem?.label == title && search.currentEditor() == nil,
+                             "未点搜索框时，侧栏第一次点击应能切换到\(title)")
+            }
+        }
+        checkFirstClick()
         SettingsWindow.shared.show()
         checkSingleWindow()
-        let tabs = views(window.contentView!).compactMap { $0 as? NSTabView }.first!
         precondition(tabs.tabViewItems.map(\.label) == ["通用", "拼音", "词库", "按应用设置", "终端", "快捷键", "AI 服务", "AI 功能", "语音输入", "MCP 接入", "使用统计"])
         precondition(window.toolbar == nil && window.contentLayoutRect.width >= 960, "设置窗口应改用侧边栏并放大")
 
@@ -1102,6 +1159,10 @@ enum SettingsWindowCheck {
                 let convertType1 = popups.first { $0.accessibilityLabel() == "直接转换／换词第 1 条触发手势" }!
                 let menuType1 = popups.first { $0.accessibilityLabel() == "动作菜单第 1 条触发手势" }!
                 let menuType2 = popups.first { $0.accessibilityLabel() == "动作菜单第 2 条触发手势" }!
+                let completionTypes = popups.filter { $0.accessibilityLabel()?.hasPrefix("联想补全第") == true }
+                precondition(completionTypes.count == 2 && completionTypes.allSatisfy {
+                    $0.itemTitles == ["单按", "双按"] && $0.isEnabled
+                })
                 let dictateType1 = popups.first { $0.accessibilityLabel() == "听写第 1 条触发手势" }!
                 let dictateType2 = popups.first { $0.accessibilityLabel() == "听写第 2 条触发手势" }!
                 precondition(convertType1.itemTitles == ["单按", "双按"] && convertType1.isEnabled)
@@ -1119,6 +1180,27 @@ enum SettingsWindowCheck {
                                                 charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(code))!
                     window.sendEvent(event)
                 }
+                let primary = buttons.first { $0.accessibilityLabel() == "更改联想补全第 1 条手势键位" }!
+                let secondary = buttons.first { $0.accessibilityLabel() == "更改联想补全第 2 条手势键位" }!
+                precondition(primary.title == "⇧Tab" && secondary.title == "未绑定")
+                secondary.performClick(nil)
+                press(.flagsChanged, kVK_Shift, .shift)
+                precondition(secondary.title == "取消录入")
+                press(.keyDown, kVK_F17, .shift)
+                press(.flagsChanged, kVK_Shift, [])
+                precondition(ShortcutSettings.shared.gesture(for: .completion, slot: 1).key.chord
+                             == ShortcutKey(kVK_F17, "F17", modifiers: .shift).chord)
+                secondary.performClick(nil)
+                press(.flagsChanged, kVK_RightShift, .shift)
+                press(.flagsChanged, kVK_RightShift, [])
+                precondition(primary.title == "⇧Tab" && secondary.title == "Shift")
+                precondition(ShortcutSettings.shared.gesture(for: .completion, slot: 1) == .init(key: .shift, gesture: .double))
+                secondary.performClick(nil)
+                press(.keyDown, kVK_F17, .control)
+                let binding = ShortcutSettings.shared.gesture(for: .completion, slot: 1)
+                precondition(binding.gesture == .double && binding.key.chord == ShortcutKey(kVK_F17, "F17", modifiers: .control).chord)
+                buttons.first { $0.accessibilityLabel() == "清除联想补全第 2 条手势绑定" }!.performClick(nil)
+                precondition(secondary.title == "未绑定" && primary.title == "⇧Tab")
                 clear.performClick(nil)
                 dictate.performClick(nil)
                 press(.flagsChanged, kVK_Function, .function)
@@ -1400,6 +1482,7 @@ enum SettingsWindowCheck {
         precondition(settingsWindows().isEmpty)
         SettingsWindow.shared.show()
         checkSingleWindow()
+        checkFirstClick()
         let input = tabs.tabViewItems.first { $0.label == "通用" }!
         let inputs = views(input.view!).compactMap { $0 as? NSPopUpButton }
         precondition(inputs.first { $0.accessibilityLabel() == "每页候选数" }?.selectedTag() == 4)
@@ -1408,8 +1491,9 @@ enum SettingsWindowCheck {
         let predictionCount = typingButtons.compactMap { $0 as? NSPopUpButton }.first { $0.accessibilityLabel() == "预测数量" }
         precondition(typingButtons.first { $0.title == "后文纠错" }?.state == .off)
         precondition(typingButtons.first { $0.title == "上屏预测" }?.state == .on)
-        precondition(typingButtons.first { $0.title == "连续预测" }?.isEnabled == true)
-        precondition(predictionCount?.isEnabled == true && predictionCount?.selectedTag() == 20)
+        precondition(typingButtons.first { $0.title == "连续预测" }?.isHiddenOrHasHiddenAncestor == true)
+        precondition(typingButtons.first { $0.title == "悬浮补全" }?.state == .on)
+        precondition(predictionCount?.isHiddenOrHasHiddenAncestor != false)
         let pinyin = tabs.tabViewItems.first { $0.label == "词库" }!
         tabs.selectTabViewItem(pinyin)
         let menus = views(pinyin.view!).compactMap { $0 as? NSPopUpButton }
@@ -1495,6 +1579,7 @@ enum SettingsWindowCheck {
         precondition(results("浏览器 地址栏") == ["按应用设置"])
         for theme in CandidateTheme.allCases { precondition(results("皮肤 " + theme.title) == ["通用"]) }
         precondition(results("api key") == ["AI 服务"] && results("快捷键 反查") == ["快捷键"])
+        precondition(results("联想补全 双按") == ["快捷键"])
         precondition(results("不存在的功能").isEmpty && tabs.selectedTabViewItem?.label == "通用")
         _ = command(accept)
         precondition(tabs.selectedTabViewItem?.label == "通用" && search.stringValue == "不存在的功能")
@@ -1505,6 +1590,8 @@ enum SettingsWindowCheck {
         precondition(tabs.selectedTabViewItem?.view is TerminalSettingsPane && search.stringValue.isEmpty)
         precondition(window.performKeyEquivalent(with: find))
         precondition(results("上屏预测") == ["拼音"])
+        precondition(results("行内预测") == ["拼音"])
+        precondition(results("悬浮补全") == ["拼音"])
         precondition(SettingsWindow.shared.control(search, textView: search.currentEditor() as! NSTextView,
                                                   doCommandBy: #selector(NSResponder.insertNewline(_:))))
         precondition(tabs.selectedTabViewItem?.label == "拼音" && search.stringValue.isEmpty)

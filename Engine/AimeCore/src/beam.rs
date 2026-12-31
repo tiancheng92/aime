@@ -1,4 +1,4 @@
-//! One Zhiyi decode step. Swift still owns text, group state and EOS merging.
+//! One VimeML decode step. Swift still owns text, group state and EOS merging.
 
 use super::{INTERNAL, INVALID, TOO_SMALL, borrowed, valid_buffer};
 use std::{mem::MaybeUninit, panic::catch_unwind, ptr};
@@ -7,8 +7,8 @@ use std::{mem::MaybeUninit, panic::catch_unwind, ptr};
 #[path = "beam_tests.rs"]
 mod tests;
 
-const VOCAB: usize = 32_000;
-const MAX_ROWS: usize = 8;
+const VOCAB: usize = 12_288;
+const MAX_ROWS: usize = 16;
 const MAX_KEEP: usize = 24;
 
 #[repr(C)]
@@ -121,7 +121,7 @@ fn insert(next: &mut [AimeBeamPick], used: &mut usize, pick: AimeBeamPick) {
 }
 
 /// # Safety
-/// The caller keeps count row descriptors readable. Each borrows 32000 half
+/// The caller keeps count row descriptors readable. Each borrows 12288 half
 /// bit patterns and row.count native signed IDs (nullable when empty).
 /// The disjoint destination has capacity writable picks.
 #[unsafe(no_mangle)]

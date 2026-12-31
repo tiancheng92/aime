@@ -1,6 +1,6 @@
 import Foundation
 
-/// Run each scheme in a fresh process, with the same signed Rime and Core ML resources.
+/// Run each scheme in a fresh process, with the same signed Rime and VimeML resources.
 @main
 private enum CoreRerankTyping {
     static func main() throws {
@@ -12,7 +12,7 @@ private enum CoreRerankTyping {
         let resources = URL(fileURLWithPath: args[1], isDirectory: true)
         let files = FileManager.default
         for file in ["build/ai_pinyin_wanxiang.table.bin", "shuangpin-flypy.tsv", "pinyin-readings.sqlite3",
-                     "syllables.txt", "ZhiyiReranker.mlmodelc", "zhiyi_vocab.json", "zhiyi_ngram.bin"] {
+                     "syllables.txt", "vime-800m-q8.safetensors", "vime-vocab.json"] {
             precondition(files.isReadableFile(atPath: resources.appendingPathComponent(file).path), file)
         }
         let home = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

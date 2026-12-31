@@ -77,6 +77,7 @@ struct InputAnchor: Equatable {
     let before: String
     let after: String
     let selectedText: String?
+    var probedEnd = false
 }
 
 struct PolishSource: Equatable {
@@ -243,7 +244,7 @@ extension CompositionTarget {
     /// invalidates the outer handler even if IMK reuses the same proxy.
     @MainActor
     final class KeyReads {
-        fileprivate private(set) static var revision: UInt64 = 0
+        private(set) static var revision: UInt64 = 0
         static func invalidate() { revision &+= 1 }
         private let started = KeyReads.revision
         private let client: CompositionTarget
@@ -341,14 +342,14 @@ extension CompositionTarget {
         )
     }
 
-    func focusedElementLookup(timeout: Float = 0.10) -> FocusedElementLookup {
+    func focusedElementLookup(timeout: Float = 0.10, attribute: String = kAXFocusedUIElementAttribute) -> FocusedElementLookup {
         guard case .system = self, AXIsProcessTrusted(), let pid = activeSystemApplication?.processIdentifier else {
             return .untrusted
         }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, timeout)
         var value: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value)
+        let status = AXUIElementCopyAttributeValue(app, attribute as CFString, &value)
         guard status == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
             return .unavailable(status)
         }
@@ -648,14 +649,256 @@ extension CompositionTarget {
     /// IMK supplies the document anchor even without Accessibility permission. A focused element that is not
     /// a plain text field (a web area or custom editor) is treated the same way: only the anchor is checked.
     /// Secure fields never get predictions.
-    func predictionFocus() -> FocusedElementLookup {
+    func predictionFocus(inline: Bool = false) -> FocusedElementLookup {
         let focus = focusedElementLookup(timeout: 0.025)
+        // A custom editor can implement IMK without exporting an AX text element.
+        if inline, case .unavailable(let error) = focus,
+           [.attributeUnsupported, .notImplemented, .noValue].contains(error),
+           activeSystemApplication?.isActive == true { return .untrusted }
         guard case .element(let element) = focus else { return focus }
         do {
             return try accessibleActionField(from: element) == nil ? .untrusted : focus
         } catch {
             return .unavailable(.invalidUIElement)
         }
+    }
+
+    // Some web editors expose a document-relative caret only through their focused text field.
+    func completionOffset() -> Int? {
+        let caret = selection
+        guard caret.length == 0 else { return nil }
+        if caret.isDocumentRange, caret.location > 0 { return caret.location }
+        guard let element = focusedElement(timeout: 0.01), let field = try? accessibleActionField(from: element),
+              let range = field.selection, range.length == 0, range.location > 0 else { return nil }
+        return range.location
+    }
+
+    /// A cached draft can support a confirmed end, never an insertion between existing words.
+    func completionAnchor(in element: AXUIElement?, using reads: KeyReads? = nil,
+                          onFailure: (String) -> Void = { _ in }) -> InputAnchor? {
+        let reads = reads ?? KeyReads(self)
+        let ticket = KeyReads.revision
+        guard !TemporaryPrivacyMode.enabled, allowsAssistance else { return nil }
+        if case .trial(let editor) = self, !editor.isEditable || editor.selectedRanges.count != 1 { return nil }
+        let caret = reads.selection(in: self)
+        guard caret.length == 0, caret.isDocumentRange || caret.location == NSNotFound,
+              ticket == KeyReads.revision, !hasMarkedText(using: reads), ticket == KeyReads.revision else { return nil }
+        if let end = inlineAnchor(in: element, using: reads, onFailure: onFailure) { return end }
+        func visible(_ text: String) -> Bool {
+            text.unicodeScalars.contains { !$0.properties.isWhitespace && !$0.properties.isDefaultIgnorableCodePoint }
+        }
+        guard ticket == KeyReads.revision, !TemporaryPrivacyMode.enabled else { return nil }
+        if caret.isDocumentRange, caret.location > 0, let snapshot = anchor(using: reads),
+           ticket == KeyReads.revision, !TemporaryPrivacyMode.enabled,
+           snapshot.before.last?.isNewline == false, visible(snapshot.after) { return snapshot }
+        guard ticket == KeyReads.revision, !TemporaryPrivacyMode.enabled, let element,
+              let field = try? accessibleActionField(from: element),
+              field.attribute(kAXFocusedAttribute) as? Bool == true, let range = field.selection,
+              range.length == 0, range.location > 0, !caret.isDocumentRange || caret.location == 0 || caret == range,
+              let count = field.attribute(kAXNumberOfCharactersAttribute) as? Int,
+              count > range.location, count < NSNotFound else { return nil }
+        let left = min(128, range.location)
+        var right = min(32, count - range.location)
+        // Editor Kit counts two separators which aren't readable through AXStringForRange.
+        if count - range.location <= 32, count > 5,
+           Self.inlineFieldEnd(at: count - 5, count: count, classes: field.attribute("AXDOMClassList") as? [String],
+                               read: field.rangeText) != nil { right -= 5 }
+        guard right > 0, ticket == KeyReads.revision, !TemporaryPrivacyMode.enabled, allowsAssistance,
+              let text = field.rangeText(NSRange(location: range.location - left, length: left + right)),
+              field.selection == range, ticket == KeyReads.revision, visible(text.substring(from: left)) else { return nil }
+        return InputAnchor(selection: range, marked: reads.marked(in: self), before: text.substring(to: left),
+                           after: text.substring(from: left), selectedText: nil)
+    }
+
+    // Feishu Editor Kit counts two separators between three terminal markers only in AXNumberOfCharacters.
+    static func inlineFieldEnd(at caret: Int, count: Int, classes: @autoclosure () -> [String]?,
+                               read: (NSRange) -> NSString?) -> Int? {
+        guard caret > 0, count >= caret, count < NSNotFound - 2 else { return nil }
+        if count == caret { return caret }
+        guard count - caret == 5, classes()?.contains("editor-kit-container") == true,
+              read(NSRange(location: caret, length: 3)) == "\u{200B}\u{200B}\u{200B}" else { return nil }
+        return caret + 3
+    }
+
+    /// An empty context can mean a failed read. Only a confirmed end permits using the saved draft.
+    func inlineAnchor(in element: AXUIElement?, using reads: KeyReads? = nil,
+                      onFailure: (String) -> Void = { _ in }) -> InputAnchor? {
+        let ticket = KeyReads.revision
+        var current: Bool {
+            ticket == KeyReads.revision && !TemporaryPrivacyMode.enabled && allowsAssistance &&
+                ticket == KeyReads.revision
+        }
+        func reject(_ reason: String) -> InputAnchor? {
+            if current { onFailure(reason) }
+            return nil
+        }
+        guard current else { return nil }
+        let selected = reads?.selection(in: self) ?? selection
+        guard current, selected.location == NSNotFound || (selected.isDocumentRange && selected.length == 0)
+        else { return reject("选区未折叠") }
+        let mark = reads?.marked(in: self) ?? marked
+        guard current, mark.location == NSNotFound || mark.length == 0 else { return reject("仍有组字标记") }
+        func result(_ selection: NSRange, _ before: String, probedEnd: Bool = false) -> InputAnchor? {
+            guard current else { return nil }
+            return InputAnchor(selection: selection, marked: mark, before: before, after: "", selectedText: nil,
+                               probedEnd: probedEnd)
+        }
+        // A web view's IMK document and the focused editable field can have different lengths.
+        // Keep the selection, text and both end checks in the same field's UTF-16 coordinates.
+        func fieldEnd(requireReadableText: Bool = false) -> InputAnchor? {
+            guard let element, current, let field = try? accessibleActionField(from: element),
+                  field.attribute(kAXFocusedAttribute) as? Bool == true, current else { return reject("输入框未聚焦") }
+            guard let caret = field.selection, caret.length == 0, caret.location > 0 else { return reject("输入框选区不可用") }
+            guard !selected.isDocumentRange || selected.location == 0 || selected == caret else { return reject("输入框选区不一致") }
+            guard let count = field.attribute(kAXNumberOfCharactersAttribute) as? Int,
+                  let end = Self.inlineFieldEnd(at: caret.location, count: count,
+                                                classes: field.attribute("AXDOMClassList") as? [String],
+                                                read: field.rangeText) else { return reject("输入框未报告文末光标") }
+            for length in 1...2 {
+                guard current, field.rangeText(NSRange(location: end, length: length)) == nil else {
+                    return reject("输入框光标后仍有内容")
+                }
+            }
+            let size = min(128, caret.location)
+            guard current else { return nil }
+            let text = field.rangeText(NSRange(location: caret.location - size, length: size))
+            let probed = requireReadableText || end != caret.location
+            if probed {
+                // A web editor may expose a synthetic paragraph terminator through IMK. Never strip it by value.
+                guard text != nil, field.selectedMarkers != nil,
+                      field.rangeText(NSRange(location: end - 1, length: 2)) == nil else {
+                    return reject("无法核对输入框末字与文末")
+                }
+            }
+            guard current, field.selection == caret, field.attribute(kAXNumberOfCharactersAttribute) as? Int == count
+            else { return reject("输入框选区已变化") }
+            return result(caret, (text as String?) ?? "", probedEnd: probed)
+        }
+
+        var nativeEnd = false
+        let offset = selected.location
+        var missing = "应用未提供光标位置"
+        if selected.isDocumentRange {
+            let count = length(using: reads)
+            let mismatchedLength = (count ?? 0) > 0 && count != offset
+            if mismatchedLength && element == nil { return reject("光标位置与文档长度不符") }
+            guard current else { return nil }
+            // Some clients report a composition length or zero. A clamped read must end exactly here.
+            var suffix = NSRange(location: NSNotFound, length: 0)
+            if case .system(let host) = self {
+                let tail = host.string(from: NSRange(location: offset, length: 1), actualRange: &suffix) as NSString?
+                guard current else { return nil }
+                if (tail?.length ?? 0) > 0 || (suffix.isDocumentRange && NSMaxRange(suffix) > offset) {
+                    if element != nil { return fieldEnd(requireReadableText: true) }
+                    return reject("应用读到光标后有内容")
+                }
+                if mismatchedLength { return fieldEnd(requireReadableText: true) }
+            }
+            missing = offset == 0 ? "应用返回起始位置，未确认文末" : "应用未提供文末范围"
+            nativeEnd = offset > 0 && (count == offset || suffix == selected)
+            let size = min(128, offset)
+            let prefix = NSRange(location: offset - size, length: size)
+            if nativeEnd {
+                let before = adjacentText(in: prefix, preceding: true)
+                guard current else { return nil }
+                if !before.isEmpty { return result(selected, before) }
+            } else if offset > 0, offset < NSNotFound - 2, case .system(let host) = self {
+                // Some editors reject a read starting at EOF but clip one spanning it. Include a full surrogate pair.
+                let request = NSRange(location: prefix.location, length: size + 2)
+                var actual = NSRange(location: NSNotFound, length: 0)
+                let text = host.string(from: request, actualRange: &actual) as NSString?
+                guard current else { return nil }
+                if (text?.length ?? 0) > size || (actual.isDocumentRange && NSMaxRange(actual) > offset) {
+                    return reject("跨光标读取时发现后文")
+                }
+                // IMK may relay the clipped range without the string, or drop the range but relay the attributed text.
+                var confirmed: NSString?
+                if actual == prefix {
+                    if let text, text.length == size { confirmed = text }
+                    else if text == nil, let exact = read(prefix), exact.range == prefix { confirmed = exact.text }
+                    missing = "文末范围与正文不匹配"
+                } else if let run = host.attributedSubstring(from: request), current {
+                    if run.length > size { return reject("光标后仍有内容") }
+                    missing = run.length == size ? "无法核对文末正文" : "应用只返回部分文末正文"
+                    if run.length == size, let exact = read(prefix), current, exact.range == prefix,
+                       run.string.utf8.elementsEqual((exact.text as String).utf8) {
+                        confirmed = exact.text
+                    }
+                } else if element == nil, actual == NSRange(), suffix == NSRange(), current {
+                    // WeChat returns {0,0} on overlong reads. Probe both sides now, without a prior caret move.
+                    missing = "无法核对文末边界"
+                    var end = NSRange(location: NSNotFound, length: 0)
+                    let last = NSRange(location: offset - 1, length: 1)
+                    let crossing = host.string(from: NSRange(location: last.location, length: 2), actualRange: &end)
+                    guard current else { return nil }
+                    if crossing == nil, end == NSRange(), let exact = read(prefix), current, exact.range == prefix,
+                       let lastUnit = read(last), current, lastUnit.range == last,
+                       lastUnit.text.character(at: 0) == exact.text.character(at: size - 1) {
+                        confirmed = exact.text
+                    }
+                } else if actual == request {
+                    missing = "应用拒绝跨文末读取"
+                } else if actual.location != NSNotFound {
+                    missing = actual.length == 0 ? "应用返回空白范围" : "应用未返回可核对的正文"
+                }
+                guard current else { return nil }
+                if let confirmed {
+                    // A client can clip at the caret even in mid-text. A direct suffix always wins.
+                    var after = NSRange(location: NSNotFound, length: 0)
+                    let pair = host.string(from: NSRange(location: offset, length: 2), actualRange: &after)
+                    guard current else { return nil }
+                    if pair?.isEmpty == false || (after.isDocumentRange && NSMaxRange(after) > offset) {
+                        return reject("光标后仍有内容")
+                    }
+                    return result(selected, confirmed as String, probedEnd: true)
+                }
+            }
+        }
+
+        if element != nil { return fieldEnd() }
+        return nativeEnd ? result(selected, "") : reject(missing)
+    }
+
+    /// An opaque editor can reuse a field, window and offset for another document.
+    struct DraftIdentity: Equatable {
+        let window: AXUIElement
+        let field: AXUIElement
+        let markers: AXTextMarkerRange
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            CFEqual(lhs.field, rhs.field) && CFEqual(lhs.window, rhs.window) && CFEqual(lhs.markers, rhs.markers)
+        }
+    }
+
+    func draftIdentity(in element: AXUIElement?) -> DraftIdentity? {
+        guard let element, allowsAssistance, !TemporaryPrivacyMode.enabled,
+              let field = try? accessibleActionField(from: element),
+              let markers = field.selectedMarkers, let window = field.attribute(kAXWindowAttribute),
+              CFGetTypeID(window) == AXUIElementGetTypeID() else { return nil }
+        return DraftIdentity(window: window as! AXUIElement, field: element, markers: markers)
+    }
+
+    static func inlineCaret(in element: AXUIElement?, selection: NSRange) -> NSRect? {
+        guard let element, !IsSecureEventInputEnabled(), !TemporaryPrivacyMode.enabled,
+              let top = NSScreen.screens.first?.frame.maxY else { return nil }
+        let field = AccessibleTextField(element: element)
+        guard selection.length == 0, field.selection == selection else { return nil }
+        func bounds(_ attribute: String, _ parameter: CFTypeRef) -> NSRect? {
+            var rect = CGRect.zero
+            guard let value = field.parameter(attribute, parameter), CFGetTypeID(value) == AXValueGetTypeID(),
+                  AXValueGetValue(value as! AXValue, .cgRect, &rect), (5...256).contains(rect.height),
+                  (0...rect.height).contains(rect.width) else { return nil }
+            return NSRect(x: rect.minX, y: top - rect.maxY, width: rect.width, height: rect.height)
+        }
+        if let range = field.rangeValue(selection), let rect = bounds(kAXBoundsForRangeParameterizedAttribute, range) {
+            return rect
+        }
+        // Some web views expose geometry only through their collapsed text marker.
+        guard let markers = field.selectedMarkers,
+              CFEqual(AXTextMarkerRangeCopyStartMarker(markers), AXTextMarkerRangeCopyEndMarker(markers)),
+              let rect = bounds(kAXBoundsForTextMarkerRangeParameterizedAttribute, markers),
+              field.selection == selection else { return nil }
+        return rect
     }
 
     func isCurrent(_ source: PolishSource, allowTransientTimeout: Bool = false,

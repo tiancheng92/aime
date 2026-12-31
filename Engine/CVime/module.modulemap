@@ -1,0 +1,5 @@
+module CVime {
+    header "vime.h"
+    link "vime"
+    export *
+}

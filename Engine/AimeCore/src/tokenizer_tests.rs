@@ -524,3 +524,12 @@ fn empty_arrays_and_bad_pointer_contracts() {
     }
     assert_eq!(out, 42);
 }
+
+#[test]
+fn vime_preserves_whitespace_and_literal_special_tokens() {
+    let table = Table::new(&[("a", 3, -1.), ("▁", 4, -1.), ("a▁a", 5, -1.), ("<mask>", 6, -1.)]);
+    assert_eq!(
+        table.encode(2, &["a", "a a", "  a ", "<mask>"]).unwrap(),
+        [vec![3], vec![5], vec![4, 4, 3, 4], vec![6]]
+    );
+}

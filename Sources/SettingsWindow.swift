@@ -3,8 +3,9 @@ import Carbon
 import QuartzCore
 
 private final class ShortcutCaptureWindow: NSWindow {
-    var capture: ((NSEvent) -> Void)? { didSet { globe = GlobeKeyState() } }
+    var capture: ((NSEvent) -> Void)? { didSet { globe = GlobeKeyState(); shift = ShiftTapState() } }
     private var globe = GlobeKeyState()
+    private var shift = ShiftTapState()
     weak var settingsSearch: NSSearchField?
 
     override var canBecomeKey: Bool { true }
@@ -53,13 +54,14 @@ private final class ShortcutCaptureWindow: NSWindow {
             return
         }
         let edge = globe.consume(event)
+        let tappedShift = shift.consume(event) == .tap
         if ![.flagsChanged, .keyDown, .keyUp].contains(event.type) {
             super.sendEvent(event)
         } else if edge == .released {
             capture(event)
         } else if edge != nil || globe.isDown || event.keyCode == kVK_Function {
             return
-        } else if event.type == .flagsChanged, event.keyCode == kVK_CapsLock {
+        } else if tappedShift || (event.type == .flagsChanged && event.keyCode == kVK_CapsLock) {
             capture(event)
         } else if event.type == .keyDown {
             if !event.isARepeat { capture(event) }
@@ -387,7 +389,7 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSSea
                     CandidateTheme.allCases.map(\.title).joined(separator: " ")),
         Section(title: "拼音", symbol: "keyboard", color: .systemBlue,
                 summary: "选择输入方案，调整整句建议、纠错、上屏预测和模糊音。", group: "输入",
-                keywords: "全拼 双拼 小鹤 微软 搜狗 本机 云端 智能纠错 后文纠错 拼错 读音 神经重排 连续预测 下词 预测数量 预测习惯 声母 韵母"),
+                keywords: "全拼 双拼 小鹤 微软 搜狗 本机 云端 智能纠错 后文纠错 拼错 读音 神经重排 悬浮补全 文中 文末 Shift+Tab 行内预测 灰字 连续预测 下词 预测数量 预测习惯 声母 韵母"),
         Section(title: "词库", symbol: "character.book.closed", color: .systemOrange,
                 summary: "选择基础词库，管理个人常用词和专业术语。", group: "输入",
                 keywords: "系统词库 万象 Emoji 表情 个人词库 专业词库 自动收词 新词 管理词库 导入 UTF-8"),
@@ -398,8 +400,8 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSSea
                 summary: "设置终端输入模式、命令补全和 Shell 集成。", group: "输入",
                 keywords: "内置终端 英文直输 中文拼音 跟随应用 终端补全 补全设置 触发方式 Tab 触发 自动触发 本地项目候选 参数 路径 命令行 terminal Zsh Bash fish Shell 焦点上报 辅助功能"),
         Section(title: "快捷键", symbol: "command", color: .systemIndigo,
-                summary: "设置中英文切换、选词、AI 动作和听写手势。", group: "输入",
-                keywords: "键位 单按 双按 长按 地球键 Fn Caps Lock 按键 反查 重新组字 数字 翻页 直接转换 换词"),
+                summary: "设置中英文切换、选词、联想补全、AI 动作和听写手势。", group: "输入",
+                keywords: "键位 单按 双按 单击 双击 长按 地球键 Fn Caps Lock 按键 反查 重新组字 数字 翻页 直接转换 换词 触发联想 Shift+Tab"),
         Section(title: "AI 服务", symbol: "sparkles", color: .systemPurple,
                 summary: "连接云端模型，配置整句建议的触发方式和翻译语言。", group: "智能辅助",
                 keywords: "模型名称 接口地址 API Key 密钥 DeepSeek OpenAI OpenRouter 手动 自动建议 脱敏 隐私"),
@@ -471,6 +473,10 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSSea
         window.delegate = self
 
         tabs.tabViewType = .noTabsNoBorder
+        // AppKit selects and sizes the first page as soon as it is added.
+        root = makeShell()
+        window.contentView = root
+        root.layoutSubtreeIfNeeded()
         let pages: [NSView] = [pinyin.inputView, pinyin.view, pinyin.dictionaryView, apps, terminal, makeShortcutPage(),
                                ai.view, actions, ai.dictationView, mcp, usage]
         for (section, page) in zip(sections, pages) {
@@ -480,8 +486,6 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSSea
             tabs.addTabViewItem(item)
         }
         tabs.delegate = self
-        root = makeShell()
-        window.contentView = root
         NotificationCenter.default.addObserver(self, selector: #selector(changeTheme),
                                                name: .candidateThemeChanged, object: nil)
         select(sections[0].title)
@@ -576,7 +580,7 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSSea
             list.addArrangedSubview(message)
             message.isHidden = true
         }
-        window.initialFirstResponder = sidebarItems.first
+        window.initialFirstResponder = search
 
         let divider = NSBox()
         divider.boxType = .separator
@@ -774,13 +778,13 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSSea
 
         var gestureRows = [NSView]()
         for action in GestureAction.allCases {
-            var lines = [NSView]()
             let title = NSTextField(labelWithString: action.title)
             title.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
             let detail = SettingsLayout.caption(Self.gestureDetail(action))
             detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            lines.append(title)
-            lines.append(detail)
+            let heading = NSStackView(views: [title, detail])
+            heading.alignment = .firstBaseline
+            var lines: [NSView] = [heading]
             for slot in 0..<GestureAction.slotCount {
                 let tag = gestureControls.count
                 let slotLabel = NSTextField(labelWithString: "按键 \(slot + 1)")
@@ -820,9 +824,7 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSSea
             block.orientation = .vertical
             block.alignment = .leading
             block.spacing = 4
-            block.setCustomSpacing(2, after: title)
-            block.setCustomSpacing(5, after: detail)
-            detail.widthAnchor.constraint(equalTo: block.widthAnchor).isActive = true
+            heading.widthAnchor.constraint(equalTo: block.widthAnchor).isActive = true
             gestureRows.append(block)
         }
         SettingsLayout.group("快捷手势", symbol: "hand.tap.fill", tint: .systemIndigo, in: left, rows: gestureRows, rowSpacing: 6, spacingAfter: 8)
@@ -885,11 +887,12 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSSea
 
     private static func gestureDetail(_ action: GestureAction) -> String {
         switch action {
-        case .convert: return "把拼音或英文草稿转成中文，再按一次换词。"
-        case .menu: return "转换、润色、解释或翻译选中文字或当前句。"
-        case .dictate: return "按住说话，松开输入文字。仅支持长按。"
-        case .reconvert: return "选中文字后重新组字，按 Esc 恢复。没有选区时切换输入法。"
-        case .reopenCommit: return "上屏后直接恢复原按键和分段，按 Esc 保留原词。"
+        case .convert: return "拼音或英文转中文，再按换词。"
+        case .menu: return "转换、润色、解释或翻译选区或当前句。"
+        case .dictate: return "按住说话，松开输入文字。"
+        case .reconvert: return "重拼选中的中文，Esc 恢复原文。"
+        case .reopenCommit: return "恢复按键和分段，Esc 保留原词。"
+        case .completion: return "在中文模式下调出悬浮补全。"
         }
     }
 
@@ -897,7 +900,7 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSSea
         switch action {
         case .toggleEnglish: return "在中文与英文之间切换"
         case .commit: return "确认当前高亮的拼音候选词"
-        case .acceptSuggestion: return "接受整句建议或后文纠错"
+        case .acceptSuggestion: return "接受联想补全、整句建议或后文纠错"
         case .insertRaw: return "不转换，直接输入打出的字母"
         case .cancel: return "收起候选、取消拼音或关闭预测"
         case .previousPage: return "往回翻，或收起更多候选"
@@ -921,8 +924,9 @@ final class SettingsWindow: NSObject, NSTabViewDelegate, NSWindowDelegate, NSSea
         if selected === mcp { mcp.refresh() }
         let opening = !window.isVisible
         if window.isMiniaturized { window.deminiaturize(nil) }
-        NSApp.activate(ignoringOtherApps: true)
+        // The input method can be denied activation while it has no visible window.
         window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
         if opening, let page = tabs.selectedTabViewItem?.view {
             root.layoutSubtreeIfNeeded()
             selection.follow(sidebarItems.first { $0.isCurrent }, animated: false)

@@ -140,6 +140,19 @@ enum SettingsCheck {
         precondition(migratedV1.gesture(for: .menu, slot: 1) == .init(key: defaultMenuKey, gesture: .single))
         precondition(migratedV1.gesture(for: .dictate, slot: 0) == .init(key: ShortcutKey(kVK_F15, "F15"), gesture: .hold))
 
+        // A pre-completion database may already have assigned Shift-Tab to a different action.
+        precondition(sqlite3_open(v1URL.path, &v1) == SQLITE_OK)
+        precondition(sqlite3_exec(v1, """
+            DELETE FROM gesture_shortcuts WHERE action='completion';
+            UPDATE gesture_shortcuts SET chord='\(ShortcutKey.backtab.chord)', label='⇧Tab'
+            WHERE action='reopenCommit' AND slot=0;
+            """, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(v1)
+        let existing = ShortcutSettings(databaseURL: v1URL)
+        precondition(existing.loadError == nil && !existing.usesCompletionBacktab)
+        precondition(existing.gesture(for: .completion).key == .unbound)
+        precondition(existing.gestureActions(for: ShortcutKey.backtab.chord) == [.single: .reopenCommit])
+
         let unavailable = ShortcutSettings(databaseURL: directory)
         precondition(unavailable.loadError != nil && unavailable.action(for: space) == .commit)
         print("快捷键数据库检查通过（临时库）")

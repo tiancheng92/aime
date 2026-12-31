@@ -1832,6 +1832,7 @@ final class CandidateWindow: NSPanel {
     // The window can still be on screen for a few frames after a commit.
     private var isDismissing = false
     var isPresenting: Bool { isVisible && !isDismissing }
+    var isShowingCorrection: Bool { isPresenting && onCorrection != nil }
 
     static func makeCandidateFonts() -> (first: NSFont, other: NSFont) {
         let descriptor = CTFontDescriptorCreateWithNameAndSize("BabelStoneHan" as CFString, 15)

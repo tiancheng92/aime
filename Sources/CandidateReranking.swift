@@ -41,14 +41,14 @@ enum NativeLocalMenu {
         let longest: Int
     }
 
-    static func merge(base: [String], importedPrefix: Int, explicit: [String], mixed: [(String, String)],
+    static func merge(base: [String], priorityPrefix: Int, explicit: [String], mixed: [(String, String)],
                       terms: [String], input: String, limit: Int, importedEnglish: Bool,
                       completeFirst: Bool, noLocalWord: Bool) -> Selection? {
         let explicitEnd = base.count + explicit.count
         let mixedEnd = explicitEnd + mixed.count
         let count = mixedEnd + terms.count + 1
         guard count <= Int32.max, limit > 0 else { return nil }
-        let layout = AimeMenuLayout(imported_prefix: importedPrefix, base_end: base.count,
+        let layout = AimeMenuLayout(imported_prefix: priorityPrefix, base_end: base.count,
                                     explicit_end: explicitEnd, mixed_end: mixedEnd,
                                     flags: (importedEnglish ? 1 : 0) | (completeFirst ? 2 : 0) | (noLocalWord ? 4 : 0))
         var packet = Packet(count: count)

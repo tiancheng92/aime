@@ -7,4 +7,4 @@ fi
 # A previous installation may have stopped after creating the interpreter.
 # Pinned: the converted models and the conversion cache key depend on these exact versions.
 uv pip install --python "$venv/bin/python" \
-    torch==2.15.0 coremltools==9.0 safetensors==0.8.0 numpy==2.5.5 tokenizers==0.23.3
+    torch==2.15.0 numpy==2.5.5 sentencepiece==0.2.3 mlx==0.33.0 mlx-metal==0.33.0

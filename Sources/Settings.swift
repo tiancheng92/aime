@@ -103,7 +103,7 @@ enum ShortcutGesture: String, CaseIterable {
 }
 
 enum GestureAction: String, CaseIterable {
-    case convert, menu, dictate, reconvert, reopenCommit
+    case convert, menu, dictate, reconvert, reopenCommit, completion
     static let slotCount = 2
 
     var title: String {
@@ -113,12 +113,13 @@ enum GestureAction: String, CaseIterable {
         case .dictate: return "听写"
         case .reconvert: return "反查重新组字"
         case .reopenCommit: return "重选刚上屏的词"
+        case .completion: return "联想补全"
         }
     }
 
     var allowedGestures: [ShortcutGesture] {
         switch self {
-        case .convert, .menu, .reconvert, .reopenCommit: return [.single, .double]
+        case .convert, .menu, .reconvert, .reopenCommit, .completion: return [.single, .double]
         case .dictate: return [.hold]
         }
     }
@@ -142,13 +143,15 @@ enum GestureAction: String, CaseIterable {
                 GestureBinding(key: .unbound, gesture: .hold)
             ]
         case .reconvert:
-            // With nothing selected the key switches input sources.
             return [
                 GestureBinding(key: ShortcutKey(kVK_ANSI_Grave, "`", modifiers: .command), gesture: .single),
                 GestureBinding(key: .unbound, gesture: .double)
             ]
         case .reopenCommit:
             return [GestureBinding(key: .unbound, gesture: .single),
+                    GestureBinding(key: .unbound, gesture: .double)]
+        case .completion:
+            return [GestureBinding(key: .backtab, gesture: .single),
                     GestureBinding(key: .unbound, gesture: .double)]
         }
     }
@@ -164,6 +167,8 @@ struct GestureBinding: Equatable {
 }
 
 struct ShortcutKey: Equatable {
+    static let backtab = ShortcutKey(kVK_Tab, "Tab", modifiers: .shift)
+    static let shift = ShortcutKey(kVK_Shift, "Shift")
     static let globeKey = ShortcutKey(kVK_Function, "地球键（Fn）")
     static let languageKey = ShortcutKey(kVK_F20, "中/英")
     static let unbound = ShortcutKey(chord: "", label: "未绑定")
@@ -185,6 +190,10 @@ struct ShortcutKey: Equatable {
 
     init(event: NSEvent) {
         let code = Int(event.keyCode)
+        if code == kVK_Shift || code == kVK_RightShift {
+            self = .shift
+            return
+        }
         if code == kVK_Function {
             self.init(code, Self.globeKey.label, modifiers: event.modifierFlags)
             return
@@ -269,6 +278,7 @@ final class ShortcutSettings {
     private(set) var allGestureKeys = [ShortcutKey]()
     private(set) var usesLanguageKey = false
     private(set) var usesGlobeGesture = false
+    private(set) var usesShiftGesture = false
 
     private func indexBindings() {
         actionsByChord.removeAll(keepingCapacity: true)
@@ -278,6 +288,7 @@ final class ShortcutSettings {
         allGestureKeys = gestureSlots.values.flatMap { $0 }.map(\.key).filter { !$0.chord.isEmpty }
         usesLanguageKey = allGestureKeys.contains { $0.chord.hasPrefix("\(kVK_F20):") }
         usesGlobeGesture = allGestureKeys.contains { $0.chord == ShortcutKey.globeKey.chord }
+        usesShiftGesture = allGestureKeys.contains { $0.chord == ShortcutKey.shift.chord }
         gesturesByChord.removeAll(keepingCapacity: true)
         for action in GestureAction.allCases {
             for binding in gestures(for: action) where !binding.key.chord.isEmpty {
@@ -288,6 +299,11 @@ final class ShortcutSettings {
 
     func gestureActions(for chord: String) -> [ShortcutGesture: GestureAction] {
         gesturesByChord[chord] ?? [:]
+    }
+    // A global registration would swallow Shift-Tab even in an empty field or the terminal.
+    var usesCompletionBacktab: Bool {
+        guard let actions = gesturesByChord[ShortcutKey.backtab.chord] else { return false }
+        return actions.values.allSatisfy { $0 == .completion }
     }
     var onBindingsChanged: (() -> Void)?
     func key(for action: ShortcutAction) -> ShortcutKey? { bindings[action] }
@@ -505,6 +521,7 @@ final class ShortcutSettings {
 
     func set(_ key: ShortcutKey, for action: ShortcutAction) throws {
         guard database != nil else { throw ShortcutSettingsError(loadError ?? "无法打开快捷键数据库。") }
+        guard key.chord != ShortcutKey.shift.chord else { throw ShortcutSettingsError("请在「快捷手势」中设置 Shift。") }
         try execute("BEGIN IMMEDIATE")
         do {
             try reload()
@@ -528,6 +545,9 @@ final class ShortcutSettings {
 
     func setGesture(_ binding: GestureBinding, for action: GestureAction, slot: Int = 0) throws {
         guard database != nil else { throw ShortcutSettingsError(loadError ?? "无法打开快捷键数据库。") }
+        guard binding.key.chord != ShortcutKey.shift.chord || binding.gesture != .hold else {
+            throw ShortcutSettingsError("Shift 仅支持单按或双按。")
+        }
         guard (0..<GestureAction.slotCount).contains(slot) else {
             throw ShortcutSettingsError("快捷键槽位无效。")
         }

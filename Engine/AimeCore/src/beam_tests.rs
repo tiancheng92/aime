@@ -183,7 +183,7 @@ fn arbitrary_patterns_compare_with_full_stable_sort() {
                     for _ in 0..random() % 450 {
                         let id = match random() % 5 {
                             0 => 42,
-                            1 => 31_999,
+                            1 => 12_287,
                             _ => random() as usize % VOCAB,
                         };
                         ids.push(id as isize);
@@ -229,7 +229,7 @@ fn arbitrary_patterns_compare_with_full_stable_sort() {
 fn malformed_rows_and_parameters_leave_destination_untouched() {
     let scores = vec![0; VOCAB];
     let good = [1, 2, 3];
-    let invalid = [1, 2, 3, 32000];
+    let invalid = [1, 2, 3, 12288];
     let negative = [-1];
     let mut dst = [SENTINEL; 192];
     let mut verify =
@@ -274,7 +274,7 @@ fn malformed_rows_and_parameters_leave_destination_untouched() {
     }
     verify(&[], 8, 1, 0, 8, INVALID);
     verify(
-        &std::array::from_fn::<_, 9, _>(|_| valid()),
+        &std::array::from_fn::<_, 17, _>(|_| valid()),
         8,
         1,
         0,
@@ -285,7 +285,7 @@ fn malformed_rows_and_parameters_leave_destination_untouched() {
         verify(&[valid()], keep, 1, 0, 8, INVALID);
     }
     verify(&[valid()], 8, -1, 0, 8, INVALID);
-    verify(&[valid()], 8, 32000, 0, 8, INVALID);
+    verify(&[valid()], 8, 12288, 0, 8, INVALID);
     verify(&[valid()], 8, 1, 2, 8, INVALID);
     verify(&[valid()], 8, 1, 0, usize::MAX, INVALID);
     verify(&[valid(), valid()], 8, 1, 0, 15, TOO_SMALL);

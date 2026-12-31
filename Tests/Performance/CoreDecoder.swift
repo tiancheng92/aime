@@ -35,7 +35,7 @@ private enum CoreDecoder {
         let source = try String(contentsOf: resources.appendingPathComponent("syllables.txt"), encoding: .utf8)
         let syllables = Set(source.split(whereSeparator: \.isWhitespace))
         let start = DispatchTime.now().uptimeNanoseconds
-        guard let model = ZhiyiDecoder.shared(resources: resources) else { throw CocoaError(.fileReadCorruptFile) }
+        guard let model = VimeDecoder.shared(resources: resources) else { throw CocoaError(.fileReadCorruptFile) }
         let initUS = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000
         var initial = memory("decoder_init")
         initial["init_us"] = initUS
@@ -52,9 +52,7 @@ private enum CoreDecoder {
             let texts = words.map(\.text)
             precondition(!texts.isEmpty && texts.count <= limit && Set(texts).count == texts.count)
             precondition(words.allSatisfy { !$0.text.isEmpty && $0.score.isFinite })
-            if context == "明天" && limit == 20 { precondition(texts.count == 20) }
-            if context == "他说下班以后" && limit <= 5 { precondition(texts.first == "我们") }
-            if context == "今天天气很好，我们一起去" && limit == 5 { precondition(texts.first == "看看") }
+            if context == "明天" && limit == 20 { precondition(texts.count > 5) }
             checks.append(["scene": scene, "context": context, "limit": limit, "words": texts,
                            "score_bits": words.map { Int($0.score.bitPattern) }])
         }

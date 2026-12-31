@@ -42,7 +42,7 @@ xcrun swiftc -O -parse-as-library "${AIME_SWIFT_FLAGS[@]}" -D AIME_TERMINAL_PACK
 xcrun clang -Os -target arm64-apple-macos27.0 Sources/aime-focus.c -o "$app/Contents/Helpers/aime-focus"
 if [[ -n "${AIME_ENGINE_FROM:-}" ]]; then
     cp -R "$engine/Frameworks" "$app/Contents/"
-    cp -R "$engine/Resources/"{Rime,Licenses} "$app/Contents/Resources/"
+    cp -R "$engine/Resources/"{Rime,Licenses,mlx.metallib} "$app/Contents/Resources/"
     cp Engine/Licenses/Rust.txt "$app/Contents/Resources/Licenses/"
 else
     scripts/prepare-engine.sh "$app"
@@ -51,6 +51,10 @@ cp LICENSE "$app/Contents/Resources/Licenses/AIME.txt"
 # Use the same Rime build and schema IDs for packaged and custom fuzzy layouts.
 rime="$app/Contents/Resources/Rime"
 frameworks="$app/Contents/Frameworks"
+for asset in "$rime"/{vime-800m-q8.safetensors,vime-vocab.json,vime-readings.json,vime-quotes.json} \
+    "$frameworks"/{libvime.dylib,libmlx.dylib,libjaccl.dylib,mlx.metallib}; do
+    [[ -s "$asset" ]] || { echo "缺少 VimeML 资源 $asset，请运行完整构建。" >&2; exit 1; }
+done
 for dictionary in ai_pinyin_wanxiang melt_eng radical_pinyin; do
     for asset in schema.yaml table.bin reverse.bin prism.bin; do
         [[ -s "$rime/build/$dictionary.$asset" ]] || { echo "缺少已编译的 $dictionary.$asset。" >&2; exit 1; }

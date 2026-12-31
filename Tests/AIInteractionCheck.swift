@@ -211,6 +211,10 @@ private enum AIInteractionCheck {
         NSApp.windows.compactMap { $0 as? CandidateWindow }.first { $0.isPresenting }
     }
 
+    static var inlinePanel: InlinePredictionPanel? {
+        NSApp.windows.compactMap { $0 as? InlinePredictionPanel }.first { $0.isVisible }
+    }
+
     static var detail: String {
         guard let content = panel?.contentView else { return "" }
         return descendants(content).compactMap { $0 as? NSTextView }.first?.string ?? ""
@@ -1347,6 +1351,7 @@ private enum AIInteractionCheck {
             let defaults = try localPolicy.configuration()
             try expect(!defaults.isConfigured && defaults.sentenceMode == .localFirst, "新用户应可直接离线组句")
             try localStore.setPredictionEnabled(true)
+            try localStore.setInlinePredictionEnabled(false)
             try localStore.upsertPersonalWord(code: "womenmingtianjian", term: "我门名田见", uses: 99)
             setText("")
             pinyin("womenmingtianjian")
@@ -1356,7 +1361,9 @@ private enum AIInteractionCheck {
             try expect(visibleWords() == initialWords && editor.string == "womenmingtianjian", "异步结果移动了候选或提前上屏")
             key(kVK_Tab, "\t")
             try expect(editor.string == "我们明天见" && !editor.hasMarkedText(), "本机整句应严格覆盖当前拼音")
-            try await wait("上屏后没有预测") { visibleWords().count == 3 }
+            let afterSentence = await OfflineInput.shared.predictions(resources: resources, context: editor.string, limit: 3)
+            try expect(!afterSentence.isEmpty, "本机整句没有续写结果")
+            try await wait("上屏后没有显示模型返回的预测") { visibleWords() == afterSentence }
             func checkPredictionSpace(_ stage: String) throws {
                 let before = editor.string
                 key(kVK_Space, " ")
@@ -1616,7 +1623,8 @@ private enum AIInteractionCheck {
             try localStore.setPredictionCount(2)
             try localStore.setContinuousPredictionEnabled(false)
             try await showPrediction()
-            try expect(visibleWords().count == 2, "未应用预测数量设置")
+            let pair = visibleWords()
+            try expect(pair.count == 2 && inlinePanel == nil, "未应用预测数量或面板模式设置")
             key(kVK_ANSI_3, "3")
             try expect(editor.string == original + "3" && panel == nil, "两个预测时应透传普通数字 3")
             try await showPrediction()
@@ -1634,7 +1642,90 @@ private enum AIInteractionCheck {
                 key(code, text)
                 try expect(editor.string == prefix + original + words[slot], "数字无法在技术文本中接受预测")
             }
+            try localStore.setInlinePredictionEnabled(true)
+            func showInline(line: Int = #line) async throws {
+                commitForPrediction()
+                try expect(handled(kVK_Tab, "\u{19}", .shift), "第 \(line) 行未响应 Shift+Tab")
+                try await wait("第 \(line) 行未显示悬浮补全") { inlinePanel != nil }
+                try expect(inlinePanel?.preview.stringValue == pair[0] &&
+                           editor.composition.words == [pair[0]] && panel == nil,
+                           "悬浮补全只显示首个预测")
+                try expect(editor.string == original && !editor.hasMarkedText() && editor.selectedRange() == NSRange(location: original.utf16.count, length: 0),
+                           "行内预览不应写入正文、标记文字或移动光标")
+            }
+            try await showInline()
+            key(kVK_Tab, "\t")
+            try expect(editor.string == original + pair[0] && !editor.hasMarkedText() && inlinePanel == nil,
+                       "Tab 应完整接受行内预测并关闭预览")
+            try await showInline()
+            cancel()
+            try expect(editor.string == original && inlinePanel == nil && !handled(kVK_Tab, "\t"), "Esc 未关闭行内预测或仍占用 Tab")
+            for (code, text) in [(kVK_Space, " ")] + digits {
+                try await showInline()
+                key(code, text)
+                try expect(editor.string == original + text && inlinePanel == nil, "行内预测未透传「\(text)」")
+            }
+            try await showInline()
+            pinyin("ni")
+            try expect(inlinePanel == nil && editor.hasMarkedText() && editor.string == original + "ni", "继续输入拼音应清除灰字")
+            try await showInline()
+            editor.setSelectedRange(NSRange(location: 0, length: 0))
+            try expect(!handled(kVK_Tab, "\t") && editor.string == original && inlinePanel == nil, "光标移动后仍接受旧预测")
+            try await showInline()
+            try expect(!handled(kVK_ANSI_Equal, "=") && inlinePanel == nil && panel == nil, "行内按 = 应透传且不展开预测栏")
+            try localShortcuts.set(.unbound, for: .acceptSuggestion)
+            commitForPrediction()
+            try expect(!handled(kVK_Tab, "\t", .shift), "没有接受键时不能拦截 Shift+Tab")
+            try await Task.sleep(for: .milliseconds(150))
+            try expect(inlinePanel == nil && panel == nil && !handled(kVK_Tab, "\t"), "未绑定接受键时不能回退到预测栏")
+            try localShortcuts.set(ShortcutKey(kVK_Return, "↩", modifiers: .control), for: .acceptSuggestion)
+            try await showInline()
+            try expect(!handled(kVK_Tab, "\t") && editor.string == original, "改绑接受键后仍拦截 Tab")
+            try await showInline()
+            try expect(handled(kVK_Return, "\r", .control) && editor.string == original + pair[0], "行内预测未使用自定义接受键")
+            try localShortcuts.set(ShortcutAction.acceptSuggestion.standard, for: .acceptSuggestion)
+            try localStore.setContinuousPredictionEnabled(true)
+            setText("床前明月光，地上霜。", NSRange(location: 6, length: 0))
+            let before = editor.attributedString()
+            let clipboardCount = clipboard.changeCount
+            key(kVK_Tab, "\u{19}", .shift)
+            try await wait("文中没有显示缺失的两个字") { inlinePanel?.preview.stringValue == "疑是" }
+            try expect(editor.attributedString() == before && editor.selectedRange().location == 6 && !editor.hasMarkedText(),
+                       "预览时不应移动光标或改动富文本")
+            key(kVK_Tab, "\t")
+            try await Task.sleep(for: .milliseconds(180))
+            try expect(editor.string == "床前明月光，疑是地上霜。" && editor.selectedRange() == NSRange(location: 8, length: 0) &&
+                       inlinePanel == nil && clipboard.changeCount == clipboardCount, "接受文中补全应保留后文且不自动继续")
+            setText("床前明月光", NSRange(location: 5, length: 0))
+            key(kVK_Tab, "\t", .shift)
+            try await wait("文末补全不可用") { inlinePanel?.preview.stringValue == "，疑是地上霜" }
+            key(kVK_Tab, "\t")
+            try await Task.sleep(for: .milliseconds(200))
+            try expect(editor.string == "床前明月光，疑是地上霜" && inlinePanel == nil && !handled(kVK_Tab,"\t"),
+                       "文末确认后不得自动预测，也不能重复接管 Tab")
+            let single = ShortcutKey(kVK_ANSI_J, "J", modifiers: .option)
+            try localShortcuts.setGesture(.init(key: single, gesture: .single), for: .completion)
+            try localShortcuts.setGesture(.init(key: .globeKey, gesture: .double), for: .completion, slot: 1)
+            setText("床前明月光", NSRange(location: 5, length: 0))
+            try expect(!handled(kVK_Tab, "\t", .shift), "改绑后仍然占用 Shift+Tab")
+            try expect(handled(kVK_ANSI_J, "j", .option), "自定义单按未调出补全")
+            try await wait("自定义单按没有显示建议") { inlinePanel?.preview.stringValue == "，疑是地上霜" }
+            cancel()
+            func tapGlobe() throws {
+                for pressed in [true, false] {
+                    try expect(editor.composition.gestureKey(globe, pressed: pressed, target: .trial(editor)), "未处理联想手势")
+                }
+            }
+            try tapGlobe()
+            try await Task.sleep(for: .milliseconds(300))
+            try expect(inlinePanel == nil && editor.string == "床前明月光", "双按手势被单按误触")
+            try tapGlobe()
+            try tapGlobe()
+            try await wait("双按地球键未触发联想") { inlinePanel?.preview.stringValue == "，疑是地上霜" }
+            key(kVK_Tab, "\t")
+            try expect(editor.string == "床前明月光，疑是地上霜" && inlinePanel == nil, "双按后 Tab 应只插入一次")
             try localStore.setPredictionEnabled(false)
+            try expect(!handled(kVK_ANSI_J, "j", .option), "关闭上屏预测时不应接管联想手势")
             setText("")
             pinyin("womenmingtianjian")
             key(kVK_Return, "\r")

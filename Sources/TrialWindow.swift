@@ -6,6 +6,7 @@ final class TrialTextView: NSTextView {
     private var globe = GlobeKeyState()
 
     override func flagsChanged(with event: NSEvent) {
+        composition.observeShift(event, in: .trial(self))
         _ = routeGlobe(event)
         super.flagsChanged(with: event)
     }
@@ -52,8 +53,9 @@ final class TrialTextView: NSTextView {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown { composition.cancelShift() }
         if globe.isDown, routeGlobe(event) { return super.performKeyEquivalent(with: event) }
-        if event.type == .keyDown, window?.firstResponder === self, event.modifierFlags.contains(.command) {
+        if event.type == .keyDown, !event.isARepeat, window?.firstResponder === self, event.modifierFlags.contains(.command) {
             let chord = ShortcutKey.chord(code: Int(event.keyCode), modifiers: event.modifierFlags)
             if composition.gestureKey(chord, pressed: true, target: .trial(self)) { return true }
         }

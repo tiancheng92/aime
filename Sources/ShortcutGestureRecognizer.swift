@@ -1,7 +1,34 @@
-import Foundation
+import AppKit
+import Carbon
+
+/// A Shift press becomes a tap only after release, once we know it wasn't part of a shortcut.
+struct ShiftTapState {
+    enum Edge { case tap, cancelled }
+    private var down: (code: UInt16, time: TimeInterval)?
+
+    mutating func consume(_ event: NSEvent) -> Edge? {
+        switch event.type {
+        case .flagsChanged where (event.keyCode == kVK_Shift || event.keyCode == kVK_RightShift)
+                && event.modifierFlags.isDisjoint(with: [.control, .option, .command, .function]):
+            if event.modifierFlags.contains(.shift) {
+                if down == nil { down = (event.keyCode, event.timestamp) }
+                if down?.code == event.keyCode { return nil }
+            } else {
+                guard let press = down else { return nil }
+                down = nil
+                if press.code == event.keyCode, (0...0.3).contains(event.timestamp - press.time) { return .tap }
+            }
+        case .flagsChanged, .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown: break
+        default: return nil
+        }
+        down = nil
+        return .cancelled
+    }
+}
 
 /// One recognizer belongs to one editing session. Switching fields discards its pending actions.
 final class ShortcutGestureRecognizer {
+    private var shift = ShiftTapState()
     private var held: String?
     private var immediateChord: String?
     private var pending: String?
@@ -12,6 +39,20 @@ final class ShortcutGestureRecognizer {
     private var heldActions: [ShortcutGesture: GestureAction] = [:]
     private var cancelHeldRecording: (() -> Void)?
     private var trigger: ((GestureAction, Bool) -> Void)?
+
+    func consumeShift(_ event: NSEvent) -> Bool {
+        switch shift.consume(event) {
+        case .tap: return true
+        case .cancelled: cancelShift()
+        case nil: break
+        }
+        return false
+    }
+
+    func cancelShift() {
+        shift = ShiftTapState()
+        if pending == ShortcutKey.shift.chord { cancel() }
+    }
 
     func down(_ chord: String, actions: [ShortcutGesture: GestureAction],
               cancelHeldRecording: @escaping () -> Void = {}, trigger: @escaping (GestureAction, Bool) -> Void) {
@@ -87,6 +128,7 @@ final class ShortcutGestureRecognizer {
     }
 
     func cancel() {
+        shift = ShiftTapState()
         guard held != nil || immediateChord != nil || pending != nil else { return }
         let cancelRecording = held != nil && holdFired && heldActions[.hold] == .dictate ? cancelHeldRecording : nil
         holdTimer?.cancel(); holdTimer = nil

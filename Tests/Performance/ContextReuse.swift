@@ -44,18 +44,18 @@ enum ContextReuse {
     }
 
     static func verifyScratch(_ model: NeuralReranker) throws {
-        // Alternate candidate counts, padding, prefix lengths and input shapes.
+        // Alternate candidate counts and shared prefix lengths.
         // Compare every logit with a fresh allocation, including during a purge.
-        let cases: [(String, [Int32], [String])] = [
-            ("", [], ["邮箱", "油箱"]),
-            ("帮我把", [1, 2], ["油箱", "邮箱", "幽香", "有想"]),
-            ("请核对数学", [], ["公式", "公示", "共识"]),
-            (String(repeating: "明天见", count: 30), [1], ["想", "像", "向"]),
-            (String(repeating: "参考资料和数据", count: 42), [], ["文件", "文档"])
+        let cases: [(String, [String])] = [
+            ("", ["邮箱", "油箱"]),
+            ("帮我把", ["油箱", "邮箱", "幽香", "有想"]),
+            ("请核对数学", ["公式", "公示", "共识"]),
+            (String(repeating: "明天见", count: 30), ["想", "像", "向"]),
+            (String(repeating: "参考资料和数据", count: 42), ["文件", "文档"])
         ]
         @Sendable func scores(_ index: Int) -> [UInt32]? {
-            let (context, slots, words) = cases[index]
-            return model.scoreRaw(context: context, unitSlots: slots, candidates: words)?.map(\.bitPattern)
+            let (context, words) = cases[index]
+            return model.scoreRaw(context: context, candidates: words)?.map(\.bitPattern)
         }
         let expected = try cases.indices.map { index in
             NeuralReranker.releaseScratch()
@@ -65,9 +65,8 @@ enum ContextReuse {
         NeuralReranker.releaseScratch()
         NeuralReranker.measure(true)
         for index in [0, 1, 2, 0] { precondition(scores(index) == expected[index]) }
-        precondition(NeuralReranker.measurements.reusedInputs == 3)
         NeuralReranker.releaseScratch()
-        precondition(scores(0) == expected[0] && NeuralReranker.measurements.reusedInputs == 3)
+        precondition(scores(0) == expected[0])
         NeuralReranker.measure(false)
         DispatchQueue.concurrentPerform(iterations: 24) { i in
             if i.isMultiple(of: 7) { NeuralReranker.releaseScratch() }

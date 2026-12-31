@@ -1,4 +1,4 @@
-"""Convert Zhiyi zhen-feather-1212 word choice and sentence / next-word decoder into CoreML + compact runtime tables."""
+"""Convert Zhiyi zhen-feather-1225 word choice and sentence / next-word decoder into CoreML + compact runtime tables."""
 
 from pathlib import Path
 import json

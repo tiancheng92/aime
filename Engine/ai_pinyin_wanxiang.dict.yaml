@@ -2,7 +2,7 @@
 # encoding: utf-8
 ---
 name: ai_pinyin_wanxiang
-version: "v18.4.1"
+version: "v18.4.3"
 sort: by_weight
 use_preset_vocabulary: false
 import_tables:

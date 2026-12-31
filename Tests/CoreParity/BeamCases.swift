@@ -21,7 +21,7 @@ enum BeamCases {
     /// Count complete search steps, including steps that produce no picks.
     @discardableResult
     static func verify() -> Int {
-        let width = 32_000
+        let width = 12_288
         var scores = [Float16](repeating: .nan, count: 8 * width)
         var count = 0
         #if AIME_BEAM_AUDIT
@@ -88,10 +88,10 @@ enum BeamCases {
         ])
         let small = Float(bitPattern: 0x3380_0000) // 2^-24, the smallest positive binary16 subnormal
         let edge = fill(0, [(4, -Float16.zero), (0, 0), (6, .leastNonzeroMagnitude), (12, -.infinity),
-                            (31_999, -.leastNonzeroMagnitude), (9, .nan), (11, .infinity), (13, 65_504), (14, -65_504)])
+                            (12_287, -.leastNonzeroMagnitude), (9, .nan), (11, .infinity), (13, 65_504), (14, -65_504)])
         check([edge], parents: [-Float.zero], expected: [
             (13, 0, 65_504), (6, 0, small), (4, 0, -Float.zero), (0, 0, 0),
-            (31_999, 0, -small), (14, 0, -65_504)
+            (12_287, 0, -small), (14, 0, -65_504)
         ])
         // Distinct local scores round to one Float32 total. Sorting the
         // accumulated scores directly in allowed-ID order would invert 2/3.
@@ -107,24 +107,24 @@ enum BeamCases {
             for (i, token) in tokens.enumerated() {
                 scores[parent * width + token] = Float16((i * 23 + parent) % 11 - 5) / 8
             }
-            scores[parent * width + 31_999] = 1
-            groups.append([31_999] + tokens + Array(tokens.prefix(7)))
+            scores[parent * width + 12_287] = 1
+            groups.append([12_287] + tokens + Array(tokens.prefix(7)))
         }
         for n in 1...8 {
             let rows = Array(groups.prefix(n))
             let parents = (0..<n).map { -Float($0 % 3) / 8 }
             for keep in [8, 16, 24] {
                 for first in [false, true] {
-                    check(rows, parents: parents, keep: keep, eos: 31_999, first: first)
+                    check(rows, parents: parents, keep: keep, eos: 12_287, first: first)
                 }
             }
         }
-        let eosOnly = [[Int]](repeating: [Int](repeating: 31_999, count: 25), count: 8)
+        let eosOnly = [[Int]](repeating: [Int](repeating: 12_287, count: 25), count: 8)
         let allFinished: [Expected] = (0..<8).flatMap { parent in
-            Array(repeating: (31_999, parent, Float(1)), count: 24)
+            Array(repeating: (12_287, parent, Float(1)), count: 24)
         }
-        check(eosOnly, parents: [Float](repeating: 0, count: 8), keep: 24, eos: 31_999, expected: allFinished)
-        check(eosOnly, parents: [Float](repeating: 0, count: 8), keep: 24, eos: 31_999, first: true, expected: [])
+        check(eosOnly, parents: [Float](repeating: 0, count: 8), keep: 24, eos: 12_287, expected: allFinished)
+        check(eosOnly, parents: [Float](repeating: 0, count: 8), keep: 24, eos: 12_287, first: true, expected: [])
 
         #if AIME_BEAM_BENCH
         // Groups of eight expose every finite value in the output, including
@@ -133,7 +133,7 @@ enum BeamCases {
         var finite = 0
         for start in stride(from: 0, to: 65_536, by: 8) {
             for i in group { scores[i] = Float16(bitPattern: UInt16(start + i)) }
-            finite += check([group], parents: [-Float.zero], eos: 31_999)
+            finite += check([group], parents: [-Float.zero], eos: 12_287)
         }
         precondition(finite == 63_488)
         for i in scores.indices {

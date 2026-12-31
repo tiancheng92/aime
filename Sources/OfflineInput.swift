@@ -3,7 +3,7 @@ import CryptoKit
 import Foundation
 import Synchronization
 
-/// Serialize Core ML decoding across clients. A cancelled keystroke waiting for the model costs no inference.
+/// Serialize VimeML decoding across clients. A cancelled keystroke waiting for the model costs no inference.
 actor OfflineInput {
     static let shared = OfflineInput()
 
@@ -30,11 +30,10 @@ actor OfflineInput {
     /// Drop idle tensors without unloading the compiled models.
     func releaseScratch() {
         NeuralReranker.releaseScratch()
-        ZhiyiDecoder.releaseScratch()
     }
 
     func warmUp(resources: URL) {
-        if let decoder = ZhiyiDecoder.shared(resources: resources) {
+        if let decoder = VimeDecoder.shared(resources: resources) {
             _ = decoder.predict(context: "今天", limit: 1)
             Self.ready.store(true, ordering: .relaxed)
             // Leave the larger shape until the decoder has made its first prediction.
@@ -45,7 +44,7 @@ actor OfflineInput {
 
     func sentence(resources: URL, context: String, parts: [(text: String, literal: Bool)],
                   syllables: Set<Substring>) -> String? {
-        guard !Task.isCancelled, !parts.isEmpty, let model = ZhiyiDecoder.shared(resources: resources) else { return nil }
+        guard !Task.isCancelled, !parts.isEmpty, let model = VimeDecoder.shared(resources: resources) else { return nil }
         var result = ""
         for part in parts {
             guard !Task.isCancelled else { return nil }
@@ -73,17 +72,46 @@ actor OfflineInput {
     /// Next words after `context`. `habits` are the user's own learned next words, offered first.
     func predictions(resources: URL, context: String, limit: Int, habits: [String] = []) -> [String] {
         guard !Task.isCancelled, (1...((Int.max - 8) / 2)).contains(limit),
-              let model = ZhiyiDecoder.shared(resources: resources) else { return [] }
-        // Over-generate: junk, near-duplicates and words already on screen are removed below.
+              let model = VimeDecoder.shared(resources: resources) else { return [] }
         let english = context.last.map { $0.isASCII && $0.isLetter } == true
-        let scored = model.scoredPredictions(context: context, limit: limit * 2 + 8,
-                                             marks: english ? .english : .chinese)
+        if english {
+            // English only offers punctuation, so suppress weak guesses when a space is more likely.
+            let marks = model.scoredPredictions(context: context, limit: 1, marks: .english)
+            return marks.compactMap { $0.score >= -2.5 ? $0.text : nil }
+        }
+        let quote = model.quotation(after: context)
+        let preferred = (quote.map { [$0] } ?? []) + habits
+        var first = Self.merge(ranked: [], habits: preferred, recent: context.suffix(6), limit: limit)
+        if limit == 1 && !first.isEmpty { return first }
+        // Leave room for multi-character words even when most first-step choices are single characters.
+        let scored = model.scoredPredictions(context: context, limit: max(32, limit * 2 + 8), marks: .chinese)
         guard !Task.isCancelled else { return [] }
-        if english { return Self.rank(scored, weights: nil) }
-        let weights = table(in: resources)?.lookup(scored.map(\.text))
+        // A confident missing character does not justify guessing the rest of the sentence.
+        if quote == nil, let best = scored.first, best.score >= -0.5,
+           best.text.count > 1 || Self.isPredictionMark(best.text),
+           let sentence = model.completion(after: context), sentence.hasPrefix(best.text), !first.contains(sentence) {
+            first.insert(sentence, at: 0)
+        }
+        guard !Task.isCancelled else { return [] }
+        // 么办 is not a standalone word. Give a matching 怎么办 some credit across the caret.
+        let words = scored.map(\.text)
+        let last = String(context.suffix(1))
+        let weights = table(in: resources)?.lookup(words + words.map { last + $0 }).map { values in
+            words.indices.map { max(values[$0], values[words.count + $0] / 5) }
+        }
         let ranked = Self.rank(scored, weights: weights)
-        guard !Task.isCancelled else { return [] }
-        return Self.merge(ranked: ranked, habits: habits, recent: context.suffix(6), limit: limit)
+        let rest = ranked.filter { word in !first.contains(where: { $0.hasPrefix(word) }) }
+        return Self.merge(ranked: rest, habits: first, recent: context.suffix(6), limit: limit)
+    }
+
+    func insertion(resources: URL?, context: String, following: String, habits: [String]) -> String? {
+        guard !Task.isCancelled, !context.isEmpty, !following.isEmpty else { return nil }
+        let model = resources.flatMap { VimeDecoder.shared(resources: $0) }
+        if let line = model?.quotation(after: context) {
+            return VimeDecoder.missingPart(of: line, before: following)
+        }
+        let personal = habits.compactMap { VimeDecoder.missingPart(of: $0, before: following) }
+        return model?.insertion(after: context, before: following, personal: personal) ?? personal.first
     }
 
     // MARK: - Ranking
@@ -93,12 +121,12 @@ actor OfflineInput {
     /// Below this score (about 0.25% likely) a word is left out even when the best one is weak too.
     static let predictionFloor: Float = -6
 
-    /// Feather also uses two-character marks (…… and ——) and symbols such as ＋.
+    /// Compound punctuation also counts as a standalone mark.
     static func isPredictionMark(_ text: String) -> Bool {
         !text.isEmpty && text.allSatisfy { $0.isPunctuation || $0.isSymbol }
     }
 
-    /// Dictionary words keep the model's order; rare (weight under 2000) and unknown words lose up to a few nats.
+    /// Dictionary words keep the model's order. Rare (weight under 2000) and unknown words lose up to a few nats.
     /// Common words get no bonus, so generic words such as 可以 or 我们 are not pushed further up.
     /// Weak words are dropped, so a large prediction count is a limit and the list is not padded to reach it.
     static func rank(_ scored: [(text: String, score: Float)], weights: [UInt32]?) -> [String] {
@@ -115,15 +143,36 @@ actor OfflineInput {
                 ranked.append(item)
                 continue
             }
+            // The table only contains words of two or more characters. A single may also be a word prefix.
+            if item.text.count == 1 {
+                if item.score >= -2.5 { ranked.append((item.text, item.score - 1)) }
+                continue
+            }
             // An unavailable table leaves model scores intact. Zero is an unknown word.
             let weight = weights?[i] ?? 2000
-            ranked.append((item.text, item.score + 1.5 * quality(weight == 0 ? nil : Int(weight), length: item.text.count)))
+            let penalty = 1.5 * quality(weight == 0 ? nil : Int(weight), length: item.text.count)
+            // A nearly certain name or compound should beat its first character even if unlisted.
+            ranked.append((item.text, item.score + (item.score >= -0.3 ? max(-0.5, penalty) : penalty)))
         }
         ranked.sort { $0.score == $1.score ? $0.text < $1.text : $0.score > $1.score }
         guard let best = ranked.first?.score else { return [] }
         let cutoff = max(best - predictionMargin, predictionFloor)
         // The best word always stays: the model's top guess is still the most useful one to offer.
-        return ranked.enumerated().compactMap { $0.offset == 0 || $0.element.score >= cutoff ? $0.element.text : nil }
+        var words = [String]()
+        var singles = 0
+        for item in ranked where words.isEmpty || item.score >= cutoff {
+            let single = item.text.count == 1 && !isPredictionMark(item.text)
+            // Leave space for full words unless two fillings are both likely (生产环 → 境 / 节).
+            if single && (singles == 2 || (singles == 1 && item.score < -3)) { continue }
+            // A high-confidence single and its full word can both be useful, e.g. 么 and 么办.
+            if words.contains(where: { previous in
+                if previous.hasPrefix(item.text) { return !single || item.score < -1.5 }
+                return item.text.hasPrefix(previous) && (previous.count > 1 || item.score < -2.5)
+            }) { continue }
+            if single { singles += 1 }
+            words.append(item.text)
+        }
+        return words
     }
 
     private static func quality(_ weight: Int?, length: Int) -> Float {
@@ -133,14 +182,7 @@ actor OfflineInput {
         return max(-2, min(0, log(ratio)))
     }
 
-    /// Three identical characters in a row (留留留) or a word that repeats its own first half (公司公司).
-    static func isJunk(_ text: String) -> Bool {
-        let chars = Array(text)
-        if chars.count >= 3, (2..<chars.count).contains(where: { chars[$0] == chars[$0 - 1] && chars[$0] == chars[$0 - 2] }) {
-            return true
-        }
-        return chars.count >= 4 && chars.count % 2 == 0 && chars[..<(chars.count / 2)] == chars[(chars.count / 2)...]
-    }
+    static func isJunk(_ text: String) -> Bool { VimeDecoder.isRepetition(text) }
 
     /// Learned words first, leaving at least one slot to the model when it has results. Model words that only extend
     /// the same start (什么样, 什么样子, 什么杂质…) are limited so the list stays varied.
@@ -148,7 +190,12 @@ actor OfflineInput {
         guard limit > 0 else { return [] }
         var result = [String](), seen = Set<String>()
         // List separators can recur within the same short context (苹果、香蕉、).
-        let fresh = { (word: String) in (isPredictionMark(word) || !recent.contains(word)) && seen.insert(word).inserted }
+        func fresh(_ word: String) -> Bool {
+            guard !word.isEmpty, seen.insert(word).inserted else { return false }
+            if isPredictionMark(word) { return true }
+            // Allow 谢 → 谢谢 without ever extending it to 谢谢谢.
+            return word.count == 1 ? !recent.hasSuffix(word + word) : !recent.contains(word)
+        }
         let habitSlots = ranked.isEmpty || limit == 1 ? limit : limit - 1
         for word in habits where result.count < habitSlots && fresh(word) { result.append(word) }
         var byPrefix = [String: Int](), byFirst = [Character: Int]()

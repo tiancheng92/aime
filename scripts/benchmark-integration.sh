@@ -28,12 +28,12 @@ compile() {
     local -a flags core sources
     flags=(-O -parse-as-library "${AIME_CORE_FLAGS[@]}" -lsqlite3 -I Engine/CRime
            -L "$fw" -lrime -Xlinker -rpath -Xlinker "$fw")
-    core=(Sources/{PinyinLexicon,AIConversion,Shuangpin,PinyinTypoCorrection,PinyinEngine,PinyinCorrectionHints,NeuralReranker,ZhiyiDecoder,OfflineInput,InputExpansions,UsageStatistics}.swift
+    core=(Sources/{PinyinLexicon,AIConversion,Shuangpin,PinyinTypoCorrection,PinyinEngine,PinyinCorrectionHints,NeuralReranker,VimeDecoder,OfflineInput,InputExpansions,UsageStatistics}.swift
           Sources/{CoreBridge,PersonalIndexBridge,AbbreviationBridge,CompiledLexicons,SpellingBridge,ShuangpinBridge,FuzzySchema,HintBridge,CandidateReranking}.swift)
     xcrun swiftc "${flags[@]}" "${core[@]}" Tests/Performance/CoreSoak.swift -o "$out/soak"
     xcrun swiftc "${flags[@]}" -D AIME_INTEGRATION "${core[@]}" Tests/CoreParity/TypoCases.swift Tests/Performance/CoreTyping.swift -o "$out/typing"
     xcrun swiftc "${flags[@]}" -D AIME_CORE_CHECK "${core[@]}" Tests/Performance/CoreRerankTyping.swift -o "$out/rank"
-    xcrun swiftc "${flags[@]}" Sources/{NeuralReranker,ZhiyiDecoder,OfflineInput}.swift Tests/Performance/CoreDecoder.swift -o "$out/decoder"
+    xcrun swiftc "${flags[@]}" Sources/{NeuralReranker,VimeDecoder,OfflineInput}.swift Tests/Performance/CoreDecoder.swift -o "$out/decoder"
 
     # Keep real layout work without taking clicks or raising a visible panel.
     sed -e 's/ignoresMouseEvents = false/ignoresMouseEvents = true/g' -e '/^        super.init(contentRect: .*nonactivatingPanel/ {

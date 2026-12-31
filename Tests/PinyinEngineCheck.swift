@@ -187,6 +187,7 @@ struct PinyinEngineCheck {
         let domains = try PinyinLexicon(url: database, domainDatabaseURL: resources.appendingPathComponent("domain-lexicons.sqlite3"))
         try checkDomains(engine: engine, store: domains, syllables: syllables)
         try checkLatinNames(resources: resources, directory: temporary, syllables: syllables)
+        try checkMixedRanking(resources: resources, directory: temporary)
         try checkPersonalLexiconManagement(resources: resources, directory: temporary)
         #if AIME_CORE_CHECK
         try checkPersonalAbbreviations(resources: resources, directory: temporary)
@@ -1345,7 +1346,38 @@ struct PinyinEngineCheck {
         precondition(engine.nameHints(for: "jianchadevfloWheaimeheclickhousehek8s") == ["devfloW", "AIME", "ClickHouse"])
         _ = try store.batchRemovePersonalWords([("DevFlow", nil)])
         precondition(engine.nameHints(for: "bangwochakandevflow").isEmpty)
+        let ambiguous = try store.preview("AIS\tais\nIDE\tide\nAI的\tai de\nAI上海\tai shang hai", syllables: syllables)
+        precondition(ambiguous.words.count == 4)
+        try store.save(ambiguous)
+        for (keys, expected) in [("aishang", "爱上"), ("woaideren", "我爱的人"), ("aidehua", "爱的话")] {
+            let words = engine.candidates(for: keys, limit: 9)
+            precondition(words.first == expected && engine.nameHints(for: keys).isEmpty, "\(keys) → \(words)")
+        }
+        precondition(engine.candidates(for: "aide", limit: 9).first == "AI的")
+        precondition(engine.candidates(for: "aidehua", limit: 1) == ["爱的话"])
+        let parts = engine.candidates(for: "aidehua", limit: 9)
+        guard let prefix = parts.firstIndex(of: "AI的") else { fatalError("个人混输分段丢失：\(parts)") }
+        precondition(parts.contains("AI的花") && engine.select(prefix) == "hua")
         print("连续拼音专名、数字缩写、原始大小写、分段和启用词库切换通过")
+    }
+
+    private static func checkMixedRanking(resources: URL, directory: URL) throws {
+        let database = directory.appendingPathComponent("mixed-ranking.sqlite3")
+        let engine = PinyinEngine(resources: resources, userDirectory: directory, databaseURL: database)
+        let store = engine.lexicon!
+        try store.setNeuralRerankEnabled(false)
+        for domain in store.availableDomains { try store.setDomain(domain, enabled: true) }
+        let table = try String(contentsOf: resources.appendingPathComponent("typo-words.tsv"), encoding: .utf8)
+        let rows = table.split(separator: "\n")
+        precondition(!rows.isEmpty && !store.availableDomains.isEmpty)
+        for row in rows {
+            let keys = String(row.prefix { $0 != "\t" })
+            let words = engine.menu(for: keys, context: "").words
+            precondition(words.first?.unicodeScalars.allSatisfy(\.properties.isIdeographic) == true
+                         && engine.remainder(after: 0) == "" && engine.nameHints(for: keys).isEmpty,
+                         "专业词库干扰高频拼音：\(keys) → \(words.prefix(5))")
+        }
+        print("启用全部专业词库后，\(rows.count) 条高频拼音均保留完整中文首选。")
     }
 
     private static func checkDomains(engine: PinyinEngine, store: PinyinLexicon, syllables: Set<String>) throws {
@@ -1397,6 +1429,36 @@ struct PinyinEngineCheck {
             precondition(words.first == first && words.contains(homophone))
         }
         for slug in ["technology", "cloud_native", "mixed_terms"] { try store.setDomain(catalog[slug]!, enabled: true) }
+        for keyCount in 3...7 {
+            let keys = String("aishang".prefix(keyCount))
+            let page = engine.menu(for: keys, context: "").words
+            precondition(page.first?.unicodeScalars.allSatisfy(\.properties.isIdeographic) == true, "\(keys) → \(page)")
+        }
+        let readings = engine.candidates(for: "aishang", limit: 9)
+        precondition(readings.prefix(2).elementsEqual(["爱上", "哀伤"]), "\(readings)")
+        for (keys, expected) in [("aishang", "爱上"), ("wo'aishangni", "我爱上你"), ("qinaide", "亲爱的"),
+                                 ("aide", "爱的"), ("nimen", "你们"), ("bugou", "不够"), ("haokan", "好看"),
+                                 ("gaibugai", "该不该"), ("baiduyixia", "百度一下"), ("baiduditu", "百度地图"),
+                                 ("wojuedehaokan", "我觉得好看"), ("woxiangdonghuapian", "我想动画片")] {
+            precondition(engine.candidates(for: keys, limit: 1) == [expected], keys)
+            let page = engine.menu(for: keys, context: "").words
+            precondition(page.first == expected && engine.remainder(after: 0) == "", "\(keys) → \(page)")
+            precondition(engine.nameHints(for: keys).isEmpty && !engine.sentenceSegments(keys).contains(where: \.literal), keys)
+            let expanded = engine.menu(for: keys, context: "", expanding: true).words
+            precondition(expanded.prefix(5) == page.prefix(5) && engine.select(0) == "", keys)
+        }
+        let map = engine.candidates(for: "baiduditu", limit: 9)
+        guard let alternate = map.firstIndex(of: "Baidu地图") else { fatalError("混输备选丢失：\(map)") }
+        precondition(alternate > 0 && engine.select(alternate) == "")
+        for (keys, expected) in [("AIde", "AI的"), ("AIshurufa", "AI输入法"), ("AIshengcheng", "AI生成"),
+                                 ("AIshuru'fa", "AI输入法"), ("AIshuruAPI", "AI输入API"), ("Aishurufa", "Ai输入法"),
+                                 ("AISshebei", "AIS设备"), ("apijiekou", "API接口"), ("redishuancun", "Redis缓存"),
+                                 ("chakanredishuancun", "查看Redis缓存"), ("chakanapijiekou", "查看API接口")] {
+            let words = engine.candidates(for: keys, limit: 9)
+            precondition(words.first == expected && engine.select(0) == "", "\(keys) → \(words)")
+        }
+        precondition(engine.nameHints(for: "chakanredishuancun") == ["Redis"])
+        precondition(engine.sentenceSegments("AIshurufa").filter(\.literal).map(\.text) == ["AI"])
         let learnedPrefix = engine.candidates(for: "ceshi", limit: 1).first!
         for (spelling, term) in [("HTTPzhuangtaima", "HTTP状态码"), ("iosyingyongkaifa", "iOS应用开发"),
                                  ("chakanhttpzhuangtaima", "查看HTTP状态码"), ("chakanHTTPzhuangtaima", "查看HTTP状态码"),
@@ -1428,18 +1490,17 @@ struct PinyinEngineCheck {
     }
 
     private static func checkNeuralReranker(resources: URL, syllables: Set<Substring>) {
-        guard let reranker = NeuralReranker.shared(resources: resources) else { fatalError("知意模型加载失败") }
-        // Feather 1212 test_vectors.safetensors cases 0, 2 and 4, before applying Rime's rank prior.
-        let cases: [(String, String, [String], [Float])] = [
-            ("今天天气很好，我们去公园", "sanbu", ["散步", "散布", "三部"], [1.975, -5.452, -6.358]),
-            ("", "nihao", ["你好", "拟好", "泥好"], [2.242, -6.162, -5.883]),
-            ("他说下班以后", "huij", ["回家", "会家", "回加"], [2.119, -7.059, -5.845]),
-        ]
-        for (context, spelling, candidates, expected) in cases {
+        guard let reranker = NeuralReranker.shared(resources: resources) else { fatalError("VimeML 模型加载失败") }
+        // Check the preferred homophone before applying Rime's rank prior.
+        for (context, spelling, candidates) in [
+            ("今天天气很好，我们去公园", "sanbu", ["散步", "散布", "三部"]),
+            ("", "nihao", ["你好", "拟好", "泥好"]),
+            ("他说下班以后", "huij", ["回家", "会家", "回加"])
+        ] {
             guard let scores = reranker.score(context: context, spelling: spelling, syllables: syllables, candidates: candidates)
-            else { fatalError("知意模型推理失败：\(spelling)") }
-            precondition(scores.count == expected.count && zip(scores, expected).allSatisfy { abs($0 - $1) < 0.5 },
-                         "知意选词分数与上游样例偏差过大：\(spelling) → \(scores)")
+            else { fatalError("VimeML 模型推理失败：\(spelling)") }
+            precondition(scores.count == candidates.count && scores.allSatisfy(\.isFinite)
+                         && scores.dropFirst().allSatisfy { $0 < scores[0] }, "VimeML 选词异常：\(scores)")
         }
     }
 
@@ -1501,7 +1562,7 @@ struct PinyinEngineCheck {
         precondition(otherEngine.candidates(for: personal, limit: 9).first == "星桥计划", "未共享个人词频")
         precondition(engine.candidates(for: "ceshi", limit: 9).first == "侧视", "丢失了 Rime 调频")
 
-        // Neural context reranker (Zhiyi zhen-feather-1212 CoreML): disambiguates homophones using preceding context,
+        // Neural context reranker (VimeML zh-v2 800M Q8): disambiguates homophones using preceding context,
         // keeps personal words pinned, and respects its settings toggle.
         for (ctx, input, expected) in [
             ("请检查数学", "gongshi", "公式"),
@@ -1537,7 +1598,7 @@ struct PinyinEngineCheck {
         let plainB = engine.candidates(for: "gongshi", limit: 9, context: "请核对学校")
         precondition(plainA == plainB, "关闭神经重排后不应再按上下文改序")
         try store.setNeuralRerankEnabled(true)
-        print("知意 CoreML 上下文神经重排、防冲突门控与个人词保护通过")
+        print("VimeML 上下文神经重排、防冲突门控与个人词保护通过")
     }
 
     private static func checkFuzzyGroups(_ engine: PinyinEngine, store: PinyinLexicon) throws {
@@ -2184,7 +2245,8 @@ struct PinyinEngineCheck {
             ("zhouwuwanshangyiqichifanba", "zhouwwuwanshangyiqichifanba", "周五晚上一起吃饭吧")
         ] {
             try store.upsertPersonalWord(code: code, term: text)
-            precondition(primary(repeated) == [text, ""])
+            precondition(primary(repeated) == [text, ""] && !engine.confirmsTypo(repeated, term: text),
+                         "个人词连按纠错或学习保护异常：\(repeated)")
             try store.deletePersonalWord(code: code, term: text)
         }
         let weather = "tianqiyubaoshuojintianyouyu", swapped = "tianqiyubaoshuoijntianyouyu"

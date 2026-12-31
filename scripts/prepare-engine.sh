@@ -19,7 +19,7 @@ fetch() {
         mv -f "$part" "$cache/$name"
     fi
 }
-fetch librime.tar.bz2 https://github.com/rime/librime/releases/download/1.18.0/rime-1.18.0-macOS-universal.tar.bz2 e82c4986b4efae96887d25097cbf712b6f47ab1cb27a36d4222dff9ff597568e
+fetch librime.tar.bz2 https://github.com/rime/librime/releases/download/1.19.1/rime-1.19.1-macOS-universal.tar.bz2 d1db39b1898a43548d03342e9503c02d41430dfcbb05a160e36cf30a38edb472
 fetch Squirrel.pkg https://github.com/rime/squirrel/releases/download/1.1.2/Squirrel-1.1.2.pkg 614746013212937623d5bbab9901e9c43d1ec937aa32307d6b6092a05e308287
 fetch wanxiang-lts-zh-hans.gram "$wanxiang_gram_url" "$wanxiang_gram_sha256"
 fetch "wanxiang-base-$wanxiang_version.zip" "$wanxiang_base_url" "$wanxiang_base_sha256"
@@ -35,10 +35,10 @@ ice_file en_dicts/en_ext.dict.yaml "$ice_en_ext_dict_sha256"
 ice_file en_dicts/en.dict.yaml "$ice_en_dict_sha256"
 ice_file radical_pinyin.schema.yaml "$ice_radical_pinyin_schema_sha256"
 ice_file radical_pinyin.dict.yaml "$ice_radical_pinyin_dict_sha256"
-if [[ ! -d "$cache/lib-1.18.0" ]]; then
+if [[ ! -d "$cache/lib-1.19.1" ]]; then
     work=$(mktemp -d "$cache/lib-XXXXXXXX")
     tar xjf "$cache/librime.tar.bz2" -C "$work"
-    mv "$work" "$cache/lib-1.18.0"
+    mv "$work" "$cache/lib-1.19.1"
 fi
 if [[ ! -d "$cache/squirrel-1.1.2" ]]; then
     work=$(mktemp -d "$cache/pkg-XXXXXXXX")
@@ -46,12 +46,12 @@ if [[ ! -d "$cache/squirrel-1.1.2" ]]; then
     mv "$work/expanded" "$cache/squirrel-1.1.2"
     rmdir "$work"
 fi
-dist="$cache/lib-1.18.0/dist"
+dist="$cache/lib-1.19.1/dist"
 squirrel="$cache/squirrel-1.1.2/Payload/Squirrel.app/Contents"
 schemas="$squirrel/SharedSupport"
-cp "$dist/lib/librime.1.18.0.dylib" "$frameworks/librime.1.dylib"
+cp "$dist/lib/librime.1.19.1.dylib" "$frameworks/librime.1.dylib"
 ln -sf librime.1.dylib "$frameworks/librime.dylib"
-cp "$squirrel/Frameworks/rime-plugins/librime-octagram.dylib" "$frameworks/rime-plugins/librime-octagram.dylib"
+cp "$dist/lib/rime-plugins/librime-octagram.dylib" "$frameworks/rime-plugins/librime-octagram.dylib"
 cp -c "$cache/wanxiang-lts-zh-hans.gram" "$data/wanxiang-lts-zh-hans.gram" 2>/dev/null || cp "$cache/wanxiang-lts-zh-hans.gram" "$data/wanxiang-lts-zh-hans.gram"
 for file in default.yaml key_bindings.yaml punctuation.yaml symbols.yaml; do
     cp "$schemas/$file" "$data/"
@@ -119,37 +119,50 @@ cp "$word_index" "$data/system-words.sqlite3"
     cn_dicts/*.dict.yaml build/ai_pinyin_wanxiang.table.bin wanxiang-lts-zh-hans.gram \
     default.yaml default.custom.yaml key_bindings.yaml punctuation.yaml symbols.yaml ../../Frameworks/librime.1.dylib) \
     | shasum -a 256 | cut -c1-20 >"$data/fuzzy-version-wanxiang"
-# Bundle Zhiyi zhen-feather-1212 CoreML reranker and decoder (Apache-2.0, runs on Apple Silicon ANE/GPU).
-zhiyi_commit=1af7d6f75e24fbde05e37f1b145715e9c7d86b5e
-zhiyi_src="$cache/zhiyi-feather-1212"
-mkdir -p "$zhiyi_src"
-zhiyi_file() {
-    local name=$1 digest=$2
-    fetch "${zhiyi_src##*/}/$name" "https://huggingface.co/zhiyi-ime/zhiyi-zhen-feather-E25M/resolve/$zhiyi_commit/$name" "$digest"
+# VimeML zh-v2 800M. Conversion tools stay on the build machine.
+vime="$cache/vime-zh-v2"
+mkdir -p "$vime"
+vime_base=https://huggingface.co/Voltline/vimeml-zh-v2/resolve/4f2432b38d686d1079ea9cadb0f2d6be539dd995
+vime_file() {
+    fetch "vime-zh-v2/${1##*/}" "$vime_base/$1" "$2"
 }
-zhiyi_file model.safetensors e9648071d1004182b78c78581cd571127d86a7968b5a0e0cd4f286c43644be41
-zhiyi_file config.json c67a846721ebb73d3663b37fb6567badfffb014d0c0cd53a91cd88d4a1612c1c
-zhiyi_file tokenizer.json c15b29233af2d53707b61d999037bef16433b48a652651521f038220eb4cf814
-zhiyi_file unified_vocab.json 196812c096c7d2a54e5d1be020ca0850601ad21dca849f92dc53a766643cfb53
-zhiyi_file test_vectors.safetensors 2d7e2aec4fde55c875a3e91cb930fbf04af5f8a88442717bb19468699b22c6c7
-zhiyi_file next_rows.json bb0bd3c29fb60d7306e2a93e4583764e9ce5fc3385f869b9d49b80d66a450416
-zhiyi_key=$(shasum -a 256 "$zhiyi_src/model.safetensors" "$zhiyi_src/tokenizer.json" "$zhiyi_src/unified_vocab.json" \
-    "$zhiyi_src/config.json" "$zhiyi_src/next_rows.json" "$zhiyi_src/test_vectors.safetensors" "$root/scripts/convert-zhiyi-coreml.py" \
-    "$root/scripts/prepare-model-dependencies.sh" | shasum -a 256 | cut -d' ' -f1)
-zhiyi_out="$cache/zhiyi-coreml-$zhiyi_key"
-if [[ ! -d "$zhiyi_out/ZhiyiReranker.mlmodelc" || ! -d "$zhiyi_out/ZhiyiMemory.mlmodelc" ||
-      ! -d "$zhiyi_out/ZhiyiStep.mlmodelc" || ! -s "$zhiyi_out/zhiyi_decoder.json" ||
-      ! -s "$zhiyi_out/zhiyi_ngram.bin" || ! -s "$zhiyi_out/zhiyi_vocab.json" ]]; then
-    ml_venv="$root/.build/ml-venv"
-    bash "$root/scripts/prepare-model-dependencies.sh" "$ml_venv"
-    zhiyi_tmp=$(mktemp -d "$cache/zhiyi-build-XXXXXXXX")
-    "$ml_venv/bin/python" "$root/scripts/convert-zhiyi-coreml.py" "$zhiyi_src" "$zhiyi_tmp"
-    rm -rf "$zhiyi_tmp"/*.mlpackage "$zhiyi_out"
-    mv "$zhiyi_tmp" "$zhiyi_out"
+vime_file 800m/inference/model.pt a2ccb627ce4a07ea91b3068ad344b63791642cac3cede2284dd5ef4481e98588
+vime_file 800m/inference/tokenizer.model 68bd37c45bcb018b32b2eef5b241561ab5b6dc1b77c1c3aadcc1b41c4bf47e5a
+vime_file 800m/inference/manifest.json cde3a534969c6a8cf43f7d12bc984cd6ae78fc17aed3fb90fa257e582484d6cd
+vime_file readings/vime_pinyin.dict.yaml 3a1654cd5ce20ecacd88046186c34ad87e748a494f7078f23c1ad15492eb0c8a
+vime_file LICENSE 230184f60bae2feaf244f10a8bac053c8ff33a183bcc365b4d8b876d2b7f4809
+vime_file LICENSE-EXCEPTION 6e488424f0b9cba0a5783478b15dd649e258df3bba140d71bd4a9c442c861c29
+vime_file NOTICE.md 5bd78723f631e0bbf55820a6d9822e8097a31bc2b41fbfdb862c19861954b539
+
+poetry=https://raw.githubusercontent.com/chinese-poetry/chinese-poetry/b8594f81a89752241442f2ce267d6f66f96704ee
+fetch vime-zh-v2/tang.json "$poetry/%E5%85%A8%E5%94%90%E8%AF%97/%E5%94%90%E8%AF%97%E4%B8%89%E7%99%BE%E9%A6%96.json" d77a145f7470da2ed2f79515944563c062ffc43fceda07f195a36ead66b7e5c7
+fetch vime-zh-v2/song.json "$poetry/%E5%AE%8B%E8%AF%8D/%E5%AE%8B%E8%AF%8D%E4%B8%89%E7%99%BE%E9%A6%96.json" ca5d74f7fdb9d5a6acc22a7c8b4395228cad4bb8be53df44c19ba83ab6983b20
+fetch vime-zh-v2/poetry-license "$poetry/LICENSE" c195319aeaa3ffcbe16aa5d26eec19eae5a42f84337dd2b3dc3c9d5ccbbd6507
+unzip -p "$cache/wanxiang-base-$wanxiang_version.zip" '*/predict.userdb.txt' > "$work/predict.txt"
+cedict=$(awk -F '\t' '$3 ~ /^cedict:/ {print $5; exit}' "$domains/cedict.tsv")
+xcrun swift "$root/scripts/prepare-quotations.swift" "$vime" "$work/predict.txt" "$cache/domain-$cedict" "$data/vime-quotes.json"
+
+venv="$root/.build/ml-venv"
+bash "$root/scripts/prepare-model-dependencies.sh" "$venv"
+site=$("$venv/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+key=$(shasum -a 256 "$root/scripts/"{prepare-vime.py,prepare-model-dependencies.sh,prepare-engine.sh} | shasum -a 256 | cut -d' ' -f1)
+packed="$vime/$key"
+if ! (cd "$packed" && shasum -a 256 -c --status checksums) 2>/dev/null; then
+    mkdir "$work/converted"
+    "$venv/bin/python" -B "$root/scripts/prepare-vime.py" "$vime" "$work/converted"
+    (cd "$work/converted" && shasum -a 256 vime-* > checksums)
+    rm -rf "$packed"
+    mv "$work/converted" "$packed"
 fi
-for name in ZhiyiReranker ZhiyiMemory ZhiyiStep; do
-    cp -R "$zhiyi_out/$name.mlmodelc" "$data/"
-done
-cp "$zhiyi_out/zhiyi_decoder.json" "$data/zhiyi_decoder.json"
-cp -c "$zhiyi_out/zhiyi_ngram.bin" "$data/zhiyi_ngram.bin" 2>/dev/null || cp "$zhiyi_out/zhiyi_ngram.bin" "$data/zhiyi_ngram.bin"
-cp "$zhiyi_out/zhiyi_vocab.json" "$data/zhiyi_vocab.json"
+for asset in "$packed"/vime-*; do cp -c "$asset" "$data/" 2>/dev/null || cp "$asset" "$data/"; done
+cp "$site/mlx/lib/"{libmlx.dylib,libjaccl.dylib} "$frameworks/"
+# MLX looks beside its dylib. Keep the shader data in Resources for nested code signing.
+cp "$site/mlx/lib/mlx.metallib" "$app/Contents/Resources/"
+ln -s ../Resources/mlx.metallib "$frameworks/mlx.metallib"
+xcrun clang++ -std=c++20 -O3 -target arm64-apple-macos27.0 -dynamiclib \
+    -isystem "$site/mlx/include" -L "$frameworks" -lmlx -Wl,-rpath,@loader_path \
+    -install_name @rpath/libvime.dylib "$root/Engine/CVime/vime.cpp" -o "$frameworks/libvime.dylib"
+licenses="$app/Contents/Resources/Licenses"
+cp "$site"/mlx-*.dist-info/licenses/LICENSE "$licenses/MLX.txt"
+cp "$vime/poetry-license" "$licenses/Chinese-Poetry.txt"
+cat "$vime/NOTICE.md" "$vime/LICENSE-EXCEPTION" "$vime/LICENSE" > "$licenses/VimeML.txt"

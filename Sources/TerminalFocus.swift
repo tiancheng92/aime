@@ -46,14 +46,15 @@ enum TerminalFocus: Equatable {
 
         // Read geometry only, off the input thread. The helper moves after
         // the terminal processes the keystroke; never cache its old frame.
-        func read(pid: pid_t) -> CGRect? {
+        func read(pid: pid_t, focusedWindow: Bool = false) -> CGRect? {
             var owner: pid_t = 0
             guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
                   AXUIElementGetPid(element, &owner) == .success, owner == pid else { return nil }
             AXUIElementSetMessagingTimeout(element, 0.025)
             let keys = [kAXFocusedAttribute, kAXPositionAttribute, kAXSizeAttribute]
             var point = CGPoint.zero, size = CGSize.zero
-            guard let values = attributes(element, keys), values[0] as? Bool == true,
+            // A window returned by AXFocusedWindow need not itself be the focused UI element.
+            guard let values = attributes(element, keys), focusedWindow || values[0] as? Bool == true,
                   CFGetTypeID(values[1]) == AXValueGetTypeID(), CFGetTypeID(values[2]) == AXValueGetTypeID(),
                   AXValueGetValue(values[1] as! AXValue, .cgPoint, &point),
                   AXValueGetValue(values[2] as! AXValue, .cgSize, &size) else { return nil }

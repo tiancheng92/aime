@@ -83,7 +83,7 @@ AIME_BENCH_ROUNDS=3 ./scripts/benchmark-core.sh --terminal --run-only
 | [M06](M06.md) | `--abbr` | 简拼、尾词和学习后的排序 |
 | [M07](M07.md) | `--rerank` | 重排、模型冷启动与选词 |
 | [M08](M08.md) | `--tokenizer` | Unicode 分词、词表与模型评分 |
-| [M09](M09.md) | `--ngram` | N-Gram 表和 Float16 位模式 |
+| [M09](M09.md) | 历史记录 | 旧模型的 N-Gram 查表，已由 [VimeML](VimeML.md) 替换 |
 | [M10](M10.md) | `--beam` | 固定分数、真实模型搜索重放与解码 |
 | [M11](M11.md) | `--terminal` | 预编译命令目录和路径规则 |
 | [M12](M12.md) | `--completion` | 动态参数、候选去重、筛选与补入 |

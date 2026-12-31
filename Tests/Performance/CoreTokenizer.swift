@@ -6,20 +6,17 @@ private enum CoreTokenizer {
     static func main() throws {
         let args = CommandLine.arguments
         precondition(args.count == 2 && args[1].hasPrefix("/"), "Usage: CoreTokenizer /absolute/path/to/Rime")
-        let url = URL(fileURLWithPath: args[1], isDirectory: true).appendingPathComponent("zhiyi_vocab.json")
+        let url = URL(fileURLWithPath: args[1], isDirectory: true).appendingPathComponent("vime-vocab.json")
         let start = DispatchTime.now().uptimeNanoseconds
-        guard let tokenizer = ZhiyiTokenizer(url: url) else { throw CocoaError(.fileReadCorruptFile) }
+        guard let tokenizer = VimeTokenizer(url: url) else { throw CocoaError(.fileReadCorruptFile) }
         let initUS = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000
         var initial = memory("tokenizer_init")
         initial["init_us"] = initUS
         let limit = tokenizer.maxCandidateTokens
         precondition(limit > 0)
         let passage = String(repeating: "请核对本次发布的版本、上线时间和负责人。", count: 12)
-        let decoder = url.deletingLastPathComponent().appendingPathComponent("zhiyi_decoder.json")
-        struct Prompt: Decodable { let prefix: String }
-        let prefix = try JSONDecoder().decode(Prompt.self, from: Data(contentsOf: decoder)).prefix
         let contexts: [(String, [String], Int)] = [
-            ("compose", [prefix, prefix + "今天天气很好", prefix + "这个问题", prefix + "AIME 输入法"], 4_000),
+            ("compose", ["qugongyuan", "今天天气很好", "这个问题", "AIME 输入法"], 4_000),
             ("short", ["请检查数学", "她刚走进办公室，", "请核对学校", "今天天气很好，我们去公园"], 4_000),
             ("english", ["How are you?", "Swift and Rust", "Hello, world!", "Check the spelling."], 4_000),
             ("mixed", ["修复 Swift 6 编译错误", "AIME 输入法 v1.2.3", "请检查 HTTP 502 和 DNS", "明天 10:30 开会"], 4_000),
@@ -30,14 +27,14 @@ private enum CoreTokenizer {
         let batches = [
             ["公式", "共识", "公示", "工时", "攻势", "公视", "公事", "共事", "工事", "宫室", "公使", "工师"],
             ["北京大学", "北京大学星", "北京大学红楼", "北京大学校史", "北京", "背景",
-             "AIME 输入法", "AI 助手", "🙂", "北<mask>京", " 北京 大学", String(passage.prefix(48))]
+             "AIME 输入法", "AI 助手", "🙂", "北<mask>京", " 北京 大学", String(passage.prefix(160))]
         ]
         func batch(_ texts: [String]) -> [[Int32]] {
             tokenizer.encodeCandidates(texts, limit: limit)
         }
 
         // Compare all token IDs, including boundaries, outside the timed work.
-        var checks = [tokenizer.maxContextTokens, limit]
+        var checks = [128, limit]
         func record(_ tokens: [Int32]) {
             checks.append(tokens.count)
             checks.append(contentsOf: tokens.map(Int.init))
@@ -53,7 +50,7 @@ private enum CoreTokenizer {
             precondition(rows.count == 12 && rows == texts.map { Array(tokenizer.encodeCandidate($0).prefix(limit)) })
             for row in rows { record(row) }
         }
-        precondition(tokenizer.encodeCandidate(String(passage.prefix(48))).count > limit)
+        precondition(tokenizer.encodeCandidate(String(passage.prefix(160))).count > limit)
 
         // Two process snapshots around identical warmed work estimate retained memory.
         // No per-call sampling, timing arrays or serialized output are live in this interval.

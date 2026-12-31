@@ -4,6 +4,8 @@ import CryptoKit
 /// One keyboard slip in a frequent word. The index contains canonical readings only.
 /// No live Rime session or user dictionary is touched while exploring alternate inputs.
 struct PinyinTypoCorrection: Sendable {
+    private static let maxCodeLength = 22
+
     private struct Entry: Sendable {
         let word: String
         let frequency: Int
@@ -87,7 +89,7 @@ struct PinyinTypoCorrection: Sendable {
         }
 
         func entry(for key: UnsafeBufferPointer<UInt8>) -> Entry? {
-            guard (1...22).contains(key.count) else { return nil }
+            guard (1...PinyinTypoCorrection.maxCodeLength).contains(key.count) else { return nil }
             let hash = hash(key)
             return table.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Entry? in
                 source.withUnsafeBytes { (text: UnsafeRawBufferPointer) -> Entry? in
@@ -123,6 +125,22 @@ struct PinyinTypoCorrection: Sendable {
 
     func frequency(of code: String) -> Int { entry(for: code)?.frequency ?? 0 }
 
+    // Check only windows spanning the suspected name, e.g. API inside dong-hua-pian.
+    func containsWord(covering name: String, in code: String) -> Bool {
+        guard (1...Self.maxCodeLength).contains(name.utf8.count) else { return false }
+        let bytes = Array(code.utf8)
+        for span in bytes.ranges(of: Array(name.utf8)) {
+            for i in max(0, span.upperBound - Self.maxCodeLength)...span.lowerBound {
+                for j in span.upperBound...min(bytes.count, i + Self.maxCodeLength) {
+                    if let compiled {
+                        if bytes[i..<j].withUnsafeBufferPointer({ compiled.entry(for: $0) != nil }) { return true }
+                    } else if words[String(decoding: bytes[i..<j], as: UTF8.self)] != nil { return true }
+                }
+            }
+        }
+        return false
+    }
+
     func frequentWord(for code: String, minimum: Int = 1) -> String? {
         guard let hit = entry(for: code), hit.frequency >= minimum else { return nil }
         return hit.word
@@ -157,7 +175,7 @@ struct PinyinTypoCorrection: Sendable {
             index.reserveCapacity(32_000)
             for row in text.split(separator: "\n") {
                 let fields = row.split(separator: "\t")
-                guard fields.count == 3, (1...22).contains(fields[0].utf8.count),
+                guard fields.count == 3, (1...Self.maxCodeLength).contains(fields[0].utf8.count),
                       fields[0].utf8.allSatisfy({ (97...122).contains($0) }), let frequency = Int(fields[2]),
                       (1...Int.max / 12).contains(frequency) else { continue }
                 index[String(fields[0])] = Entry(word: String(fields[1]), frequency: frequency)

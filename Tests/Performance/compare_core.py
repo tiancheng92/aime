@@ -46,7 +46,7 @@ def measure(name, *args, scene=""):
     print(label, len(checks), "checks passed", flush=True)
 
 
-if suite in ("spelling", "shuangpin", "tokenizer", "ngram", "hints", "rerank", "beam"):
+if suite in ("spelling", "shuangpin", "tokenizer", "hints", "rerank", "beam"):
     args = [resources, trace] if suite == "beam" else [resources]
     audit = execute("audit", *args)
     (run / "audit.txt").write_bytes(audit)
@@ -77,7 +77,7 @@ for iteration in range(rounds):
         if suite in ("hints", "rerank"):
             for layout in ("quanpin", "flypy"):
                 measure("typing", resources, layout, scene=layout)
-        elif suite in ("tokenizer", "ngram", "beam"):
+        elif suite in ("tokenizer", "beam"):
             measure("scoring", resources)
         elif suite == "typo":
             measure("typing", resources)

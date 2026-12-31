@@ -102,10 +102,10 @@ PYWORDS
 python3 -B scripts/prepare-prediction-words.py "$checks/jichu.dict.yaml" "$checks/prediction-words.sqlite3"
 python3 -B scripts/prepare-prediction-words.py --pack "$checks"
 cmp "$checks/prediction-words.bin" "$resources/prediction-words.bin"
-resources="$checks" check PredictionWeightsCheck -O Sources/NeuralReranker.swift Sources/ZhiyiDecoder.swift Sources/OfflineInput.swift
-check ZhiyiDecoderCheck -O -D AIME_TOKENIZER_AUDIT -D AIME_NGRAM_AUDIT -D AIME_BEAM_AUDIT Tests/CoreParity/BeamCases.swift Tests/CoreParity/TokenizerCases.swift Tests/CoreParity/NGramCases.swift Sources/NeuralReranker.swift Sources/ZhiyiDecoder.swift Sources/OfflineInput.swift
+resources="$checks" check PredictionWeightsCheck -O Sources/NeuralReranker.swift Sources/VimeDecoder.swift Sources/OfflineInput.swift
+check VimeDecoderCheck -O -D AIME_TOKENIZER_AUDIT -D AIME_BEAM_AUDIT Tests/CoreParity/BeamCases.swift Tests/CoreParity/TokenizerCases.swift Sources/NeuralReranker.swift Sources/VimeDecoder.swift Sources/OfflineInput.swift
 check CompiledLexiconsCheck -O Sources/FuzzySchema.swift "${conversion[@]}"
-check PinyinEngineCheck Sources/FuzzySchema.swift Sources/PinyinEngine.swift Sources/PinyinTypoCorrection.swift Sources/CoreBridge.swift Tests/CoreParity/TypoCases.swift Tests/CoreParity/SpellingCases.swift Tests/CoreParity/ShuangpinCases.swift Tests/CoreParity/HintCases.swift Tests/CoreParity/HintBatchCases.swift Tests/CoreParity/RerankCases.swift Sources/CandidateReranking.swift Sources/PinyinCorrectionHints.swift Sources/HintBridge.swift Sources/NeuralReranker.swift Sources/ZhiyiDecoder.swift Sources/InputExpansions.swift Sources/UsageStatistics.swift "${conversion[@]}"
+check PinyinEngineCheck Sources/FuzzySchema.swift Sources/PinyinEngine.swift Sources/PinyinTypoCorrection.swift Sources/CoreBridge.swift Tests/CoreParity/TypoCases.swift Tests/CoreParity/SpellingCases.swift Tests/CoreParity/ShuangpinCases.swift Tests/CoreParity/HintCases.swift Tests/CoreParity/HintBatchCases.swift Tests/CoreParity/RerankCases.swift Sources/CandidateReranking.swift Sources/PinyinCorrectionHints.swift Sources/HintBridge.swift Sources/NeuralReranker.swift Sources/VimeDecoder.swift Sources/InputExpansions.swift Sources/UsageStatistics.swift "${conversion[@]}"
 check MCPCheck Sources/MCPServer.swift "${conversion[@]}"
 check AppInputModeCheck "${sources[@]}"
 check BrowserFocusCheck Sources/InputFocus.swift Sources/TerminalFocus.swift Sources/TerminalShell.swift
@@ -126,7 +126,7 @@ python3 -B Tests/TerminalShellCheck.py
 python3 -B Tests/TerminalCompletionZshCheck.py
 python3 -B Tests/TerminalBashCheck.py
 AIME_FOCUS_HELPER="$checks/aime-focus" python3 -B Tests/TerminalFishCheck.py
-check UsageStatisticsCheck Tests/MockInputEnvironment.swift Sources/UsageStatistics.swift Sources/EnglishInputCounter.swift Sources/CompositionTarget.swift Sources/InputSourceSetup.swift Sources/Settings.swift
+check UsageStatisticsCheck Tests/MockInputEnvironment.swift "${sources[@]}"
 check SettingsWindowCheck "${sources[@]}"
 check TrialCheck Tests/MockInputEnvironment.swift "${sources[@]}"
 check AIInteractionCheck -D AIME_ISOLATED_TERMINAL Tests/MockInputEnvironment.swift "${sources[@]}"

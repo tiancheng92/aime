@@ -1,10 +1,10 @@
-AIME bundles the unmodified librime 1.18.0 dynamic library from
-https://github.com/rime/librime/releases/tag/1.18.0 (BSD-3-Clause).
+AIME bundles the unmodified librime 1.19.1 dynamic library and
+its matching librime-octagram.dylib grammar plugin from
+https://github.com/rime/librime/releases/tag/1.19.1 (librime: BSD-3-Clause).
 Its upstream build and dependencies are described in that repository.
 
 The Squirrel 1.1.2 release provides Rime prelude configuration files
-(default.yaml, key_bindings.yaml, punctuation.yaml, symbols.yaml) and the
-unmodified librime-octagram.dylib grammar plugin:
+(default.yaml, key_bindings.yaml, punctuation.yaml, symbols.yaml):
 https://github.com/rime/squirrel/releases/tag/1.1.2
 Rime prelude: https://github.com/rime/rime-prelude (LGPL-3.0).
 librime-octagram: https://github.com/lotem/librime-octagram (GPL-3.0).
@@ -15,9 +15,9 @@ see CC-BY-4.0.txt):
 https://github.com/amzxyz/rime-wanxiang-data/releases/tag/LTS
 
 The Chinese dictionary tables (zi, jichu, cuoyin, duoyin, diming, mingren,
-yiren) are adapted from amzxyz/rime-wanxiang Base release v18.4.1 (CC BY 4.0;
+yiren) are adapted from amzxyz/rime-wanxiang Base release v18.4.3 (CC BY 4.0;
 see CC-BY-4.0.txt):
-https://github.com/amzxyz/rime-wanxiang/releases/tag/v18.4.1
+https://github.com/amzxyz/rime-wanxiang/releases/tag/v18.4.3
 Tone diacritics are normalized to toneless ASCII pinyin (preserving ü as v
 for lü/nü and mapping interjections n/ng/m to en/eng/me) and duplicate
 same-reading entries are merged by summing weights. The offline spelling
@@ -28,8 +28,8 @@ is derived from the same readings as pinyin-readings.sqlite3.
 
 The radical_pinyin lookup schema/dictionary, emoji lookup table, and melt_eng
 English dictionary come from iDvel and the rime-ice contributors at revision
-a324536f15d62f0f46315c4ee93f58d01d294342:
-https://github.com/iDvel/rime-ice/tree/a324536f15d62f0f46315c4ee93f58d01d294342
+1b6b7d8f02889df9a7fb17e6597bcb4b3835c8f9:
+https://github.com/iDvel/rime-ice/tree/1b6b7d8f02889df9a7fb17e6597bcb4b3835c8f9
 The project declares GNU GPL version 3 only. See GPL-3.0.txt.
 
 The unmodified emoji lookup table in Contents/Resources/Rime/opencc/emoji.txt
@@ -53,10 +53,18 @@ SHA-256 checksums, and attribution.
 The optional Chinese/English mixed terminology dictionary is adapted from
 dicts/mixed.dict.yaml in amzxyz/rime-wanxiang (CC BY 4.0; see CC-BY-4.0.txt).
 
-The offline neural reranker, sentence decoder and next-word predictor
-(ZhiyiReranker.mlmodelc, ZhiyiMemory.mlmodelc, ZhiyiStep.mlmodelc,
-zhiyi_ngram.bin, zhiyi_vocab.json, zhiyi_decoder.json) are converted from Zhiyi
-zhen-feather-1212 (zhiyi-ime/zhiyi-zhen-feather-E25M, commit
-1af7d6f75e24fbde05e37f1b145715e9c7d86b5e, Apache License 2.0):
-https://huggingface.co/zhiyi-ime/zhiyi-zhen-feather-E25M
-The 32k Unigram vocabulary is derived from jhu-clsp/mmBERT-small (MIT).
+The offline reranker, homophone corrections, pinyin decoder and completions
+use VimeML zh-v2 800M by Voltline and contributors (GPL-3.0-or-later
+with additional permission). See VimeML.txt for notices and attribution.
+Original weights, tokenizer, readings, manifest and source:
+https://huggingface.co/Voltline/vimeml-zh-v2/tree/4f2432b38d686d1079ea9cadb0f2d6be539dd995
+AIME converts the weights to MLX affine 8-bit groups of 64 and indexes the
+vocabulary and readings with scripts/prepare-vime.py.
+MLX 0.33.0 (MIT, MLX.txt): https://github.com/ml-explore/mlx
+
+Offline quotations are abridged, converted to simplified Chinese and indexed
+by preceding clause using scripts/prepare-quotations.swift. Sources include
+the Tang and Song anthologies (MIT, Chinese-Poetry.txt) at
+https://github.com/chinese-poetry/chinese-poetry/tree/b8594f81a89752241442f2ce267d6f66f96704ee
+and the Wanxiang poetry dictionary credited above. The adapted CC-CEDICT
+sayings in vime-quotes.json remain under CC BY-SA 4.0 (see Domain-data.txt).

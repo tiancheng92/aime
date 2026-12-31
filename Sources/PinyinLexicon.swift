@@ -30,6 +30,7 @@ struct PinyinCandidateSettings: Hashable {
     var offlineCorrectionEnabled = true
     var followupCorrectionEnabled = true
     var predictionEnabled = false
+    var inlinePredictionEnabled = true
     static let predictionCounts = 1...20
     var predictionCount = 3
     var continuousPredictionEnabled = true
@@ -749,7 +750,7 @@ final class PinyinLexicon {
     private static let candidateKeys = """
         'system_dictionary','input_scheme','candidate_page_size','emoji_enabled','fuzzy_natural_rank',
         'neural_rerank_enabled','pinyin_correction_hint_enabled','offline_correction_enabled',
-        'followup_correction_enabled','prediction_enabled','prediction_count','continuous_prediction_enabled'
+        'followup_correction_enabled','prediction_enabled','inline_prediction_enabled','prediction_count','continuous_prediction_enabled'
         """
 
     private func installCacheVersions() throws {
@@ -761,6 +762,8 @@ final class PinyinLexicon {
             """)
         for table in ["pinyin_options", "pinyin_preferences", "pinyin_context_choices"] {
             let field = table == "pinyin_context_choices" ? "context" : "settings"
+            // The preference triggers embed candidateKeys when SQLite creates them.
+            let version = table == "pinyin_preferences" ? 2 : 1
             for event in ["INSERT", "UPDATE", "DELETE"] {
                 var condition = ""
                 if table == "pinyin_preferences" {
@@ -772,12 +775,15 @@ final class PinyinLexicon {
                     }.joined(separator: " OR ")
                 }
                 try run("""
-                    CREATE TRIGGER IF NOT EXISTS \(table)_revision_v1_\(event) AFTER \(event) ON \(table) \(condition)
+                    CREATE TRIGGER IF NOT EXISTS \(table)_revision_v\(version)_\(event) AFTER \(event) ON \(table) \(condition)
                     BEGIN
                         INSERT INTO pinyin_cache_versions(id,\(field)) VALUES(1,1)
                         ON CONFLICT(id) DO UPDATE SET \(field)=\(field)+1;
                     END
                     """)
+                if table == "pinyin_preferences" {
+                    try run("DROP TRIGGER IF EXISTS pinyin_preferences_revision_v1_\(event)")
+                }
             }
         }
     }
@@ -1265,6 +1271,8 @@ final class PinyinLexicon {
                 result.followupCorrectionEnabled = value != "0"
             } else if key == "prediction_enabled" {
                 result.predictionEnabled = value == "1"
+            } else if key == "inline_prediction_enabled" {
+                result.inlinePredictionEnabled = value != "0"
             } else if key == "prediction_count" {
                 if let count = Int(value), PinyinCandidateSettings.predictionCounts.contains(count) { result.predictionCount = count }
             } else if key == "continuous_prediction_enabled" {
@@ -1371,6 +1379,11 @@ final class PinyinLexicon {
 
     func setPredictionEnabled(_ enabled: Bool) throws {
         try setPreference("prediction_enabled", enabled ? "1" : "0")
+        notify(.pinyinCandidateSettingsChanged)
+    }
+
+    func setInlinePredictionEnabled(_ enabled: Bool) throws {
+        try setPreference("inline_prediction_enabled", enabled ? "1" : "0")
         notify(.pinyinCandidateSettingsChanged)
     }
 

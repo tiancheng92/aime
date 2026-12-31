@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 source scripts/core-build.sh
 suite=typo
 case "${1:-}" in
-    --typo|--spelling|--shuangpin|--hints|--personal|--personal-typing|--abbr|--rerank|--tokenizer|--ngram|--beam|--terminal|--completion|--preedit)
+    --typo|--spelling|--shuangpin|--hints|--personal|--personal-typing|--abbr|--rerank|--tokenizer|--beam|--terminal|--completion|--preedit)
         suite=${1#--}
         shift ;;
 esac
@@ -44,7 +44,7 @@ compile() {
            -L "$fw" -lrime -Xlinker -rpath -Xlinker "$fw")
     lexicon=(Sources/{PinyinLexicon,PersonalIndexBridge,AbbreviationBridge,CompiledLexicons,SpellingBridge,ShuangpinBridge,AIConversion,Shuangpin}.swift)
     common=("${lexicon[@]}" Sources/{PinyinTypoCorrection,CoreBridge}.swift)
-    decoder=(Sources/{NeuralReranker,ZhiyiDecoder}.swift)
+    decoder=(Sources/{NeuralReranker,VimeDecoder}.swift)
     typing=("${common[@]}" "${decoder[@]}" Sources/{PinyinEngine,PinyinCorrectionHints,OfflineInput,InputExpansions,UsageStatistics,FuzzySchema,HintBridge,CandidateReranking}.swift)
     case "$suite" in
         preedit)
@@ -73,9 +73,8 @@ compile() {
             driver audit -D AIME_RERANK_AUDIT Sources/CandidateReranking.swift Tests/CoreParity/RerankCases.swift Tests/Performance/CoreRerank.swift
             driver probe Sources/CandidateReranking.swift Tests/Performance/CoreRerank.swift
             driver typing "${typing[@]}" Tests/Performance/CoreRerankTyping.swift ;;
-        tokenizer|ngram)
+        tokenizer)
             local name=Tokenizer symbol=TOKENIZER
-            if [[ "$suite" == ngram ]]; then name=NGram; symbol=NGRAM; fi
             driver audit -D "AIME_${symbol}_AUDIT" -D "AIME_${symbol}_BENCH" Sources/NeuralReranker.swift "Tests/CoreParity/${name}Cases.swift"
             driver probe Sources/NeuralReranker.swift "Tests/Performance/Core${name}.swift"
             driver scoring -D "AIME_${symbol}_BENCH" Sources/NeuralReranker.swift Tests/Performance/CoreTokenizerScoring.swift ;;

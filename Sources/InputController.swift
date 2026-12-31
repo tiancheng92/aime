@@ -45,6 +45,7 @@ final class AppInputModeSession {
         })
         ShortcutSettings.shared.onBindingsChanged = { [weak session] in
             session?.updateModeHotKey()
+            InputControllerCore.refreshCompletionKeys()
         }
         session.managesGestures = true
         session.observeInputSource()
@@ -68,8 +69,6 @@ final class AppInputModeSession {
     }
     fileprivate func discardPendingGlobeEvents() { globeMonitor.discardPending() }
     private var gestureHotKeys: [String: ModeSwitchHotKey] = [:]
-    private var returnHotKeys: [String: ModeSwitchHotKey] = [:]
-    private var previousSourceID: String?
     private var gestureBindings: [GestureAction: [GestureBinding]] = [:]
     private var gesturePID: pid_t?
     private var managesGestures = false
@@ -192,20 +191,18 @@ final class AppInputModeSession {
         let globe = ShortcutKey.globeKey.chord
         let usesGlobe = settings.usesGlobeGesture
         globeMonitor.update(enabled: foreground != nil && usesGlobe)
-        let keys = Dictionary(settings.allGestureKeys.filter { $0.chord != globe }.map { ($0.chord, $0) },
+        var keys = Dictionary(settings.allGestureKeys.filter { $0.chord != globe }.map { ($0.chord, $0) },
                               uniquingKeysWith: { first, _ in first })
+        keys.removeValue(forKey: ShortcutKey.shift.chord)
+        if settings.usesCompletionBacktab { keys.removeValue(forKey: ShortcutKey.backtab.chord) }
         gestureHotKeys = gestureHotKeys.filter { keys[$0.key] != nil }
         var registeredCaps = false
         var conflicts: [String] = []
         for (chord, key) in keys {
             let hotKey = gestureHotKeys[chord] ?? ModeSwitchHotKey(requiresCommand: false, onRelease: { front in
                 InputController.sendGesture(chord, pressed: false, from: front)
-            }, onPress: { [weak self] front in
-                // Without an editor to reconvert in, the reconvert key still switches input sources.
-                if !InputController.sendGesture(chord, pressed: true, from: front),
-                   ShortcutSettings.shared.gestureActions(for: chord)[.single] == .reconvert {
-                    self?.switchInputSource()
-                }
+            }, onPress: { front in
+                InputController.sendGesture(chord, pressed: true, from: front)
             })
             gestureHotKeys[chord] = hotKey
             // The system keeps its own shortcut (Spotlight, input source switching); never take it over.
@@ -218,38 +215,10 @@ final class AppInputModeSession {
             if status != noErr { conflicts.append(key.label) }
             else if chord.hasPrefix("\(kVK_F20):") { registeredCaps = true }
         }
-        updateReturnHotKeys(front: ownWindow ? nil : front)
         if foreground != nil {
             Self.gestureRegistrationError = conflicts.isEmpty ? nil : "无法注册“" + conflicts.sorted().joined(separator: "、") + "”，请检查与其他快捷键的冲突。"
         }
         CapsLockMapping.shared.update(enabled: sourceSelected && settings.usesLanguageKey && (foreground == nil || registeredCaps))
-    }
-
-    /// While another input source is active, the reconvert key switches back, so it toggles both ways.
-    private func updateReturnHotKeys(front: NSRunningApplication?) {
-        let keys = sourceSelected ? [] : ShortcutSettings.shared.gestures(for: .reconvert)
-            .filter { $0.gesture == .single && !$0.key.chord.isEmpty && !$0.key.isSystemShortcut }
-            .map(\.key)
-            // A bare key would stop typing in the other input source.
-            .filter { $0.parts.map { !$0.modifiers.intersection([.command, .control, .option]).isEmpty } ?? false }
-        let chords = Set(keys.map(\.chord))
-        returnHotKeys = returnHotKeys.filter { chords.contains($0.key) }
-        for key in keys {
-            let hotKey = returnHotKeys[key.chord] ?? ModeSwitchHotKey(requiresCommand: false) { [weak self] _ in
-                self?.switchInputSource()
-            }
-            returnHotKeys[key.chord] = hotKey
-            hotKey.update(pid: front?.processIdentifier, binding: key)
-        }
-    }
-
-    /// The other input source the reconvert key returns to; the system's own ⌘Space does the same.
-    func switchInputSource() {
-        if Self.isInputSourceSelected() {
-            if let source = InputSourceSetup.otherKeyboardSource(preferring: previousSourceID) { TISSelectInputSource(source) }
-        } else if let source = InputSourceSetup.aimeSource() {
-            TISSelectInputSource(source)
-        }
     }
 
     private func observeInputSource() {
@@ -259,7 +228,6 @@ final class AppInputModeSession {
             // Command-line actions are independent of the completion and language settings.
             TerminalShell.shared.setEnabled(self.sourceSelected)
             TerminalEdits.shared.setEnabled(self.sourceSelected)
-            if !self.sourceSelected, let id = InputSourceSetup.currentSourceID { self.previousSourceID = id }
             let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
             self.updateModeHotKey()
             self.prepareFocus(id)
@@ -467,12 +435,60 @@ private final class InputControllerCore {
     private var target: CompositionTarget?
     private var targetHost: AppInputHost?
     private var globe = GlobeKeyState()
+    private var completionTap: CFMachPort?
 
-    init() {
-        composition.switchInputSource = { AppInputModeSession.shared.switchInputSource() }
+    isolated deinit {
+        if let completionTap { CFMachPortInvalidate(completionTap) }
     }
 
-    var usesGlobeGesture: Bool { composition.usesGlobeGesture }
+    static func refreshCompletionKeys() { active?.watchCompletionKeys() }
+
+    // Some editors handle Shift or navigate their focus chain before IMK sees the key.
+    private func watchCompletionKeys() {
+        stopWatchingCompletionKeys()
+        guard AXIsProcessTrusted(), composition.usesCompletionKeys || composition.usesShiftGesture,
+              let front = NSWorkspace.shared.frontmostApplication, front.bundleIdentifier == targetHost?.bundleID else { return }
+        var events: NSEvent.EventTypeMask = .keyDown
+        if composition.usesShiftGesture {
+            events.formUnion([.flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown])
+        }
+        guard let tap = CGEvent.tapCreateForPid(pid: front.processIdentifier, place: .headInsertEventTap,
+                  options: .defaultTap, eventsOfInterest: CGEventMask(events.rawValue),
+                  callback: { _, type, event, context in
+            guard let context else { return Unmanaged.passUnretained(event) }
+            let shifted = event.flags.contains(.maskShift)
+            let handled = MainActor.assumeIsolated {
+                let controller = Unmanaged<InputControllerCore>.fromOpaque(context).takeUnretainedValue()
+                guard InputControllerCore.active === controller, let target = controller.target else { return false }
+                if type != .flagsChanged { controller.composition.cancelShift() }
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    if let tap = controller.completionTap { CGEvent.tapEnable(tap: tap, enable: true) }
+                    return false
+                }
+                guard type == .flagsChanged || (type == .keyDown && InlinePredictionPanel.isTab(event, shifted: shifted)) else { return false }
+                guard !IsSecureEventInputEnabled(), AppInputModeSession.isInputSourceSelected(),
+                      controller.targetHost?.bundleID == NSWorkspace.shared.frontmostApplication?.bundleIdentifier else {
+                    controller.composition.cancelShift()
+                    return false
+                }
+                if type == .flagsChanged {
+                    if let native = NSEvent(cgEvent: event) { controller.composition.observeShift(native, in: target) }
+                    return false
+                }
+                return controller.composition.handleCompletionTab(shifted: shifted, in: target)
+            }
+            return handled ? nil : Unmanaged.passUnretained(event)
+        }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return }
+        completionTap = tap
+        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+    }
+
+    private func stopWatchingCompletionKeys() {
+        if let completionTap { CFMachPortInvalidate(completionTap) }
+        completionTap = nil
+    }
+
+    var usesModifierGesture: Bool { composition.usesGlobeGesture || composition.usesShiftGesture }
 
     static func toggleModeFromHotKey(in host: AppInputHost) {
         let session = AppInputModeSession.shared
@@ -509,22 +525,19 @@ private final class InputControllerCore {
         controller.routeGlobe(input, at: time, target: target)
     }
 
-    /// False when no editor took the gesture, for example before the app's first key opens an IMK client.
-    @discardableResult
-    static func sendGesture(_ chord: String, pressed: Bool, from front: NSRunningApplication) -> Bool {
+    static func sendGesture(_ chord: String, pressed: Bool, from front: NSRunningApplication) {
         let host = AppInputHost.resolve(clientID: nil, foregroundID: front.bundleIdentifier,
                                         foregroundPID: front.processIdentifier, client: front)
         guard AppInputModeSession.isInputSourceSelected(), !IsSecureEventInputEnabled(),
               let controller = active, controller.targetHost == host, let target = controller.target,
-              case .system(let client) = target, controller.inputHost(client) == host else { return false }
+              case .system(let client) = target, controller.inputHost(client) == host else { return }
         if pressed { TerminalCompletion.shared.cancel() }
         let before = controller.composition.inputMode
-        let handled = controller.composition.gestureKey(chord, pressed: pressed, target: target)
+        controller.composition.gestureKey(chord, pressed: pressed, target: target)
         // Reconverting a selection composes in Chinese even from English mode.
         if controller.composition.inputMode != before {
             AppInputModeSession.shared.toggled(to: controller.composition.inputMode, in: host)
         }
-        return handled
     }
 
     private func routeGlobe(_ input: GlobeKeyState.Input, at time: TimeInterval, target: CompositionTarget) {
@@ -549,11 +562,12 @@ private final class InputControllerCore {
         let client = CompositionTarget.system(host)
         let sameClient = target?.isSameClient(as: client) == true
         let currentHost = inputHost(host)
+        let changed = !sameClient || targetHost != currentHost
         if Self.active !== self {
             Self.active?.detach()
             Self.active = self
         }
-        if !sameClient || targetHost != currentHost {
+        if changed {
             AppInputModeSession.shared.discardPendingGlobeEvents()
             globe = GlobeKeyState()
             // A reused proxy may already refer to the new app. Never send the old preedit to it.
@@ -575,6 +589,7 @@ private final class InputControllerCore {
         let watchesFocus = session.hasTerminalRule || InputFocus.supportsBrowser(currentHost.bundleID)
         composition.applyInputMode(mode, client: client, whenIdle: sameClient && watchesFocus)
         composition.applyDomainOverrides(session.domainOverrides)
+        if refresh || changed { watchCompletionKeys() }
         if refresh, mode == .chinese {
             DispatchQueue.main.async { [weak self] in
                 guard let self, Self.active === self, self.target != nil else { return }
@@ -585,6 +600,7 @@ private final class InputControllerCore {
     }
 
     func detach() {
+        stopWatchingCompletionKeys()
         CompositionTarget.KeyReads.invalidate()
         if Self.active === self {
             TerminalCompletion.shared.cancel()
@@ -613,11 +629,14 @@ private final class InputControllerCore {
             Self.lastInputAt = ProcessInfo.processInfo.systemUptime
             InputCacheMaintenance.shared.noteActivity()
         }
+        let observedByTap = completionTap != nil
         let reads = attach(host, refresh: false, probeGrid: event.type == .keyDown)
         let client = CompositionTarget.system(host)
-        if composition.usesGlobeGesture {
+        if !observedByTap, event.type == .flagsChanged { composition.observeShift(event, in: client) }
+        if usesModifierGesture {
             let isKey = event.type == .keyDown || event.type == .keyUp || event.type == .flagsChanged
-            if (globe.isDown || (isKey && event.keyCode == UInt16(kVK_Function))), let input = GlobeKeyState.Input(event) {
+            if composition.usesGlobeGesture, (globe.isDown || (isKey && event.keyCode == UInt16(kVK_Function))),
+               let input = GlobeKeyState.Input(event) {
                 routeGlobe(input, at: event.timestamp, target: client)
             }
             if event.type == .leftMouseDown {
@@ -686,6 +705,7 @@ private final class InputControllerCore {
     }
 
     func willClose() {
+        stopWatchingCompletionKeys()
         CompositionTarget.KeyReads.invalidate()
         composition.cancelGestures()
         composition.reset()
@@ -710,8 +730,7 @@ final class InputController: IMKInputController {
         InputControllerCore.observeGlobe(input, at: time)
     }
 
-    @discardableResult
-    @MainActor fileprivate static func sendGesture(_ chord: String, pressed: Bool, from front: NSRunningApplication) -> Bool {
+    @MainActor fileprivate static func sendGesture(_ chord: String, pressed: Bool, from front: NSRunningApplication) {
         InputControllerCore.sendGesture(chord, pressed: pressed, from: front)
     }
 
@@ -723,7 +742,7 @@ final class InputController: IMKInputController {
         let base = super.recognizedEvents(sender)
         let core = self.core
         return MainActor.assumeIsolated {
-            guard core.usesGlobeGesture else { return base }
+            guard core.usesModifierGesture else { return base }
             // IMK no longer supplies default mouse handling when a modifier mask is requested.
             return base | Int(NSEvent.EventTypeMask([.flagsChanged, .keyUp, .leftMouseDown]).rawValue)
         }
@@ -859,6 +878,7 @@ final class InputController: IMKInputController {
     @MainActor @objc private func showDiagnostic(_ sender: Any?) {
         let status = [
             InputControllerCore.diagnostic,
+            "悬浮补全　" + (TemporaryPrivacyMode.enabled || IsSecureEventInputEnabled() ? "暂停" : PinyinComposition.inlineStatus),
             "辅助功能　" + (AXIsProcessTrusted() ? "已授权" : "未授权，可能影响焦点识别"),
             "安全输入　" + (IsSecureEventInputEnabled() ? "已开启" : "未开启"),
             "输入源　" + (AppInputModeSession.isInputSourceSelected() ? "已选中 AIME" : "未选中 AIME"),

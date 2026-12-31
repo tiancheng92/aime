@@ -47,7 +47,7 @@ fn source_priority_and_winning_actions() {
         &words,
         layout(1, 3, 5, 6, COMPLETE_FIRST),
         20,
-        &[3, 4, 5, 6, 7, 2, 8],
+        &[3, 4, 1, 5, 7, 2, 8],
         2,
     );
     check(&words, layout(1, 3, 5, 6, 0), 3, &[3, 4, 8], 2);
@@ -62,6 +62,23 @@ fn source_priority_and_winning_actions() {
         2,
     );
     check(&domain, layout(1, 3, 3, 3, 0), 10, &[0, 3, 4, 2], 2);
+}
+
+#[test]
+fn full_pinyin_keeps_the_system_action_and_defers_mixed_variants() {
+    let words = ["爱上", "哀伤", "AIS行", "AIS", "AIS航", "爱上", "aishang"];
+    let full = layout(0, 2, 2, 5, COMPLETE_FIRST);
+    check(&words, full, 1, &[0], 2);
+    check(&words, full, 4, &[0, 2, 1, 6], 4);
+    check(&words, full, 9, &[0, 2, 1, 3, 4, 6], 4);
+    check(&words, layout(0, 2, 2, 5, 0), 4, &[2, 3, 4, 6], 4);
+    check(
+        &["raw", "K8s", "raw"],
+        layout(0, 1, 1, 2, NO_LOCAL_WORD),
+        2,
+        &[1, 0],
+        3,
+    );
 }
 
 #[test]

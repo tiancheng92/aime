@@ -50,5 +50,5 @@ aime_prepare_core() {
     local target=aarch64-apple-darwin target_dir="$AIME_BUILD_ROOT/.build/cargo"
     MACOSX_DEPLOYMENT_TARGET=27.0 cargo build --manifest-path Engine/AimeCore/Cargo.toml \
         --lib --target "$target" --target-dir "$target_dir" --release --locked || return 1
-    AIME_CORE_FLAGS=("${AIME_SWIFT_FLAGS[@]}" -I Engine/CAimeCore "$target_dir/$target/release/libaime_core.a")
+    AIME_CORE_FLAGS=("${AIME_SWIFT_FLAGS[@]}" -I Engine/CAimeCore -I Engine/CVime "$target_dir/$target/release/libaime_core.a")
 }

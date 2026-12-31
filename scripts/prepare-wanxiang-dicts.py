@@ -90,7 +90,7 @@ def process_table(archive: zipfile.ZipFile, name: str, output_path: Path, syllab
         "# encoding: utf-8",
         "---",
         f"name: {name}",
-        'version: "v18.4.1"',
+        'version: "v18.4.3"',
         "sort: by_weight",
         "...",
     ]

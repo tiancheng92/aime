@@ -1,6 +1,6 @@
 import Foundation
 
-/// End-to-end tokenization and scoring through the same Core ML entry point as the input engine.
+/// End-to-end tokenization and scoring through the same MLX entry point as the input engine.
 @main
 private enum CoreTokenizerScoring {
     static func main() throws {

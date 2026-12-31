@@ -1,4 +1,4 @@
-//! Batched Zhiyi Unigram segmentation over Swift's borrowed flat byte trie.
+//! Batched Unigram segmentation over Swift's borrowed flat byte trie.
 
 use super::{INTERNAL, INVALID, TOO_SMALL, borrowed, valid_buffer};
 use std::{cell::RefCell, panic::catch_unwind, ptr, str};
@@ -269,6 +269,14 @@ impl Scratch {
         if row.is_empty() {
             return Ok(());
         }
+        if mode == 2 {
+            // VimeML uses identity normalization, literal control spellings and no dummy prefix.
+            return if row.contains(' ') {
+                self.segment(trie, row.replace(' ', "▁").as_bytes(), false)
+            } else {
+                self.segment(trie, row.as_bytes(), false)
+            };
+        }
         let bytes = row.as_bytes();
         if !row.is_ascii() {
             if !row.contains(' ') && !row.contains('▁') && !row.contains("<mask>") {
@@ -348,7 +356,7 @@ pub unsafe extern "C" fn aime_tokenize(
         if !valid_buffer(table, 1)
             || length > MAX_BYTES
             || !(1..=MAX_ROWS).contains(&count)
-            || mode > 1
+            || mode > 2
             || (capacity != 0 && !valid_buffer(out, capacity))
             || !valid_buffer(out_ends, count)
         {

@@ -27,6 +27,6 @@ fw="$after/Contents/Frameworks"
 xcrun swiftc -O -parse-as-library "${AIME_CORE_FLAGS[@]}" -I Engine/CRime \
     -L "$fw" -lrime -lsqlite3 -Xlinker -rpath -Xlinker "$fw" \
     Sources/{PinyinEngine,FuzzySchema,CompiledLexicons,SpellingBridge,ShuangpinBridge,PinyinLexicon,Shuangpin,AIConversion,PersonalIndexBridge,AbbreviationBridge}.swift \
-    Sources/{PinyinTypoCorrection,CoreBridge,PinyinCorrectionHints,HintBridge,CandidateReranking,NeuralReranker,ZhiyiDecoder,InputExpansions,UsageStatistics}.swift \
+    Sources/{PinyinTypoCorrection,CoreBridge,PinyinCorrectionHints,HintBridge,CandidateReranking,NeuralReranker,VimeDecoder,InputExpansions,UsageStatistics}.swift \
     Tests/Performance/FuzzyStartup.swift -o "$driver"
 exec python3 -B Tests/Performance/compare_fuzzy.py "$driver" "$old" "$driver" "$new" "$AIME_BUILD_ROOT" "$@"

@@ -34,18 +34,25 @@ fn merge(words: &[Cow<'_, str>], layout: AimeMenuLayout, limit: usize) -> Vec<u3
     let has_mixed = explicit_end != mixed_end;
     let keep_input = has_mixed || base_end != explicit_end || flags & IMPORTED_ENGLISH != 0;
     let pin = imported_prefix < base_end
-        && !has_mixed
         && (flags & COMPLETE_FIRST != 0
-            || (flags & NO_LOCAL_WORD != 0 && words[imported_prefix] == words[raw]));
+            || (!has_mixed && flags & NO_LOCAL_WORD != 0 && words[imported_prefix] == words[raw]));
     let mut seen = HashSet::with_capacity(limit.min(words.len()));
     let mut order = Vec::with_capacity(limit.min(words.len()));
     // An explicit import wins even over the same text in the base prefix.
-    // Pin the eligible system row ahead of domain terms, but never a mixed phrase.
+    // Keep one mixed alternative near a complete Chinese match. Its suffix
+    // variants and partial selections must not crowd out the rest of the menu.
+    let early_end = if pin && has_mixed {
+        explicit_end + 1
+    } else {
+        mixed_end
+    };
     let sources = (base_end..explicit_end)
         .chain(0..imported_prefix)
         .chain(pin.then_some(imported_prefix))
-        .chain(explicit_end..raw)
-        .chain(imported_prefix + usize::from(pin)..base_end);
+        .chain(explicit_end..early_end)
+        .chain(mixed_end..raw)
+        .chain(imported_prefix + usize::from(pin)..base_end)
+        .chain(early_end..mixed_end);
     for i in sources {
         if order.len() == limit {
             break;

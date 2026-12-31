@@ -333,7 +333,3 @@ power_storage	电力与储能	光伏逆变器MPPT	guang fu ni bian qi mppt
 supply_chain	物流与供应链	SKU库存	sku ku cun
 supply_chain	物流与供应链	WMS系统	wms xi tong
 supply_chain	物流与供应链	ERP系统	erp xi tong
-# CC-CEDICT 2026-12-22, CC BY-SA 4.0. Remove once included in the pinned snapshot.
-physics	物理学	欧姆定律	ou mu ding lv
-physics	物理学	焦耳定律	jiao er ding lv
-physics	物理学	焦耳热	jiao er re

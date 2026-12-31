@@ -28,6 +28,12 @@ private final class MockSystemClient: NSObject, IMKTextInput {
     /// A client may report a document offset and caret rectangle but refuse all substring reads.
     var reportsOffsetsWithScreenCaret = false
     var screenCaret: NSRect?
+    var inputFont: NSFont?
+    var richText: NSAttributedString?
+    var lastFontRange: NSRange?
+    var characterBounds = [NSRange: NSRect]()
+    var inputRightEdge = CGFloat.greatestFiniteMagnitude
+    var lastAttributeIndex: Int?
     var rangeCaret = NSRect.zero
     var lastRectRange: NSRange?
     // A synchronous IMK query can let the host deliver another key before the query returns.
@@ -45,6 +51,9 @@ private final class MockSystemClient: NSObject, IMKTextInput {
     var lengthReads = 0
     var contextReads = [NSRange]()
     var clampAtCaret = false
+    var rejectsEmptyReads = false
+    var dropsClippedRange = false
+    var dropsClippedText = false
 
     func reset(_ value: String = "", caret: Int? = nil) {
         previousSelection = nil
@@ -115,6 +124,11 @@ private final class MockSystemClient: NSObject, IMKTextInput {
         return marked
     }
     func attributedSubstring(from range: NSRange) -> NSAttributedString! {
+        lastFontRange = range
+        if let richText {
+            let clipped = NSIntersectionRange(range, NSRange(location: 0, length: richText.length))
+            return clipped.length > 0 ? richText.attributedSubstring(from: clipped) : nil
+        }
         var actual = NSRange(location: NSNotFound, length: 0)
         guard let str = string(from: range, actualRange: &actual) else { return nil }
         return NSAttributedString(string: str)
@@ -125,9 +139,16 @@ private final class MockSystemClient: NSObject, IMKTextInput {
         if requiresExactReadsWithoutLength || reportsZeroLength || hidesOffsets { return 0 }
         return (text as NSString).length
     }
-    func characterIndex(for point: NSPoint, tracking mappingMode: IMKLocationToOffsetMappingMode, inMarkedRange: UnsafeMutablePointer<ObjCBool>!) -> Int { 0 }
+    func characterIndex(for point: NSPoint, tracking mappingMode: IMKLocationToOffsetMappingMode, inMarkedRange: UnsafeMutablePointer<ObjCBool>!) -> Int {
+        point.x <= inputRightEdge ? 0 : NSNotFound
+    }
     func attributes(forCharacterIndex index: Int, lineHeightRectangle lineRect: UnsafeMutablePointer<NSRect>!) -> [AnyHashable : Any]! {
         if let onNextPlacementRead { self.onNextPlacementRead = nil; onNextPlacementRead() }
+        lastAttributeIndex = index
+        if let inputFont {
+            lineRect?.pointee = rangeCaret
+            return [NSAttributedString.Key.font.rawValue: inputFont]
+        }
         if let screenCaret { lineRect?.pointee = screenCaret }
         return [:]
     }
@@ -146,6 +167,7 @@ private final class MockSystemClient: NSObject, IMKTextInput {
         if staleMarkedOrigin != nil, marked.location != NSNotFound { return nil }
         let visible = text as NSString
         guard range.location >= 0, range.location <= visible.length else { return nil }
+        if rejectsEmptyReads && range.location == visible.length { return nil }
         if requiresExactReadsWithoutLength && range.length > visible.length - range.location {
             actualRange?.pointee = NSRange(location: 0, length: 0)
             return nil
@@ -153,11 +175,16 @@ private final class MockSystemClient: NSObject, IMKTextInput {
         let end = clampAtCaret && range.location < selection.location ? selection.location : visible.length
         let len = min(max(0, range.length), end - range.location)
         let actual = NSRange(location: range.location, length: len)
-        actualRange?.pointee = actual
+        if !dropsClippedRange || actual == range { actualRange?.pointee = actual }
+        if dropsClippedText && actual != range { return nil }
         return visible.substring(with: actual)
     }
     func firstRect(forCharacterRange aRange: NSRange, actualRange: NSRangePointer!) -> NSRect {
         lastRectRange = aRange
+        if let bounds = characterBounds[aRange] {
+            actualRange?.pointee = aRange
+            return bounds
+        }
         return rangeCaret
     }
 }
@@ -183,18 +210,22 @@ enum TrialCheck {
         _ = NSApplication.shared
         testCandidateDepth()
         testIMKContextReads()
+        testInlineTab()
+        testInlineRichText()
         testIMKKeyReads()
         try testTerminalEditLine()
         var imkResult: Result<Void, Error>?
         Task { @MainActor in
             do {
                 try await testIMKSentenceWithoutLength()
+                try await testInlineDraft(resources: resources, temp: temp)
                 try await testIMKOfflineAssistance(resources: resources, temp: temp)
                 imkResult = .success(())
             } catch { imkResult = .failure(error) }
         }
         while imkResult == nil { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
         try imkResult!.get()
+
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 100),
                               styleMask: [.titled], backing: .buffered, defer: false)
         let editor = TrialTextView(frame: window.contentView!.bounds)
@@ -303,6 +334,8 @@ enum TrialCheck {
             }
             hint.appearance = appearance
         }
+        // Foreground changes during the animation checks can reset the manual mode.
+        try lexicon.setDefaultInputMode(.chinese)
         // Make the intended homophone independent of the asynchronous model load.
         _ = try lexicon.batchImportPersonalWords([("K8s", "kbas", 1), ("集群", "jiqun", 1)])
         letters("jianchak")
@@ -411,12 +444,9 @@ enum TrialCheck {
         precondition(editor.string == "公示期满后" && editor.selectedRange() == NSRange(location: 5, length: 0),
                      "试打窗口未在原位完成纠错：\(editor.string)")
 
-        // Reconvert: ⌘` on selected Chinese composes its reading again; nothing selected switches input sources.
+        // Reconvert only selected Chinese and leave ongoing or recently committed input intact.
         let reconvertChord = ShortcutKey(kVK_ANSI_Grave, "`", modifiers: .command).chord
         precondition(settings.gestureActions(for: reconvertChord) == [.single: .reconvert], "反查默认应为 ⌘` 单按")
-        final class Switches: @unchecked Sendable { var count = 0 }
-        let switches = Switches()
-        editor.composition.switchInputSource = { switches.count += 1 }
         func reconvertKey() {
             _ = editor.composition.gestureKey(reconvertChord, pressed: true, target: .trial(editor))
             _ = editor.composition.gestureKey(reconvertChord, pressed: false, target: .trial(editor))
@@ -431,8 +461,11 @@ enum TrialCheck {
         editor.string = "🧪（）"
         editor.setSelectedRange(NSRange(location: 3, length: 0))
         nihao()
+        reconvertKey()
+        precondition(editor.hasMarkedText() && editor.string == "🧪（nihao）", "反查不应打断正在输入的拼音")
         type(kVK_Space, " ")
         precondition(editor.string == "🧪（你好）")
+        reconvertKey()
         reopenKey()
         precondition(editor.string == "🧪（nihao）" && editor.hasMarkedText(), "只应重选刚上屏的词")
         type(kVK_Escape, "\u{1b}")
@@ -456,7 +489,7 @@ enum TrialCheck {
         editor.string = "我想去西安旅游"
         editor.setSelectedRange(NSRange(location: 3, length: 2))
         reconvertKey()
-        precondition(editor.hasMarkedText() && editor.string == "我想去xi'an旅游" && switches.count == 0,
+        precondition(editor.hasMarkedText() && editor.string == "我想去xi'an旅游",
                      "选中「西安」后应以 xi'an 重新组字：\(editor.string)")
         precondition(selectionWords().first == "西安", "反查后首选应为原词：\(selectionWords())")
         type(kVK_Escape, "\u{1b}")
@@ -489,15 +522,16 @@ enum TrialCheck {
         precondition(editor.composition.inputMode == .chinese && editor.string == "chongqing", "英文模式下也应反查")
         type(kVK_Escape, "\u{1b}")
         precondition(editor.string == "重庆")
-        // Nothing selected: switch input sources. Non-Chinese selection: explain, do not switch.
+        editor.composition.inputMode = .english
         editor.setSelectedRange(NSRange(location: 2, length: 0))
         reconvertKey()
-        precondition(switches.count == 1 && !editor.hasMarkedText(), "没有选中文字时应切换输入法")
+        precondition(editor.composition.inputMode == .english && !editor.hasMarkedText() && editor.string == "重庆"
+                     && editor.selectedRange() == NSRange(location: 2, length: 0), "没有选区时反查应保持原状")
+        editor.composition.inputMode = .chinese
         editor.string = "重庆 OK"
         editor.setSelectedRange(NSRange(location: 0, length: 5))
         reconvertKey()
-        precondition(switches.count == 1 && editor.string == "重庆 OK" && !editor.hasMarkedText(), "非中文选区不应切换输入法或改动文字")
-        editor.composition.switchInputSource = {}
+        precondition(editor.string == "重庆 OK" && !editor.hasMarkedText(), "非中文选区不应改动文字")
         editor.string = ""
         editor.setSelectedRange(NSRange(location: 0, length: 0))
 
@@ -962,7 +996,8 @@ enum TrialCheck {
         type(kVK_ANSI_Period, ".")
         precondition(editor.string.hasSuffix("明天 review API 文档。"), "中英混输、空格或中文标点失败：\(editor.string)")
 
-        try settings.set(ShortcutKey(kVK_Tab, "Tab", modifiers: .shift), for: .commit)
+        try settings.setGesture(.init(key: .unbound, gesture: .single), for: .completion)
+        try settings.set(.backtab, for: .commit)
         nihao()
         type(kVK_Tab, "\t", .shift)
         precondition(editor.string.hasSuffix("文档。你好"), "自定义选词键无效")
@@ -2100,6 +2135,342 @@ enum TrialCheck {
         print("IMK 未提供文档长度时，段中和文末取句、单次替换及旧结果作废检查通过。")
     }
 
+    static func testInlineDraft(resources: URL, temp: URL) async throws {
+        let db = temp.appendingPathComponent("draft.sqlite3")
+        let store = try PinyinLexicon(url: db)
+        try store.setPredictionEnabled(true)
+        try store.setInlinePredictionEnabled(true)
+        try store.setContinuousPredictionEnabled(false)
+        try store.setFollowupCorrectionEnabled(false)
+        let words = [("chuangqian", "床前"), ("mingyue", "明月"), ("guang", "光"), ("liang", "亮")]
+        for (code, word) in words { try store.upsertPersonalWord(code: code, term: word, uses: 99) }
+        let engine = PinyinEngine(resources: resources, userDirectory: temp.appendingPathComponent("rime"), databaseURL: db)
+        let ai = AISettings(databaseURL: db)
+        let shortcuts = ShortcutSettings(databaseURL: db)
+        let composition = PinyinComposition(engine: engine, settings: shortcuts,
+                                            aiSettings: ai, service: AIService(settings: ai))
+        defer { composition.reset(); TemporaryPrivacyMode.enabled = false }
+        let client = MockSystemClient(), screen = NSScreen.screens[0].visibleFrame
+        let target = CompositionTarget.system(client)
+        let caret = NSRect(x: screen.midX, y: screen.midY, width: 1, height: 20)
+        client.rangeCaret = caret
+        var preview: InlinePredictionPanel? {
+            NSApp.windows.compactMap { $0 as? InlinePredictionPanel }.first(where: \.isVisible)
+        }
+        func send(_ key: Int, _ text: String, _ flags: NSEvent.ModifierFlags = []) -> Bool {
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                                        windowNumber: 0, context: nil, characters: text, charactersIgnoringModifiers: text,
+                                        isARepeat: false, keyCode: UInt16(key))!
+            return composition.handle(event, client: target)
+        }
+        func commit(_ indices: [Int]) {
+            for i in indices {
+                let (code, word) = words[i]
+                for c in code { precondition(send(letterKeys[Int(c.asciiValue! - 97)], String(c))) }
+                precondition(composition.words.first == word, "预测前的选词错误：\(composition.words)")
+                precondition(send(kVK_Space, " ") && client.text.hasSuffix(word))
+            }
+        }
+        let poem = "床前明月光", answer = "，疑是地上霜"
+        let markers = "\u{200B}\u{200B}\u{200B}"
+        func fieldEnd(_ tail: String, count: Int = 10, editorKit: Bool = true) -> Int? {
+            let field = (poem + tail) as NSString
+            return CompositionTarget.inlineFieldEnd(at: 5, count: count, classes: editorKit ? ["editor-kit-container"] : []) {
+                NSMaxRange($0) <= field.length ? field.substring(with: $0) as NSString : nil
+            }
+        }
+        precondition(fieldEnd("", count: 5, editorKit: false) == 5)
+        precondition(fieldEnd(markers) == 8 && fieldEnd(markers, editorKit: false) == nil)
+        for suffix in [" ", "\n", "后", "📖", "\u{200B}"] {
+            precondition(fieldEnd(suffix + markers, count: 10 + suffix.utf16.count) == nil)
+            precondition(fieldEnd(suffix, count: 5 + suffix.utf16.count) == nil)
+        }
+        precondition(fieldEnd("\u{200B}\n\u{200B}\n\u{200B}") == nil && fieldEnd("     ") == nil)
+        func expect(_ text: String, line: Int = #line) async throws {
+            let limit = ContinuousClock.now + .seconds(5)
+            while preview == nil && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(10)) }
+            precondition(preview?.preview.stringValue == text && !target.hasMarkedText,
+                         "第 \(line) 行「\(client.text)」预测错误：\(composition.words)")
+        }
+        func trigger() -> Bool { send(kVK_Tab, "\u{19}", .shift) }
+        for opaque in [false, true] {
+            composition.reset()
+            client.reset()
+            client.screenCaret = opaque ? caret : nil
+            client.reportsOffsetsWithScreenCaret = true
+            commit([0, 1, 2])
+            try await Task.sleep(for: .milliseconds(380))
+            precondition(preview == nil && composition.words.isEmpty && !send(kVK_Tab, "\t"))
+            // Ordinary Tab leaves this client. Rebuild an unreadable draft before testing the shortcut.
+            if opaque { client.reset(); commit([0, 1, 2]) }
+            precondition(trigger())
+            try await expect(answer)
+            let insertions = client.insertions
+            precondition(send(kVK_Tab, "\t"))
+            try await Task.sleep(for: .milliseconds(80))
+            precondition(client.text == poem + answer && client.insertions == insertions + 1 && preview == nil)
+            composition.end(client: target, commit: false)
+            client.reset("白日依山尽")
+            try await Task.sleep(for: .milliseconds(100))
+            precondition(preview == nil)
+            precondition(trigger())
+            if opaque {
+                try await Task.sleep(for: .milliseconds(130))
+                precondition(preview == nil && !send(kVK_Tab, "\t"), "不能用上一输入框的草稿")
+            } else {
+                try await expect("，黄河入海流")
+                precondition(send(kVK_Escape, "\u{1b}") && preview == nil)
+            }
+        }
+        client.screenCaret = nil
+        client.reset("请输入验码登录", caret: 4)
+        precondition(trigger())
+        try await expect("证")
+        precondition(client.text == "请输入验码登录" && send(kVK_Tab, "\t"))
+        try await Task.sleep(for: .milliseconds(60))
+        precondition(client.text == "请输入验证码登录" && client.selection.location == 5)
+        let gap = poem + "，地上霜。"
+        client.reset(gap, caret: 6)
+        let initial = client.insertions
+        precondition(!send(kVK_Tab, "\t", [.shift, .command]) && !send(kVK_Tab, "\t"))
+        precondition(trigger())
+        try await expect("疑是")
+        precondition(preview!.frame.maxY < caret.minY && client.insertions == initial && client.text == gap)
+        precondition(send(kVK_Tab, "\t"))
+        try await Task.sleep(for: .milliseconds(60))
+        precondition(client.text == poem + answer + "。" && client.insertions == initial + 1 && client.selection.location == 8)
+        for edit in ["光标", "前文", "后文", "选区", "滚动", "组字"] {
+            client.rangeCaret = caret
+            client.reset(gap, caret: 6)
+            precondition(trigger())
+            try await expect("疑是")
+            switch edit {
+            case "光标": client.selection.location -= 1
+            case "前文": client.text = "窗前明月光，地上霜。"
+            case "后文": client.text = poem + "，地上雪。"
+            case "选区": client.selection.length = 1
+            case "滚动": client.rangeCaret.origin.y += 23
+            default: client.marked = NSRange(location: 6, length: 1)
+            }
+            precondition(!send(kVK_Tab, "\t") && preview == nil && client.insertions == initial + 1, edit)
+        }
+        client.reset(gap, caret: 6)
+        precondition(trigger())
+        try await expect("疑是")
+        precondition(send(kVK_Tab, "\t"))
+        client.text = poem + "，水中月。"
+        try await Task.sleep(for: .milliseconds(40))
+        precondition(client.insertions == initial + 1 && preview == nil, "实际写入前仍需核对后文")
+        client.reset(gap, caret: 6)
+        precondition(trigger() && !send(kVK_Tab, "\t"))
+        try await Task.sleep(for: .milliseconds(100))
+        precondition(preview == nil && client.text == gap, "请求尚未显示不能接受 Tab")
+        client.selection.length = 1
+        precondition(!trigger())
+        client.reset()
+        precondition(!trigger())
+        client.reset(poem)
+        mockSecureInput.withLock { $0 = true }
+        precondition(!trigger())
+        mockSecureInput.withLock { $0 = false }
+        composition.applyInputMode(.english, client: target)
+        precondition(!trigger())
+        composition.applyInputMode(.chinese, client: target)
+        client.screenCaret = caret
+        client.reset(poem)
+        client.reportsZeroLength = true
+        var reason = ""
+        precondition(target.inlineAnchor(in: nil, onFailure: { reason = $0 }) == nil && reason == "应用未提供文末范围",
+                     "读不到长度和正文不能推断文末")
+        client.reportsOffsetsWithScreenCaret = false
+        precondition(target.inlineAnchor(in: nil, onFailure: { reason = $0 }) == nil && reason.contains("起始位置"))
+        client.reportsOffsetsWithScreenCaret = true
+        client.screenCaret = nil
+        precondition(target.inlineAnchor(in: nil)?.before == poem, "明确返回空末尾范围时应确认文末")
+        client.rejectsEmptyReads = true
+        let clipped = target.inlineAnchor(in: nil)
+        precondition(clipped?.before == poem, "只对跨过光标的请求返回截断范围时也能确认文末")
+        client.inputRightEdge = -1
+        precondition(InlinePredictionPanel().measure(target, at: clipped!) == nil, "不能在未知窗口里按屏幕宽度绘制")
+        client.inputRightEdge = .greatestFiniteMagnitude
+        client.requiresExactReadsWithoutLength = true
+        precondition(target.inlineAnchor(in: nil) == nil, "读取失败不能视为文末")
+        client.rejectsEmptyReads = false
+        // WeChat supplies exact ranges but no document length. The first request must work at EOF.
+        precondition(trigger())
+        try await expect(answer)
+        precondition(client.text == poem && send(kVK_Escape, "\u{1b}"))
+        client.inputFont = .systemFont(ofSize: 8)
+        let inferred = target.inlineAnchor(in: nil)!
+        precondition(inferred.probedEnd && inferred.before == poem)
+        precondition(InlinePredictionPanel().measure(target, at: inferred)?.caret == caret)
+        client.inputFont = nil
+        let other = MockSystemClient()
+        other.requiresExactReadsWithoutLength = true
+        other.reset("白日依山尽")
+        precondition(CompositionTarget.system(other).inlineAnchor(in: nil)?.before == other.text,
+                     "另一输入框必须独立读取当前正文")
+        for suffix in [" ", "\n", "📖", "\u{200B}", "后"] {
+            client.reset(poem + suffix, caret: 5)
+            precondition(target.inlineAnchor(in: nil) == nil)
+        }
+        client.reset(poem)
+        client.rejectsEmptyReads = true
+        precondition(target.inlineAnchor(in: nil) == nil, "接口异常不能沿用文末判断")
+        client.rejectsEmptyReads = false
+        client.reset(gap, caret: 6)
+        precondition(trigger())
+        try await expect("疑是")
+        client.text = poem + "，地上雪。"
+        precondition(!send(kVK_Tab, "\t") && preview == nil, "微信类输入框也必须重新核对后文")
+        client.reset(poem)
+        try shortcuts.setGesture(.init(key: .backtab, gesture: .double), for: .completion)
+        precondition(trigger() && preview == nil)
+        try await Task.sleep(for: .milliseconds(300))
+        precondition(preview == nil && composition.words.isEmpty, "双按快捷键只按一次不能触发")
+        precondition(trigger() && composition.handleCompletionTab(shifted: true, in: target))
+        try await expect(answer)
+        precondition(send(kVK_Tab, "\t"))
+        try await Task.sleep(for: .milliseconds(50))
+        precondition(client.text == poem + answer)
+        try shortcuts.setGesture(.init(key: .unbound, gesture: .single), for: .completion)
+        precondition(!trigger() && !composition.handleCompletionTab(shifted: true, in: target))
+        try shortcuts.setGesture(.init(key: .backtab, gesture: .single), for: .completion)
+        client.reset(poem)
+        try shortcuts.setGesture(.init(key: .shift, gesture: .double), for: .completion, slot: 1)
+        func tapShift(_ code: Int) {
+            for flags: NSEvent.ModifierFlags in [.shift, []] {
+                let edge = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: flags,
+                                          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0, context: nil,
+                                          characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(code))!
+                composition.observeShift(edge, in: target)
+            }
+        }
+        let shiftReads = (client.selectionReads, client.markedReads, client.contextReads.count)
+        tapShift(kVK_Shift)
+        precondition(shiftReads == (client.selectionReads, client.markedReads, client.contextReads.count))
+        composition.end(client: target, commit: false)
+        tapShift(kVK_RightShift)
+        try await Task.sleep(for: .milliseconds(300))
+        precondition(preview == nil && client.text == poem, "单按 Shift 不能跨输入会话配成双按")
+        tapShift(kVK_Shift)
+        tapShift(kVK_Shift)
+        try await expect(answer)
+        precondition(send(kVK_Escape, "\u{1b}") && client.text == poem)
+        tapShift(kVK_RightShift)
+        tapShift(kVK_RightShift)
+        try await expect(answer)
+        let beforeShiftTab = client.insertions
+        precondition(send(kVK_Tab, "\t"))
+        try await Task.sleep(for: .milliseconds(60))
+        precondition(client.text == poem + answer && client.insertions == beforeShiftTab + 1)
+        client.reset(poem)
+        try shortcuts.setGesture(.init(key: .unbound, gesture: .double), for: .completion, slot: 1)
+        tapShift(kVK_Shift)
+        tapShift(kVK_Shift)
+        try await Task.sleep(for: .milliseconds(130))
+        precondition(preview == nil && client.text == poem)
+        client.rejectsEmptyReads = true
+        client.requiresExactReadsWithoutLength = false
+        client.dropsClippedText = true
+        precondition(target.inlineAnchor(in: nil)?.before == poem, "系统只转交截断后的实际范围时应重读准确范围")
+        client.dropsClippedText = false
+        client.dropsClippedRange = true
+        precondition(target.inlineAnchor(in: nil)?.before == poem, "系统未转交截断范围时应交叉核对富文本")
+        client.richText = NSAttributedString(string: "白日依山尽")
+        precondition(target.inlineAnchor(in: nil) == nil, "两次读到的相同长度正文不一致时不能显示")
+        client.richText = nil
+        client.clampAtCaret = true
+        for suffix in [" ", "\n", "📖", "后"] {
+            client.reset(poem + suffix, caret: 5)
+            precondition(target.inlineAnchor(in: nil) == nil, "单独读得到后文就应阻止预测")
+        }
+        client.clampAtCaret = false
+        client.reset(poem)
+        precondition(trigger())
+        try await expect(answer)
+        client.reset(poem + " ", caret: 5)
+        precondition(!send(kVK_Tab, "\t") && client.text == poem + " ")
+        client.reset(poem)
+        client.rejectsEmptyReads = false
+        client.dropsClippedRange = false
+        client.onNextLengthRead = { CompositionTarget.KeyReads.invalidate() }
+        precondition(target.inlineAnchor(in: nil) == nil, "输入会话已改变，必须丢弃旧正文")
+        client.selection = NSRange(location: 4, length: 1)
+        precondition(target.inlineAnchor(in: nil) == nil)
+        client.reset(poem)
+        precondition(trigger())
+        TemporaryPrivacyMode.enabled = true
+        try await Task.sleep(for: .milliseconds(120))
+        precondition(!trigger() && preview == nil && target.inlineAnchor(in: nil) == nil)
+        print("悬浮补全通过文中、文末、连续上屏、手动触发、焦点、选区、过期请求和隐私检查。")
+    }
+
+    static func testInlineTab() {
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Tab), keyDown: true)!
+        for flags: CGEventFlags in [[], .maskShift, .maskControl, .maskAlternate, .maskCommand, .maskSecondaryFn, [.maskShift, .maskCommand]] {
+            event.flags = flags
+            precondition(InlinePredictionPanel.isTab(event) == flags.isEmpty)
+            precondition(InlinePredictionPanel.isTab(event, shifted: true) == (flags == .maskShift))
+        }
+        event.flags = .maskShift
+        event.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+        precondition(!InlinePredictionPanel.isTab(event, shifted: true))
+        event.setIntegerValueField(.keyboardEventAutorepeat, value: 0)
+        event.setIntegerValueField(.keyboardEventKeycode, value: Int64(kVK_Return))
+        precondition(!InlinePredictionPanel.isTab(event, shifted: true))
+    }
+
+    static func testInlineRichText() {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 120),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.center()
+        let editor = NSTextView(frame: window.contentView!.bounds)
+        window.contentView?.addSubview(editor)
+        editor.isRichText = true
+        let panel = InlinePredictionPanel()
+        defer { panel.dismiss() }
+        let target = CompositionTarget.trial(editor)
+        let rich = NSMutableAttributedString(string: "床前明月光，地上霜。", attributes: [.font: NSFont.systemFont(ofSize: 15)])
+        rich.addAttribute(.font, value: NSFont.boldSystemFont(ofSize: 24), range: NSRange(location: 6, length: 4))
+        editor.textStorage!.setAttributedString(rich)
+        editor.setSelectedRange(NSRange(location: 6, length: 0))
+        let original = editor.attributedString()
+        let anchor = target.completionAnchor(in: nil)!
+        let position = panel.measure(target, at: anchor)!
+        let card = panel.previewFrame("疑是", shortcut: "Tab", at: position)!
+        precondition(panel.show(at: position, frame: card, level: 0))
+        precondition(!panel.frame.intersects(position.caret) && editor.attributedString() == original)
+        precondition(!panel.canBecomeKey && panel.ignoresMouseEvents && !editor.hasMarkedText())
+        let screen = NSScreen.screens.first { $0.frame.contains(position.caret.origin) }!.visibleFrame
+        let text = "明天👩🏽‍💻一起讨论一下具体的实施方案和后续的时间安排。"
+        for x in [screen.minX + 1, screen.maxX - 2] {
+            for y in [screen.minY + 1, screen.maxY - 25] {
+                let caret = NSRect(x: x, y: y, width: 1, height: 20)
+                let edge = InlinePredictionPanel.Placement(caret: caret, ownerWindow: nil)
+                let frame = panel.previewFrame(text, shortcut: "Tab", at: edge)!
+                precondition(screen.contains(frame) && !frame.intersects(caret) && frame.height > card.height)
+                precondition(panel.preview.stringValue == text && panel.preview.frame.height > 30)
+                precondition(y < screen.midY ? frame.minY > caret.maxY : frame.maxY < caret.minY)
+            }
+        }
+        precondition(panel.previewFrame("不应\n换行", shortcut: "Tab", at: position) == nil)
+        precondition(panel.previewFrame("疑是", shortcut: "", at: position) == nil)
+        let client = MockSystemClient()
+        let glyph = NSRect(x: position.caret.minX - 14, y: screen.midY, width: 14, height: 20)
+        client.reset("床前明月光")
+        let last = NSRange(location: 4, length: 1)
+        client.characterBounds[last] = glyph
+        let targetIMK = CompositionTarget.system(client)
+        let end = targetIMK.inlineAnchor(in: nil)!
+        precondition(panel.measure(targetIMK, at: end)?.caret.minX == glyph.maxX)
+        for width: CGFloat in [0, 1, 80] {
+            client.characterBounds[last]?.size.width = width
+            precondition(panel.measure(targetIMK, at: end) == nil)
+        }
+        print("悬浮卡片通过富文本、长句换行、表情、屏幕四角及光标回退检查。")
+    }
+
     static func testIMKOfflineAssistance(resources: URL, temp: URL) async throws {
         let db = temp.appendingPathComponent("imk.sqlite3")
         let ai = AISettings(databaseURL: db)
@@ -2585,6 +2956,7 @@ enum TrialCheck {
         try await Task.sleep(for: .milliseconds(150))
         precondition(panelViews().isEmpty && !send(first, kVK_ANSI_1, "1"), "默认不应提示联想或拦截数字")
         try store.setPredictionEnabled(true)
+        try store.setInlinePredictionEnabled(false)
         do {
             try store.upsertPersonalWord(code: "mingtiankaihui", term: "明天开会")
             let release = DispatchSemaphore(value: 0)
@@ -2686,6 +3058,70 @@ enum TrialCheck {
             button.performClick(nil)
             precondition(first.text == prefix + word + suffix && first.marked.length == 0)
         }
+        do {
+            let screen = NSScreen.screens[0].visibleFrame
+            var preview: InlinePredictionPanel? {
+                NSApp.windows.compactMap { $0 as? InlinePredictionPanel }.first(where: \.isVisible)
+            }
+            try store.setInlinePredictionEnabled(true)
+            try store.recordPredictionHabit(after: "明天", next: "下午", weight: 10)
+            func expectNoPrediction(_ reason: String) async throws {
+                try await Task.sleep(for: .milliseconds(150))
+                precondition(preview == nil && panelViews().isEmpty && composition.words.isEmpty, reason)
+                precondition(!send(first, kVK_Tab, "\t") && !send(first, kVK_ANSI_1, "1"), reason)
+            }
+            commitWord()
+            try await expectNoPrediction("无法读取字体时不应显示预测栏或占用按键")
+            first.inputFont = .boldSystemFont(ofSize: 14)
+            first.rangeCaret = NSRect(x: screen.midX, y: screen.midY, width: 1, height: 18)
+            commitCandidate("mingtian", word: "明天", prefix: "我们")
+            precondition(send(first, kVK_Tab, "\t", .shift))
+            try await waitFor("手动联想没有匹配刚上屏的词") { preview?.preview.stringValue == "下午" }
+            precondition(send(first, kVK_Escape, "\u{1b}") && first.text == "我们明天")
+            if let host = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+                let edits = TerminalEdits.shared
+                defer { edits.invalidate() }
+                func focusPrompt() {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    edits.noteInput(in: "test.editor", at: now)
+                    edits.edited(.init(id: UUID(), hosts: [host], pid: getpid()), frame: "EDIT\t1",
+                                 at: now, host: host, bundle: "test.editor")
+                    precondition(TerminalEdits.terminalFocused)
+                }
+                commitWord()
+                focusPrompt()
+                precondition(!send(first, kVK_Tab, "\t", .shift))
+                try await expectNoPrediction("终端不应接管 Shift+Tab")
+                edits.invalidate()
+                commitWord()
+                precondition(send(first, kVK_Tab, "\t", .shift))
+                try await waitFor("同一宿主切回编辑区后应恢复补全") { preview != nil }
+                focusPrompt()
+                precondition(!send(first, kVK_Tab, "\t") && preview == nil && first.text == "明天",
+                             "迟到的 Shell 焦点应阻止补全")
+            }
+            commitWord()
+            try await expectNoPrediction("上屏不能自动显示悬浮补全")
+            precondition(send(first, kVK_Tab, "\t", .shift))
+            try await waitFor("IMK 没有显示悬浮补全") { preview != nil }
+            let word = composition.words[0]
+            precondition(first.lastAttributeIndex == 0 && preview?.preview.stringValue == word &&
+                         preview?.ignoresMouseEvents == true && first.text == "明天" &&
+                         !preview!.canBecomeKey && panelViews().isEmpty)
+            precondition(send(first, kVK_Tab, "\t"))
+            try await waitFor("Tab 未接受补全") { first.text == "明天" + word }
+            commitWord()
+            precondition(send(first, kVK_Tab, "\t", .shift))
+            try await waitFor("再次手动触发后没有补全") { preview != nil }
+            first.rangeCaret.origin.y += 30
+            precondition(!send(first, kVK_Tab, "\t") && first.text == "明天" && preview == nil,
+                         "滚动后不应接受原位置的建议")
+            first.inputFont = nil
+            first.rangeCaret = .zero
+            try store.setInlinePredictionEnabled(false)
+            try store.clearPredictionHabits()
+            print("IMK 悬浮补全通过手动触发、滚动、Tab 和终端检查。")
+        }
         func showQuestion() async throws {
             commitCandidate("ma", word: "吗", prefix: "你吃饭了")
             try await waitFor("未预测中文问号") { pageWords().contains("？") }
@@ -2706,13 +3142,16 @@ enum TrialCheck {
         try await Task.sleep(for: .milliseconds(120))
         precondition(!pageWords().contains("？"), "光标后已有相同标点时不应再推荐")
         commitCandidate("much", word: "much", prefix: "Thank you so ")
+        try await Task.sleep(for: .milliseconds(120))
+        precondition(first.text == "Thank you so much" && panelViews().isEmpty, "低置信英文标点不应显示或上屏")
+        commitCandidate("much", word: "much", prefix: "Thanks so ")
         try await waitFor("英文候选上屏后未提供英文标点") { !pageWords().isEmpty }
         guard let mark = pageWords().first, pageWords().count == 1, mark.allSatisfy({ $0.isASCII }),
               OfflineInput.isPredictionMark(mark),
               let markButton = panelViews().compactMap({ $0 as? NSButton }).first(where: { $0.toolTip == mark })
         else { preconditionFailure("英文预测应仅提供一项英文标点：\(pageWords())") }
         markButton.performClick(nil)
-        precondition(first.text == "Thank you so much" + mark && panelViews().isEmpty)
+        precondition(first.text == "Thanks so much!" && panelViews().isEmpty)
         compose("much")
         precondition(send(first, kVK_Return, "\r"))
         try await Task.sleep(for: .milliseconds(100))
@@ -2847,8 +3286,15 @@ enum TrialCheck {
         try await checkReentry(.placementRead)
         try store.setPredictionCount(20)
         try store.setCandidatePageSize(9)
+        // Fill the first row with learned words so paging only needs one confident model prediction.
+        try store.clearPredictionHabits()
+        let learned = ["开会", "出差", "休息", "放假", "聚餐", "出发", "上课", "加班", "回家"]
+        for (index, word) in learned.enumerated() {
+            try store.recordPredictionHabit(after: "明天", next: word, weight: (learned.count - index) * 3)
+        }
         try await showPrediction()
-        let predicted = await OfflineInput.shared.predictions(resources: resources, context: "明天", limit: 20)
+        let predicted = await OfflineInput.shared.predictions(resources: resources, context: "明天", limit: 20, habits: learned)
+        try await waitFor("模型未在已学习的预测词后追加候选") { composition.words == predicted }
         // 20 is a limit: weak words are dropped instead of padding the list.
         precondition(predicted.count > 9 && predicted.count <= 20 && pageWords() == Array(predicted.prefix(9)),
                      "「明天」的预测数量异常：\(predicted)")
@@ -2858,6 +3304,9 @@ enum TrialCheck {
             + [(kVK_ANSI_Minus, "-", backRow)]
         for (key, symbol, start) in steps {
             precondition(send(first, key, symbol))
+            #if AIME_CANDIDATE_AUDIT
+            composition.checkPositionNow()
+            #endif
             try await waitFor("导航后残留了临时组字或选中词错误") {
                 let buttons = panelViews().compactMap { $0 as? NSButton }
                 return first.text == "明天" && first.marked.length == 0 && pageWords() == predicted &&
@@ -2871,6 +3320,7 @@ enum TrialCheck {
         precondition(send(first, kVK_ANSI_Equal, "=") && send(first, kVK_ANSI_Equal, "=") &&
                      send(first, kVK_ANSI_1, "1") && first.text == "明天" + predicted[9] && first.marked.length == 0,
                      "连续展开、下移、选词不应丢键或残留临时组字，实际 \(first.text)，预期 明天\(predicted[9])")
+        try store.clearPredictionHabits()
         first.screenCaret = .zero
         commitWord()
         try await Task.sleep(for: .milliseconds(120))
@@ -2909,6 +3359,11 @@ enum TrialCheck {
             try await waitFor("未显示后文纠错：\(first.text)") { correctionButton(key) != nil }
             precondition(first.text == "🧪（帮我把邮箱加满）", "按键确认前不得改动原文")
         }
+        startCorrection()
+        var tabHandled: Bool?
+        first.onNextPlacementRead = { tabHandled = send(first, kVK_Tab, "\t") }
+        try await waitFor("未触发纠错定位期间的 Tab") { tabHandled != nil }
+        precondition(tabHandled == false && first.text == "🧪（帮我把邮箱加满）", "Tab 不得接受还没显示的纠错")
         try await showCorrection()
         let caret = first.selection, inserts = first.insertions
         precondition(send(first, kVK_Tab, "\t"))
@@ -2952,6 +3407,10 @@ enum TrialCheck {
         try store.setFollowupCorrectionEnabled(true)
         try store.setPredictionEnabled(true)
         try store.clearPredictionHabits()
+        try store.setInlinePredictionEnabled(true)
+        try await showCorrection()
+        precondition(pageWords().isEmpty && !send(first, kVK_ANSI_1, "1"), "行内模式的后文纠错不能附带预测词")
+        try store.setInlinePredictionEnabled(false)
         try shortcuts.set(ShortcutKey(kVK_Tab, "Tab", modifiers: .option), for: .acceptSuggestion)
         for _ in 0..<2 {
             try await showCorrection("⌥Tab")

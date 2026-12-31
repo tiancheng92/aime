@@ -73,7 +73,7 @@ private enum CoreWarm {
                      "Usage: CoreWarm /absolute/path/to/Resources/Rime")
         let resources = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let files = FileManager.default
-        for file in ["build/ai_pinyin_wanxiang.table.bin", "ZhiyiStep.mlmodelc", "ZhiyiMemory.mlmodelc",
+        for file in ["build/ai_pinyin_wanxiang.table.bin", "vime-800m-q8.safetensors", "vime-readings.json",
                      "pinyin-readings.sqlite3", "syllables.txt", "typo-words.tsv"] {
             precondition(files.isReadableFile(atPath: resources.appendingPathComponent(file).path), file)
         }

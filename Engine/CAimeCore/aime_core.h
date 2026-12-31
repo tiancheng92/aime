@@ -131,8 +131,8 @@ int32_t aime_prediction_weights(const uint8_t *data, size_t len,
                                 const uint8_t *bytes, size_t bytes_len,
                                 const uint32_t *ends, size_t count, uint32_t *out);
 
-/* One synchronous Zhiyi step. Each row borrows 32000 aligned binary16
- * scores and count token IDs in 0..31999 (duplicates allowed). */
+/* One synchronous VimeML step. Each row borrows 12288 aligned binary16
+ * scores and count token IDs in 0..12287 (duplicates allowed). */
 typedef struct AimeBeamRow {
     const void *scores;
     const intptr_t *ids;
@@ -146,7 +146,7 @@ typedef struct AimeBeamPick {
     float score;
 } AimeBeamPick;
 
-/* 1..8 rows, keep 8/16/24, first 0/1. Disjoint out has count * keep slots.
+/* 1..16 rows, keep 8/16/24, first 0/1. Disjoint out has count * keep slots.
  * Return EOS picks in encounter order, then at most keep active picks by
  * descending cumulative score. A negative result leaves out untouched. */
 int32_t aime_beam(const AimeBeamRow *rows, size_t count, size_t keep, int32_t eos,
@@ -172,7 +172,7 @@ int32_t aime_ngram(const AimeNGramTable *table, uint32_t mode, const int32_t *id
                    size_t len, size_t prefix, const int32_t *markers, size_t count,
                    uint16_t *out, size_t capacity);
 
-/* Borrow the immutable flat Zhiyi trie only during aime_tokenize. Lengths
+/* Borrow the immutable flat Unigram trie only during aime_tokenize. Lengths
  * are nodes, nodes, nodes+1, edge_count, edge_count and 256 respectively. */
 typedef struct AimeTokenizerTable {
     const int32_t *ids;
@@ -186,7 +186,7 @@ typedef struct AimeTokenizerTable {
 } AimeTokenizerTable;
 
 /* 1..256 UTF-8 rows, <=INT32_MAX/3 - 256 bytes total. ends and out_ends are cumulative
- * offsets in bytes and token IDs respectively. Modes: 0 candidates, 1 contexts.
+ * offsets in bytes and token IDs respectively. Modes: 0 candidates, 1 prefixed contexts, 2 VimeML.
  * Use disjoint output buffers. Returns
  * total IDs or an error without writes. */
 int32_t aime_tokenize(const AimeTokenizerTable *table, const uint8_t *input,
@@ -387,10 +387,10 @@ void aime_rows_free(void *filter);
 int32_t aime_rows_select(void *filter, const uint8_t *bytes, size_t len,
                          const void *rows, size_t count, uint32_t *out, size_t limit);
 
-/* Flat UTF-8 rows: base (including its leading imported rows), explicit
+/* Flat UTF-8 rows: base (imported_prefix protects imports and leading full matches), explicit
  * imports, mixed phrases, domain terms, then one raw spelling. The source
  * boundaries are exclusive row offsets. flags: 1 imported English present,
- * 2 eligible first system row covers input, 4 original maximum was zero.
+ * 2 row immediately after the prefix covers input, 4 original maximum was zero.
  * ends[count] stores cumulative byte lengths. Returns zero-based source
  * indices in menu order and the longest non-raw row in grapheme clusters.
  * Disjoint outputs stay untouched on error (-1 invalid, -2 short, -3 panic). */
