@@ -48,16 +48,18 @@ private enum HostCheck {
         guard CGGetEventTapList(UInt32(taps.count), &taps, &count) == .success,
               count < taps.count else { return nil }
         let owned = taps.prefix(Int(count)).filter {
-            ($0.processBeingTapped == getpid() ||
-             ($0.processBeingTapped == 0 && $0.tapPoint == .cgAnnotatedSessionEventTap && $0.options == .defaultTap)) &&
             NSRunningApplication(processIdentifier: $0.tappingProcess)?.bundleIdentifier == "io.github.tiancheng92.inputmethod.aime"
         }
-        let shift: NSEvent.EventTypeMask = [.flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let shift: NSEvent.EventTypeMask = [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let globe = shift.union([.keyUp, .systemDefined])
         for tap in owned {
-            if tap.processBeingTapped == 0 {
+            // postToPid bypasses the dispatch path that can duplicate these events.
+            guard tap.processBeingTapped == 0, tap.tapPoint == .cgSessionEventTap else { return nil }
+            if tap.options == .defaultTap {
                 guard tap.eventsOfInterest == NSEvent.EventTypeMask.keyDown.rawValue else { return nil }
             } else {
-                guard tap.options == .listenOnly, tap.eventsOfInterest & shift.rawValue == shift.rawValue else { return nil }
+                guard tap.options == .listenOnly,
+                      tap.eventsOfInterest == shift.rawValue || tap.eventsOfInterest == globe.rawValue else { return nil }
             }
         }
         return owned.count
@@ -245,10 +247,9 @@ private enum HostCheck {
         guard let target = enabled.first(where: { sourceID($0) == inputSourceID }) else {
             throw HostFailure("目标输入源已注册，但未出现在临时编辑器的已启用列表中。")
         }
-        // One PID tap can yield multiple entries when the host also monitors global events.
         var originalTapCount = 0
         if sourceID(try currentSource()) == inputSourceID {
-            guard let count = inputTapCount() else { throw HostFailure("无法读取进程事件监听。") }
+            guard let count = inputTapCount() else { throw HostFailure("AIME 事件监听位置或范围异常。") }
             originalTapCount = count
             guard let ascii = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
                   sourceID(ascii) != inputSourceID, TISSelectInputSource(ascii) == noErr else {
@@ -263,7 +264,7 @@ private enum HostCheck {
             (try? sourceID(currentSource())) == inputSourceID
         }
         pump(0.3)
-        guard inputTapCount() != nil else { throw HostFailure("无法核实 AIME 的按键监听范围和进程监听只读状态。") }
+        guard inputTapCount() != nil else { throw HostFailure("AIME 事件监听位置或范围异常。") }
         if originalTapCount > 0 {
             try wait("切回 AIME 后按键和手势监听数量未恢复。") { inputTapCount() == originalTapCount }
         }

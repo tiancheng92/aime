@@ -468,9 +468,9 @@ private final class InputControllerCore {
         guard wantsTab || composition.usesShiftGesture else { return }
         completionPID = front.processIdentifier
         let context = Unmanaged.passUnretained(self).toOpaque()
-        // Active PID taps can deliver two copies to hosts with an NSEvent global monitor.
+        // Even a passive PID tap or an active annotated tap can duplicate key-downs during dispatch.
         if wantsTab {
-            tabTap = CGEvent.tapCreate(tap: .cgAnnotatedSessionEventTap, place: .headInsertEventTap,
+            tabTap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
                 options: .defaultTap, eventsOfInterest: NSEvent.EventTypeMask.keyDown.rawValue,
                 callback: { _, type, event, context in
                     guard let context else { return Unmanaged.passUnretained(event) }
@@ -482,7 +482,7 @@ private final class InputControllerCore {
                         guard InlinePredictionPanel.isTab(event, shifted: shifted),
                               controller.hasKeyboardFocus,
                               controller.composition.handleCompletionTab(shifted: shifted, in: target) else { return false }
-                        // Consumed Tab never reaches the passive monitor.
+                        // Cancel a pending Shift gesture even if this tap receives Tab first.
                         controller.observeShiftEvent(type, event)
                         return true
                     }
@@ -491,7 +491,7 @@ private final class InputControllerCore {
         }
         if composition.usesShiftGesture {
             let events: NSEvent.EventTypeMask = [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
-            shiftTap = CGEvent.tapCreateForPid(pid: completionPID, place: .headInsertEventTap,
+            shiftTap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
                 options: .listenOnly, eventsOfInterest: events.rawValue, callback: { _, type, event, context in
                     if let context {
                         MainActor.assumeIsolated {

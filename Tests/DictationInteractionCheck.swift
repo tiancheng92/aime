@@ -7,6 +7,12 @@ import QuartzCore
 // Keep the mock IMK client independent of the real foreground application's AX field.
 func AXIsProcessTrusted() -> Bool { false }
 
+// Only this test executable sees the mock host as frontmost while it waits for polishing.
+private let hostFocused = OSAllocatedUnfairLock(initialState: true)
+extension NSWorkspace {
+    @nonobjc var frontmostApplication: NSRunningApplication? { hostFocused.withLock { $0 } ? .current : nil }
+}
+
 private final class DictationMockClient: NSObject, IMKTextInput {
     var text = ""
     var selection = NSRange(location: 0, length: 0)
@@ -50,7 +56,7 @@ private final class DictationMockClient: NSObject, IMKTextInput {
     func overrideKeyboard(withKeyboardNamed keyboardUniqueName: String!) {}
     func selectMode(_ modeIdentifier: String!) {}
     func supportsUnicode() -> Bool { true }
-    func bundleIdentifier() -> String! { NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "" }
+    func bundleIdentifier() -> String! { Bundle.main.bundleIdentifier ?? "" }
     func windowLevel() -> CGWindowLevel { 0 }
     func supportsProperty(_ property: TSMDocumentPropertyTag) -> Bool {
         reportsZeroLength && property == UInt32(kTSMDocumentSupportDocumentAccessPropertyTag)
@@ -415,6 +421,13 @@ enum DictationInteractionCheck {
         dictate("模型未回复")
         wait { DictationPolish.pending == nil && !hostClient.insertions.isEmpty }
         precondition(hostClient.text == "前模型未回复后" && hostClient.insertions == [insertion], "三秒后应取消挂起请求并只插入一次原文")
+
+        dictate("等待期间失焦")
+        hostFocused.withLock { $0 = false }
+        wait { DictationPolish.pending == nil }
+        hostFocused.withLock { $0 = true }
+        precondition(hostClient.text == "前旧后" && hostClient.insertions.isEmpty &&
+                     DictationHistory.shared.items.first == "等待期间失焦", "切走后应保留听写原文，不得写回旧输入框")
 
         dictate("等待期间编辑")
         hostClient.text = "用户新输入"
