@@ -12,7 +12,7 @@ enum CandidateReranking {
     }
 
     static func order(_ logits: [Float], hasContext: Bool) -> [Int]? {
-        // The model supplies at most 12 slots. An ABI index can address up to 256.
+        // The ABI returns one UInt8 index per candidate.
         guard (2...256).contains(logits.count) else { return nil }
         return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: logits.count) { out in
             let status = logits.withUnsafeBufferPointer { scores in

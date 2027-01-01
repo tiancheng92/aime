@@ -41,6 +41,28 @@ private enum HostCheck {
         guard condition() else { throw HostFailure(message) }
     }
 
+    static func inputTapCount() -> Int? {
+        var count: UInt32 = 0
+        guard CGGetEventTapList(0, nil, &count) == .success else { return nil }
+        var taps = [CGEventTapInformation](repeating: .init(), count: Int(count) + 1)
+        guard CGGetEventTapList(UInt32(taps.count), &taps, &count) == .success,
+              count < taps.count else { return nil }
+        let owned = taps.prefix(Int(count)).filter {
+            ($0.processBeingTapped == getpid() ||
+             ($0.processBeingTapped == 0 && $0.tapPoint == .cgAnnotatedSessionEventTap && $0.options == .defaultTap)) &&
+            NSRunningApplication(processIdentifier: $0.tappingProcess)?.bundleIdentifier == "io.github.tiancheng92.inputmethod.aime"
+        }
+        let shift: NSEvent.EventTypeMask = [.flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        for tap in owned {
+            if tap.processBeingTapped == 0 {
+                guard tap.eventsOfInterest == NSEvent.EventTypeMask.keyDown.rawValue else { return nil }
+            } else {
+                guard tap.options == .listenOnly, tap.eventsOfInterest & shift.rawValue == shift.rawValue else { return nil }
+            }
+        }
+        return owned.count
+    }
+
     static func waitForCandidateWindow() throws {
         try wait("仍在组字，屏幕上没有输入法候选窗。") {
             let pids = NSRunningApplication.runningApplications(withBundleIdentifier: "io.github.tiancheng92.inputmethod.aime")
@@ -223,12 +245,17 @@ private enum HostCheck {
         guard let target = enabled.first(where: { sourceID($0) == inputSourceID }) else {
             throw HostFailure("目标输入源已注册，但未出现在临时编辑器的已启用列表中。")
         }
+        // One PID tap can yield multiple entries when the host also monitors global events.
+        var originalTapCount = 0
         if sourceID(try currentSource()) == inputSourceID {
+            guard let count = inputTapCount() else { throw HostFailure("无法读取进程事件监听。") }
+            originalTapCount = count
             guard let ascii = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
                   sourceID(ascii) != inputSourceID, TISSelectInputSource(ascii) == noErr else {
                 throw HostFailure("无法在临时窗口切入 ASCII 键盘布局。")
             }
             try wait("临时窗口未切换到 ASCII 键盘布局。") { (try? sourceID(currentSource())) == sourceID(ascii) }
+            try wait("切离 AIME 后仍有按键或手势监听。") { inputTapCount() == 0 }
         }
         let status = TISSelectInputSource(target)
         guard status == noErr else { throw HostFailure("选择测试输入源失败，OSStatus \(status)。") }
@@ -236,6 +263,10 @@ private enum HostCheck {
             (try? sourceID(currentSource())) == inputSourceID
         }
         pump(0.3)
+        guard inputTapCount() != nil else { throw HostFailure("无法核实 AIME 的按键监听范围和进程监听只读状态。") }
+        if originalTapCount > 0 {
+            try wait("切回 AIME 后按键和手势监听数量未恢复。") { inputTapCount() == originalTapCount }
+        }
 
         var failures: [String] = []
         do { try testNative(first, second, window) }

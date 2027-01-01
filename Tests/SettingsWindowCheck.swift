@@ -28,7 +28,8 @@ enum SettingsWindowCheck {
             preview.effectiveAppearance.performAsCurrentDrawingAppearance {
                 for ink in [NSColor.labelColor, CandidateTheme.current.selectionInk] {
                     let text = luminance(ink)
-                    for stop in face.colors as! [CGColor] {
+                    let fills = face.backgroundColor.map { [$0] } ?? (face.colors as! [CGColor])
+                    for stop in fills {
                         let fill = luminance(NSColor(cgColor: stop)!)
                         precondition((max(text, fill) + 0.05) / (min(text, fill) + 0.05) >= 4.5,
                                      "选中框滑动时，当前词和相邻词都应清晰可读")
@@ -57,11 +58,14 @@ enum SettingsWindowCheck {
 
     private static func checkCandidateTheme(_ page: [NSView]) {
         let buttons = page.compactMap { $0 as? ThemeSwatch }
-        precondition(buttons.map(\.title) == ["冰蓝光轨", "琥珀点阵", "极光流纱", "量子电路", "霓虹频谱"])
+        precondition(buttons.map(\.title) == ["冰蓝光轨", "琥珀点阵", "极光流纱", "量子电路", "霓虹频谱", "素纸淡墨"])
         precondition(buttons.allSatisfy { !$0.visibleRect.isEmpty && $0.isEnabled && $0.accessibilityLabel() == $0.title })
         precondition(buttons.filter { $0.state == .on }.map(\.theme) == [.ice] && CandidateTheme.current == .ice)
         let preview = page.compactMap { $0 as? SettingsCandidatePreview }.first!
         let window = preview.window!
+        let emblem = preview.subviews.compactMap { $0 as? CandidateEmblem }.first!
+        let fullWidth = preview.intrinsicContentSize.width
+        let logoWidth = emblem.frame.width
         let selection = preview.layer!.sublayers!.first { $0.name == "candidate-selection" }!
         let face = selection.sublayers!.first { $0.name == "candidate-key-face" }!
         let rail = selection.sublayers!.first { $0.name == "candidate-light-rail" }!
@@ -73,7 +77,7 @@ enum SettingsWindowCheck {
             MainActor.assumeIsolated { changes.append(CandidateTheme.current) }
         }
         defer { NotificationCenter.default.removeObserver(observer) }
-        for expected in [CandidateTheme.amber, .amber, .aurora, .circuit, .spectrum, .ice] {
+        for expected in [CandidateTheme.amber, .amber, .aurora, .circuit, .spectrum, .graphite, .ice] {
             let button = buttons.first { $0.theme == expected }!
             button.performClick(nil)
             precondition(CandidateTheme.current == expected)
@@ -81,7 +85,18 @@ enum SettingsWindowCheck {
             precondition(UserDefaults.standard.string(forKey: CandidateTheme.preferenceKey) == expected.rawValue)
             precondition((selection.mask != nil) == (expected == .circuit), "仅电路主题需要切角")
             precondition((corners.path != nil) == (expected == .amber || expected == .circuit))
+            precondition(rail.isHidden == (expected == .graphite))
+            window.contentView!.layoutSubtreeIfNeeded()
+            precondition(emblem.isHidden == (expected == .graphite))
+            precondition(preview.intrinsicContentSize.width == fullWidth - (expected == .graphite ? logoWidth : 0))
             switch expected {
+            case .graphite:
+                precondition(abs(selection.frame.minX - CandidateGrid.horizontalInset) <= 1)
+                precondition(selection.position.y == preview.bounds.midY && face.frame.midY == selection.bounds.midY,
+                             "素纸淡墨预览的选中底色应上下居中")
+                let samples = preview.subviews.compactMap { $0 as? NSButton }.filter { !$0.isHidden }
+                precondition(samples.allSatisfy { $0.frame.midY == preview.bounds.midY })
+                precondition(rail.mask == nil && selection.shadowOpacity == 0 && face.sublayers!.allSatisfy(\.isHidden))
             case .ice, .amber:
                 precondition(rail.mask == nil && rail.name == "candidate-light-rail")
                 precondition(expected == .ice ? face.frame.minY == iceRim : face.frame.minY > iceRim,
@@ -92,7 +107,7 @@ enum SettingsWindowCheck {
             }
             checkSelectionContrast(preview, face: face as! CAGradientLayer)
         }
-        precondition(changes == [.amber, .aurora, .circuit, .spectrum, .ice], "重复选择不应触发刷新")
+        precondition(changes == [.amber, .aurora, .circuit, .spectrum, .graphite, .ice], "重复选择不应触发刷新")
         for (x, y) in [(0.5, 0.2), (0.5, 0.75), (0.05, 0.5), (0.95, 0.5)] {
             for button in buttons.reversed() {
                 click(button, at: NSPoint(x: button.bounds.width * x, y: button.bounds.height * y))
@@ -101,7 +116,7 @@ enum SettingsWindowCheck {
             }
         }
         precondition(window.makeFirstResponder(buttons[0]))
-        for (code, value, destination) in [(kVK_LeftArrow, NSLeftArrowFunctionKey, 4), (kVK_RightArrow, NSRightArrowFunctionKey, 0)] {
+        for (code, value, destination) in [(kVK_LeftArrow, NSLeftArrowFunctionKey, buttons.count - 1), (kVK_RightArrow, NSRightArrowFunctionKey, 0)] {
             let text = String(UnicodeScalar(value)!)
             window.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.numericPad, .function],
                                                timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: text,

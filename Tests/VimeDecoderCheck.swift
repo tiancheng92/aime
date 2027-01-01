@@ -19,10 +19,28 @@ enum VimeDecoderCheck {
         precondition(model === VimeDecoder.shared(resources: resources))
         precondition(VimeDecoder.shared(resources: resources.appendingPathComponent("missing")) == nil)
 
+        let prefix = "刚开完会。"
+        guard let ranker = NeuralReranker.shared(resources: resources) else { fatalError("VimeML 重排不可用") }
+        let choices = ["他", "她", "它"]
+        let expected = ranker.scoreRaw(context: prefix, candidates: choices)
+        NeuralReranker.discardCachedScores()
+        _ = model.predict(context: prefix, limit: 1)
+        NeuralReranker.measure(true)
+        precondition(expected != nil && ranker.scoreRaw(context: prefix, candidates: choices) == expected)
+        precondition(NeuralReranker.measurements.calls == 0)
+        NeuralReranker.measure(false)
+
         // Complete and abbreviated readings, including explicit syllable boundaries.
         for (context, input, expected) in [
             ("今天天气很好，我们", "qugongyuansanbu", "去公园散步"),
             ("", "womenmingtianjian", "我们明天见"),
+            ("请给我一份解决", "fangan", "方案"),
+            ("我特别", "fangan", "反感"),
+            ("陕西省省会是", "xi'an", "西安"),
+            ("", "qingshuruyanzhen", "请输入验证"),
+            ("", "mingtianqubowugu", "明天去博物馆"),
+            ("", "yishen", "一身"),
+            ("", "chengmen", "城门"),
             ("这个问题", "wmyijingjiejuele", "我们已经解决了"),
             ("这个问题", "w'm'yi'jing'jie'jue'le", "我们已经解决了"),
             ("", "w'm'ming'tian'jian", "我们明天见"),

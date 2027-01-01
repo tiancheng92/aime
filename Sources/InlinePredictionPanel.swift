@@ -10,7 +10,9 @@ final class InlinePredictionPanel: NSPanel {
         let ownerWindow: AXUIElement?
     }
 
-    private let surface = NSBox()
+    private let surface = CandidatePopoverView()
+    private let silhouette = CAShapeLayer()
+    private let rim = CAShapeLayer()
     private let keycap = NSBox()
     let preview = NSTextField(wrappingLabelWithString: "")
     private let hint = NSTextField(labelWithString: "")
@@ -32,25 +34,63 @@ final class InlinePredictionPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         hasShadow = true
         contentView?.autoresizesSubviews = false
-        for box in [surface, keycap] {
-            box.boxType = .custom
-            box.titlePosition = .noTitle
-            box.borderWidth = 0.5
-            box.borderColor = .separatorColor
-        }
-        surface.cornerRadius = 10
-        surface.fillColor = .controlBackgroundColor
+        surface.holdsCard = true
+        surface.blendingMode = .withinWindow
+        surface.layer?.cornerRadius = 0
+        surface.layer?.borderWidth = 0
+        surface.layer?.mask = silhouette
+        rim.fillColor = nil
+        rim.strokeColor = NSColor.gray.withAlphaComponent(0.54).cgColor
+        rim.zPosition = CandidateDepth.textPlane
+        surface.layer?.addSublayer(rim)
+        surface.depth.row.zPosition = CandidateDepth.textPlane - 1
+        surface.layer?.addSublayer(surface.depth.row)
+        keycap.boxType = .custom
+        keycap.titlePosition = .noTitle
+        keycap.borderWidth = 0.5
+        keycap.borderColor = .separatorColor
         keycap.cornerRadius = 5
         keycap.fillColor = .quaternaryLabelColor
         preview.font = CandidateWindow.makeCandidateFonts().first
-        preview.textColor = .labelColor
         preview.isSelectable = false
         preview.lineBreakMode = .byWordWrapping
-        hint.font = .systemFont(ofSize: 11, weight: .medium)
-        hint.textColor = .secondaryLabelColor
+        hint.font = .systemFont(ofSize: 11, weight: .semibold)
+        hint.textColor = .labelColor
         hint.alignment = .center
         for view in [surface, preview, keycap, hint] { contentView?.addSubview(view) }
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshAppearance),
+                                               name: .candidateThemeChanged, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(refreshAppearance),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+        refreshAppearance()
         setAccessibilityLabel("悬浮补全")
+    }
+
+    @objc private func refreshAppearance() {
+        surface.updateColors()
+        preview.textColor = CandidateTheme.current.selectionInk
+        rim.lineWidth = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 2 : 1.25
+    }
+
+    // Trace the caret-facing edge and the other three sides as one closed outline.
+    private func outline(_ body: CGRect, tip: CGPoint) -> CGPath {
+        let left = body.minX, right = body.maxX
+        let down = tip.y < body.minY
+        let near = down ? body.minY : body.maxY
+        let far = down ? body.maxY : body.minY
+        let center = min(max(tip.x, left + 22), right - 22)
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: left, y: body.midY))
+        path.addArc(tangent1End: CGPoint(x: left, y: near), tangent2End: CGPoint(x: center, y: near), radius: 12)
+        path.addLine(to: CGPoint(x: center - 10, y: near))
+        path.addCurve(to: tip, control1: CGPoint(x: center - 6, y: near), control2: CGPoint(x: tip.x - 2, y: tip.y))
+        path.addCurve(to: CGPoint(x: center + 10, y: near), control1: CGPoint(x: tip.x + 2, y: tip.y),
+                      control2: CGPoint(x: center + 6, y: near))
+        path.addArc(tangent1End: CGPoint(x: right, y: near), tangent2End: CGPoint(x: right, y: far), radius: 12)
+        path.addArc(tangent1End: CGPoint(x: right, y: far), tangent2End: CGPoint(x: left, y: far), radius: 12)
+        path.addArc(tangent1End: CGPoint(x: left, y: far), tangent2End: CGPoint(x: left, y: near), radius: 12)
+        path.closeSubpath()
+        return path
     }
 
     func measure(_ target: CompositionTarget, at anchor: InputAnchor, field: AXUIElement? = nil,
@@ -149,36 +189,59 @@ final class InlinePredictionPanel: NSPanel {
               let screen = NSScreen.screens.first(where: {
                   $0.visibleFrame.contains(NSPoint(x: caret.minX, y: caret.midY))
               }) else { return nil }
-        let safe = screen.visibleFrame.insetBy(dx: 6, dy: 6)
+        let visible = screen.visibleFrame
+        let inset: CGFloat = 6
+        let safe = visible.insetBy(dx: inset, dy: inset)
         preview.stringValue = word
         hint.stringValue = shortcut
         hint.sizeToFit()
-        let keyWidth = max(30, ceil(hint.frame.width) + 8)
-        let leading: CGFloat = 10
-        let trailing = 10 + keyWidth + 7
+        let keyWidth = max(34, ceil(hint.frame.width) + 12)
+        let leading: CGFloat = 15
+        let trailing = 18 + keyWidth + 9
         let limit = min(320, safe.width - leading - trailing)
         guard limit > 0, let cell = preview.cell else { return nil }
         // Balance two short lines instead of leaving a single character below a full row.
         let natural = ceil(cell.cellSize.width)
-        let width = natural > limit ? min(limit, ceil(natural / 2) + 14) : max(18, natural)
+        let width = min(limit, natural > 180 ? ceil(natural / 2) + 14 : max(18, natural))
         let size = cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: .greatestFiniteMagnitude))
-        let height = max(33, ceil(size.height) + 14)
-        let mid = height / 2
-        preview.frame = NSRect(x: leading, y: round(mid - size.height / 2), width: width, height: ceil(size.height))
-        keycap.frame = NSRect(x: preview.frame.maxX + 10, y: round(mid - 10), width: keyWidth, height: 20)
+        let height = max(42, ceil(size.height) + 20)
+        let markHeight: CGFloat = 9
+        let panelWidth = leading + width + trailing + 2 * inset
+        let panelHeight = height + markHeight
+        // Only the tip can enter the side margins when the caret is against a screen edge.
+        let x = min(max(visible.minX, round(caret.minX - inset - 23)), visible.maxX - panelWidth)
+        let below = floor(caret.minY - 2 - panelHeight)
+        let under = below >= safe.minY
+        let y = under ? below : ceil(caret.maxY + 2)
+        let frame = NSRect(x: x, y: y, width: panelWidth, height: panelHeight)
+        guard visible.contains(frame), frame.maxY <= safe.maxY else { return nil }
+
+        let body = NSRect(x: inset, y: under ? 0 : markHeight, width: panelWidth - 2 * inset, height: height)
+        let tip = CGPoint(x: min(max(caret.minX - x, 1), panelWidth - 1), y: under ? panelHeight - 1 : 1)
+        let path = outline(body, tip: tip)
+        surface.frame = NSRect(origin: .zero, size: frame.size)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        surface.depth.layoutCallout(in: surface.bounds, body: body)
+        for layer in [silhouette, rim] {
+            layer.frame = surface.bounds
+            layer.contentsScale = screen.backingScaleFactor
+            layer.path = path
+        }
+        CATransaction.commit()
+        surface.updateSelectionPill(at: NSRect(x: body.minX + 6, y: body.minY + 7,
+                                              width: width + 18, height: height - 13), animated: false)
+        let mid = body.midY + 0.5
+        preview.frame = NSRect(x: body.minX + leading, y: round(mid - size.height / 2), width: width, height: ceil(size.height))
+        keycap.frame = NSRect(x: preview.frame.maxX + 18, y: round(mid - 11), width: keyWidth, height: 22)
         hint.frame = NSRect(x: keycap.frame.minX, y: round(mid - hint.frame.height / 2), width: keyWidth, height: hint.frame.height)
-        let panelWidth = keycap.frame.maxX + 7
-        surface.frame = NSRect(x: 0, y: 0, width: panelWidth, height: height)
-        let x = min(max(safe.minX, round(caret.minX - leading)), safe.maxX - panelWidth)
-        let below = floor(caret.minY - 5 - height)
-        let y = below >= safe.minY ? below : ceil(caret.maxY + 5)
-        let frame = NSRect(x: x, y: y, width: panelWidth, height: height)
-        return safe.contains(frame) ? frame : nil
+        return frame
     }
 
     func show(at position: Placement, frame: NSRect, level clientLevel: Int) -> Bool {
         level = NSWindow.Level(rawValue: max(NSWindow.Level.popUpMenu.rawValue, clientLevel + 1))
         setFrame(frame, display: true)
+        invalidateShadow()
         placement = position
         if !isVisible { orderFrontRegardless() }
         return isVisible

@@ -799,6 +799,42 @@ enum TrialCheck {
             } else {
                 precondition(sweep == nil)
             }
+            let originalTheme = CandidateTheme.current
+            let logoWidth = emblem.frame.width
+            let markedWidth = row.frame.width
+            panel.highlight(slot: 0)
+            CandidateTheme.current = .graphite
+            precondition(emblem.isHidden && dots.animation(forKey: "signal") == nil)
+            precondition(row.frame.width == markedWidth - logoWidth && pill.frame.minX == CandidateGrid.horizontalInset)
+            precondition(pill.position.y == row.bounds.midY, "主题切换后应移除立体底边的偏移")
+            panel.dismiss()
+            for expanded in [false, true] {
+                panel.show(words: ["中", "种", "重", "众"], at: caret, clientLevel: 0, target: .trial(editor),
+                           settings: settings, expandedColumns: expanded ? 2 : nil, onToggleGrid: {}) { _ in }
+                panel.contentView?.layoutSubtreeIfNeeded()
+                let surface = panel.contentView as! CandidatePopoverView
+                let key = expanded ? surface.depth.grid : surface.depth.row
+                let toggle = surface.subviews.compactMap { $0 as? NSButton }.first!
+                precondition(emblem.isHidden && key.frame.minX == CandidateGrid.horizontalInset)
+                precondition(toggle.frame.maxX == surface.bounds.maxX - 5 && !toggle.isHidden)
+                let width = surface.bounds.width
+                CandidateTheme.current = originalTheme
+                precondition(!emblem.isHidden && surface.bounds.width == width + logoWidth)
+                CandidateTheme.current = .graphite
+                precondition(surface.bounds.width == width && toggle.frame.maxX == width - 5)
+                let firstRow = key.position.y
+                let lastRow = firstRow + (expanded ? CandidateGrid.rowPitch : 0)
+                precondition(firstRow + lastRow == surface.bounds.height, "单行和展开候选应上下等距")
+                precondition(toggle.frame.midY == surface.bounds.height - firstRow)
+                panel.highlight(slot: 1)
+                precondition(key.animation(forKey: "pill-move") != nil || CandidateMotion.reduceMotion)
+                panel.dismiss()
+            }
+            panel.show(words: ["明天", "开会"], at: caret, clientLevel: 0, target: .trial(editor),
+                       settings: settings, prediction: true) { _ in }
+            precondition(!emblem.isHidden && emblem.prediction && emblem.accessibilityLabel() == "下词预测")
+            panel.dismiss()
+            CandidateTheme.current = originalTheme
             refresh(["明"])
             RunLoop.main.run(until: Date().addingTimeInterval(0.18))
             panel.dismiss(animated: true)
@@ -1809,10 +1845,9 @@ enum TrialCheck {
     static func checkSkinMotion() {
         let original = CandidateTheme.current
         defer { CandidateTheme.current = original }
-        let backing = CALayer()
-        let depth = CandidateDepth()
-        depth.install(on: backing)
-        let glass = backing.sublayers!.first { $0.name == "candidate-glass" }!
+        let panel = CandidatePopoverView(frame: NSRect(x: 0, y: 0, width: 413, height: 42))
+        let depth = panel.depth
+        let glass = panel.layer!.sublayers!.first { $0.name == "candidate-glass" }!
         let trim = glass.sublayers!.first { $0.name == "candidate-trim" } as! CAReplicatorLayer
         for (pill, flipped) in [(depth.row, false), (depth.grid, true)] {
             depth.select(pill)
@@ -1822,11 +1857,31 @@ enum TrialCheck {
                     depth.updateColors(appearance: NSAppearance(named: appearance)!, flipped: flipped)
                     depth.motionChanged(reduceMotion: false)
                     depth.layout(CGSize(width: 413, height: 42), flipped: flipped)
-                    precondition(trim.isHidden == (appearance == .aqua || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast))
+                    precondition(trim.isHidden == (theme == .graphite || appearance == .aqua ||
+                                                   NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast))
                     precondition(trim.bounds.width * CGFloat(trim.instanceCount) >= glass.bounds.width && trim.bounds.height <= 7)
                     pill.bounds.size = CGSize(width: 74, height: 30)
                     depth.layoutFace(of: pill, fromWidth: 46)
                     depth.illuminateSelection(towardRight: !flipped)
+                    if theme == .graphite {
+                        precondition(glass.borderColor?.alpha == 0, "素纸淡墨只保留外框")
+                        let rail = pill.sublayers!.first { $0.name == "candidate-light-rail" }!
+                        let face = pill.sublayers!.first { $0.name == "candidate-key-face" }!
+                        precondition(face.frame.midY == pill.bounds.midY, "素纸淡墨的按键底色应相对按钮居中")
+                        precondition(rail.isHidden && rail.animationKeys()?.isEmpty != false)
+                        precondition(face.animation(forKey: "face-width")?.preferredFrameRateRange == CandidateMotion.frameRate)
+                        let start = CGRect(x: 8, y: 6, width: 74, height: 30)
+                        panel.updateSelectionPill(at: start, expanded: flipped, animated: false)
+                        panel.updateSelectionPill(at: start.offsetBy(dx: 90, dy: 0), expanded: flipped, animated: true)
+                        if !CandidateMotion.reduceMotion {
+                            precondition(pill.animation(forKey: "pill-move")?.preferredFrameRateRange == CandidateMotion.frameRate)
+                        }
+                        depth.follow(CGPoint(x: 110, y: 18), overSelection: true)
+                        precondition(pill.transform.m11 > 1 && pill.shadowOpacity == 0)
+                        depth.motionChanged(reduceMotion: true)
+                        precondition(pill.animation(forKey: "pill-move") == nil && CATransform3DIsIdentity(pill.transform))
+                        continue
+                    }
                     let rail = pill.sublayers!.first { $0.animation(forKey: "rail-glow") != nil }!
                     precondition(rail.animation(forKey: "rail-width") != nil)
                     if theme == .ice {
@@ -2442,9 +2497,18 @@ enum TrialCheck {
         precondition(panel.show(at: position, frame: card, level: 0))
         precondition(!panel.frame.intersects(position.caret) && editor.attributedString() == original)
         precondition(!panel.canBecomeKey && panel.ignoresMouseEvents && !editor.hasMarkedText())
+        let views = panel.contentView!.subviews
+        let surface = views.compactMap { $0 as? CandidatePopoverView }.first!
+        precondition(!views.contains { $0 is CandidateEmblem } && !surface.depth.row.isHidden)
+        let originalTheme = CandidateTheme.current
+        for theme in CandidateTheme.allCases {
+            CandidateTheme.current = theme
+            precondition(panel.preview.textColor == theme.selectionInk && panel.frame == card)
+        }
+        CandidateTheme.current = originalTheme
         let screen = NSScreen.screens.first { $0.frame.contains(position.caret.origin) }!.visibleFrame
         let text = "明天👩🏽‍💻一起讨论一下具体的实施方案和后续的时间安排。"
-        for x in [screen.minX + 1, screen.maxX - 2] {
+        for x in [screen.minX + 1, screen.midX + 0.5, screen.maxX - 2] {
             for y in [screen.minY + 1, screen.maxY - 25] {
                 let caret = NSRect(x: x, y: y, width: 1, height: 20)
                 let edge = InlinePredictionPanel.Placement(caret: caret, ownerWindow: nil)
@@ -2452,6 +2516,20 @@ enum TrialCheck {
                 precondition(screen.contains(frame) && !frame.intersects(caret) && frame.height > card.height)
                 precondition(panel.preview.stringValue == text && panel.preview.frame.height > 30)
                 precondition(y < screen.midY ? frame.minY > caret.maxY : frame.maxY < caret.minY)
+                let path = (surface.layer!.mask as! CAShapeLayer).path!
+                let rim = surface.layer!.sublayers!.compactMap { $0 as? CAShapeLayer }.first!
+                precondition(rim.path == path, "增补号和框体应共用轮廓")
+                var starts = 0, aligned = false
+                path.applyWithBlock { element in
+                    if element.pointee.type == .moveToPoint { starts += 1 }
+                    if element.pointee.type == .addCurveToPoint {
+                        let point = element.pointee.points[2]
+                        if abs(frame.minX + point.x - x) < 0.01 && point.y == (y < screen.midY ? 1 : frame.height - 1) {
+                            aligned = true
+                        }
+                    }
+                }
+                precondition(starts == 1 && aligned, "轮廓应连续，尖端应对准光标")
             }
         }
         precondition(panel.previewFrame("不应\n换行", shortcut: "Tab", at: position) == nil)
@@ -2468,7 +2546,7 @@ enum TrialCheck {
             client.characterBounds[last]?.size.width = width
             precondition(panel.measure(targetIMK, at: end) == nil)
         }
-        print("悬浮卡片通过富文本、长句换行、表情、屏幕四角及光标回退检查。")
+        print("悬浮补全通过主题切换、增补号定位、富文本、长句换行、表情、屏幕四角及光标回退检查。")
     }
 
     static func testIMKOfflineAssistance(resources: URL, temp: URL) async throws {

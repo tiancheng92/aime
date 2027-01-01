@@ -105,7 +105,13 @@ final class CandidateDepth {
         func tone(_ rgb: Int, _ alpha: CGFloat = 1) -> CGColor {
             CandidateSkin.color(rgb, alpha).cgColor
         }
-        func gradient(_ layer: CAGradientLayer, _ colors: [CGColor], _ stops: [NSNumber], flipped: Bool) {
+        func fill(_ layer: CAGradientLayer, _ colors: [CGColor], _ stops: [NSNumber], flipped: Bool) {
+            guard colors.count > 1 else {
+                layer.colors = nil
+                layer.backgroundColor = colors.first
+                return
+            }
+            layer.backgroundColor = nil
             layer.startPoint = CGPoint(x: 0.5, y: flipped ? 0 : 1)
             layer.endPoint = CGPoint(x: 0.5, y: flipped ? 1 : 0)
             layer.locations = stops
@@ -117,15 +123,26 @@ final class CandidateDepth {
         let theme = CandidateTheme.current
         let skin = theme.skin
         let amber = theme == .amber
+        let flat = theme == .graphite
         let light = dark ? skin.light : skin.actionTint
-        let colors = (dark ? skin.darkFace : skin.lightFace).map { tone($0) }
-        let base = CandidateSkin.color((dark ? skin.darkFace : skin.lightFace)[2])
-        let side = (dark ? [0.68, 0.26, 0.12, amber ? 0.82 : 0.44] : [0.50, 0.65, 0.80, 0.54]).map {
-            (base.blended(withFraction: CGFloat($0), of: light) ?? base).cgColor
+        let palette = dark ? skin.darkFace : skin.lightFace
+        let colors = palette.map { tone($0) }
+        var side = [CGColor]()
+        if !flat {
+            let base = CandidateSkin.color(palette[2])
+            let amounts = dark ? [0.68, 0.26, 0.12, amber ? 0.82 : 0.44] : [0.50, 0.65, 0.80, 0.54]
+            side = amounts.map { (base.blended(withFraction: CGFloat($0), of: light) ?? base).cgColor }
         }
         let surface: [CGColor]
         let frame: [CGColor]
-        if dark {
+        edge.borderWidth = flat ? (contrast ? 1 : 0.5) : 0
+        if flat {
+            // Only the outer panel and moving face need a fill. Keep the glass for the progress indicator.
+            frame = [dark ? tone(0x222326) : skin.paper.cgColor]
+            surface = []
+            edge.borderColor = light.withAlphaComponent(contrast ? 1 : 0.28).cgColor
+            glass.borderColor = CGColor.clear
+        } else if dark {
             // Neutral black behind the glyphs. Only the lip picks up the light.
             let opacity: CGFloat = solid || contrast ? 1 : 0.985
             let graphite = CandidateSkin.color(0x0b0b0d)
@@ -149,9 +166,12 @@ final class CandidateDepth {
                        skin.paper.cgColor, wash(.white, 0.58)]
             glass.borderColor = contrast ? light.cgColor : tone(0xffffff)
         }
-        trim.update(theme, hidden: !dark || contrast)
-        gradient(edge, frame, [0, 0.07, 0.48, 0.92, 0.98, 1], flipped: flipped)
-        gradient(glass, surface, [0, 0.07, 0.48, 0.94, 1], flipped: flipped)
+        trim.update(theme, hidden: !dark || contrast || flat)
+        skylight.isHidden = flat
+        reflection.isHidden = flat
+        sheen.isHidden = flat
+        fill(edge, frame, [0, 0.07, 0.48, 0.92, 0.98, 1], flipped: flipped)
+        fill(glass, surface, [0, 0.07, 0.48, 0.94, 1], flipped: flipped)
         let clearLight = light.withAlphaComponent(0).cgColor
         skylight.colors = [light.withAlphaComponent(dark ? 0.055 : 0.035).cgColor, clearLight]
         reflection.colors = [light.withAlphaComponent(contrast ? 0.04 : (dark ? 0.11 : 0.085)).cgColor,
@@ -159,17 +179,17 @@ final class CandidateDepth {
         reflection.locations = [0, 0.52, 1]
         sheen.colors = [light.withAlphaComponent(contrast ? 0.035 : (dark ? 0.10 : 0.065)).cgColor, clearLight]
         beam.colors = [clearLight, light.cgColor, dark ? tone(0xffffff) : skin.print.cgColor, light.cgColor, clearLight]
-        beam.shadowOpacity = dark ? 1 : 0
+        beam.shadowOpacity = dark && !flat ? 1 : 0
         beam.shadowColor = light.cgColor
-        restingShadow = dark ? (amber ? 0.64 : 0.45) : 0.14
+        restingShadow = flat ? 0 : (dark ? (amber ? 0.64 : 0.45) : 0.14)
         for (pill, face) in [(row, rowFace), (grid, gridFace)] {
             let inverted = pill === grid
             pill.cornerRadius = skin.radius
             face.cornerRadius = pill.cornerRadius - 0.5
-            gradient(pill, side, [0, 0.6, 0.92, 1], flipped: inverted)
+            fill(pill, side, [0, 0.6, 0.92, 1], flipped: inverted)
             face.isHidden = !enabled
-            gradient(face, colors, [0, 0.12, 0.49, 0.91, 1], flipped: inverted)
-            face.borderWidth = contrast ? 1 : (dark ? 0.5 : 0.65)
+            fill(face, colors, [0, 0.12, 0.49, 0.91, 1], flipped: inverted)
+            face.borderWidth = contrast ? 1 : (flat ? 0 : dark ? 0.5 : 0.65)
             face.borderColor = light.withAlphaComponent(contrast ? 1 : (dark && !amber ? 0.36 : 0.56)).cgColor
             // The settings preview can switch themes without changing width.
             if !pill.bounds.isEmpty { alignFace(face, on: pill) }
@@ -281,10 +301,22 @@ final class CandidateDepth {
                           forKey: "surface-center")
             }
         }
-        trim.layout(height: glass.bounds.height, width: max(size.width, resize?.start ?? 0), flipped: flipped)
+        trim.layout(in: CGRect(x: 0, y: 0, width: max(size.width, resize?.start ?? 0), height: glass.bounds.height),
+                    flipped: flipped)
         beam.position = CGPoint(x: 0, y: flipped ? glass.bounds.height - 2 : 0.5)
         beam.bounds.size = CGSize(width: glass.bounds.width, height: 1.5)
         CATransaction.commit()
+    }
+
+    // The callout supplies its own contour. Keep the trim on the body, clear of the tip.
+    func layoutCallout(in bounds: CGRect, body: CGRect) {
+        for layer in [edge, glass] {
+            layer.cornerRadius = 0
+            layer.borderWidth = 0
+            layer.frame = bounds
+        }
+        skylight.position = CGPoint(x: 45, y: body.minY)
+        trim.layout(in: body.insetBy(dx: 0, dy: 1.5), flipped: false)
     }
 
     /// Preserve the measured insets and ledge thickness throughout the reveal.
@@ -337,6 +369,11 @@ final class CandidateDepth {
     }
 
     private func alignFace(_ face: CALayer, on pill: CALayer) {
+        if CandidateTheme.current == .graphite {
+            face.position = CGPoint(x: 0.5, y: 0.5)
+            face.bounds.size.height = max(1, pill.bounds.height - 1)
+            return
+        }
         let thickness: CGFloat = (CandidateTheme.current == .amber ? 1.5 : 0.5) + (thickRim ? 0.5 : 0)
         face.position = CGPoint(x: 0.5, y: pill === grid ? 0 : thickness)
         face.bounds.size.height = max(1, pill.bounds.height - thickness)
@@ -395,13 +432,13 @@ final class CandidateDepth {
         let duration: CFTimeInterval = pressed ? 0.065 : (pointer == nil ? 0.23 : 0.105)
         CATransaction.setAnimationDuration(tracking ? 0.070 : duration)
         CATransaction.setAnimationTimingFunction(tracking ? CandidateMotion.tracking : CandidateMotion.easeOutCubic)
-        if let point = pointer {
+        if !reflection.isHidden, let point = pointer {
             // Start at the pointer on entry instead of flying in from the last window.
             if reflection.opacity == 0 { CATransaction.setDisableActions(true) }
             reflection.position = point
             CATransaction.setDisableActions(!animated)
         }
-        reflection.opacity = pointer == nil ? 0 : 1
+        reflection.opacity = pointer == nil || reflection.isHidden ? 0 : 1
         if let pill = activePill {
             if overSelection {
                 let scale = 1 + (pressed ? -0.064 : 0.045) * min(1, 85 / max(1, pill.bounds.width))
@@ -410,8 +447,8 @@ final class CandidateDepth {
             } else {
                 pill.setAffineTransform(.identity)
             }
-            pill.shadowOpacity = overSelection ? (pressed ? 0.22 : restingShadow + 0.26) : restingShadow
-            if overSelection, !pressed, let pointer, let face = sheen.superlayer {
+            pill.shadowOpacity = overSelection && restingShadow > 0 ? (pressed ? 0.22 : restingShadow + 0.26) : restingShadow
+            if !sheen.isHidden, overSelection, !pressed, let pointer, let face = sheen.superlayer {
                 let local = face.convert(pointer, from: edge.superlayer)
                 if sheen.opacity == 0 { CATransaction.setDisableActions(true) }
                 sheen.position = CGPoint(x: min(face.bounds.width, max(0, local.x)),
@@ -457,11 +494,11 @@ private final class CandidateTrim {
         glass.addSublayer(band)
     }
 
-    func layout(height: CGFloat, width: CGFloat, flipped: Bool) {
-        band.position = CGPoint(x: 0, y: flipped ? height : 0)
+    func layout(in rect: CGRect, flipped: Bool) {
+        band.position = CGPoint(x: rect.minX, y: flipped ? rect.maxY : rect.minY)
         band.setAffineTransform(CGAffineTransform(scaleX: 1, y: flipped ? -1 : 1))
         // The extra tile stays under the clip through a final fractional step.
-        band.instanceCount = max(1, Int(ceil(width / pitch)) + 1)
+        band.instanceCount = max(1, Int(ceil(rect.width / pitch)) + 1)
     }
 
     func update(_ theme: CandidateTheme, hidden: Bool) {
@@ -476,6 +513,7 @@ private final class CandidateTrim {
             path.addEllipse(in: CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2))
         }
         switch theme {
+        case .graphite: return
         case .ice:
             // A pair of tapered, overlapping facets under the polished edge.
             path.addLines(between: [CGPoint(x: 0, y: 0.5), CGPoint(x: 138, y: 0.5), CGPoint(x: 174, y: 2.6)])

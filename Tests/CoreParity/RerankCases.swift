@@ -43,7 +43,7 @@ enum RerankCases {
         precondition(CandidateReranking.order(Array(repeating: 0, count: 257), hasContext: true) == nil)
 
         var seed: UInt64 = 0x20261214
-        for n in 2...12 {
+        for n in 2...18 {
             for hasContext in [false, true] {
                 let penalty: Float = hasContext ? 0.35 : 0.45
                 for row in 0..<1024 {

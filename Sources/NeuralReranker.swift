@@ -177,22 +177,37 @@ final class VimeTokenizer {
 
 /// One quantized model shared by foreground ranking and cancellable background decoding.
 final class NeuralReranker: @unchecked Sendable {
-    static let maxCandidates = 12
+    static let maxCandidates = 18
     let tokenizer: VimeTokenizer
     private let model: OpaquePointer
     private let predictionLock = NSLock()
 
     private struct CacheKey: Hashable, Sendable {
         let context: String
+        let spelling: String
         let candidates: [String]
         let strict: Bool
     }
     private struct CacheState: Sendable {
         var entries = [CacheKey: [Float]]()
         var order = [CacheKey]()
+        var lastRow: (ids: [Int32], values: [Float])?
+        var prefix: (ids: [Int32], session: Session)?
+    }
+
+    /// One request owns the attention tree until all its new branches have been evaluated.
+    final class Session: @unchecked Sendable {
+        fileprivate let state: OpaquePointer
+        fileprivate(set) var count = 0
+        init?() {
+            guard let state = vime_state_create() else { return nil }
+            self.state = state
+        }
+        deinit { vime_state_free(state) }
     }
     private let cacheState = Mutex<CacheState>(CacheState())
-    private static let maxCacheEntries = 96
+    // A correction can now need both a plain and a spelling-conditioned comparison.
+    private static let maxCacheEntries = 128
 
     struct Measurements: Sendable {
         var hits = 0
@@ -254,13 +269,16 @@ final class NeuralReranker: @unchecked Sendable {
 
     func prewarm(longerContext: Bool) {
         let ids = [Int32](repeating: 2, count: longerContext ? 32 : 6)
-        _ = forward(ids, parents: (-1..<(ids.count - 1)).map(Int32.init), rows: 1)
+        _ = forward(ids)
     }
 
     // A request owns its KV state. Release the lock between steps so typing can interrupt a long completion.
-    func forward(_ ids: [Int32], parents: [Int32], rows: Int, state: OpaquePointer? = nil) -> [Float]? {
-        guard !Task.isCancelled, ids.count == parents.count, ids.count <= 512,
+    func forward(_ ids: [Int32], parents: [Int32]? = nil, rows: Int = 1, in session: Session? = nil) -> [Float]? {
+        guard !Task.isCancelled, ids.count <= 512,
               rows > 0, rows <= ids.count else { return nil }
+        let startIndex = (session?.count ?? 0) - 1
+        let parents = parents ?? (startIndex..<(startIndex + ids.count)).map(Int32.init)
+        guard ids.count == parents.count else { return nil }
         let start = Self.measuring.load(ordering: .relaxed) ? DispatchTime.now().uptimeNanoseconds : nil
         predictionLock.lock()
         defer { predictionLock.unlock() }
@@ -270,36 +288,39 @@ final class NeuralReranker: @unchecked Sendable {
             Self.totals.withLock {
                 $0.calls += 1
                 $0.waitNS += waited
-                if state != nil && parents[0] >= 0 { $0.reusedInputs += 1 }
+                if session != nil && parents[0] >= 0 { $0.reusedInputs += 1 }
             }
         }
         let count = rows * VimeTokenizer.size
         let scores = [Float](unsafeUninitializedCapacity: count) { out, written in
-            written = vime_forward(model, state, ids, parents, Int32(ids.count), Int32(rows),
+            written = vime_forward(model, session?.state, ids, parents, Int32(ids.count), Int32(rows),
                                    out.baseAddress, count) ? count : 0
         }
-        return !scores.isEmpty && !Task.isCancelled ? scores : nil
+        guard !scores.isEmpty, !Task.isCancelled else { return nil }
+        session?.count += ids.count
+        return scores
     }
 
     func score(context: String, spelling: String, syllables: Set<Substring>, candidates: [String],
                requireCompleteCandidates: Bool = false) -> [Float]? {
         guard candidates.count >= 2 else { return nil }
-        return cachedScore(context: String(context.suffix(128)), candidates: Array(candidates.prefix(Self.maxCandidates)),
+        return cachedScore(context: String(context.suffix(128)), spelling: spelling,
+                           candidates: Array(candidates.prefix(Self.maxCandidates)),
                            strict: requireCompleteCandidates)
     }
 
     /// Cache each independent comparison, not just the winner. On an edit
     /// before the caret the right-hand ranking and neutral prior stay valid.
     /// Never hold the cache lock during tokenization or a GPU call.
-    private func cachedScore(context: String, candidates: [String], strict: Bool = false) -> [Float]? {
+    private func cachedScore(context: String, spelling: String = "", candidates: [String], strict: Bool = false) -> [Float]? {
         guard !Task.isCancelled else { return nil }
-        let key = CacheKey(context: context, candidates: candidates, strict: strict)
+        let key = CacheKey(context: context, spelling: spelling, candidates: candidates, strict: strict)
         let cached = cacheState.withLock { $0.entries[key] }
         if Self.measuring.load(ordering: .relaxed) {
             Self.totals.withLock { if cached == nil { $0.misses += 1 } else { $0.hits += 1 } }
         }
         if let cached { return cached }
-        guard let logits = scoreRaw(context: context, candidates: candidates,
+        guard let logits = scoreRaw(context: context, spelling: spelling, candidates: candidates,
                                     requireCompleteCandidates: strict), !Task.isCancelled else { return nil }
         cacheState.withLock { state in
             guard state.entries.updateValue(logits, forKey: key) == nil else { return }
@@ -311,21 +332,81 @@ final class NeuralReranker: @unchecked Sendable {
         return logits
     }
 
-    /// Re-tokenize the join so a word starting before the caret can end inside a candidate.
-    /// Score the differing suffixes in one forward pass, sharing every common prefix.
-    func scoreRaw(context: String, candidates: [String], requireCompleteCandidates: Bool = false) -> [Float]? {
+    func rememberNextToken(_ values: [Float], after ids: [Int32]) {
+        guard !Task.isCancelled, values.count == VimeTokenizer.size else { return }
+        cacheState.withLock { $0.lastRow = (ids, values) }
+    }
+
+    private func scoreTree(_ ids: [Int32], parents: [Int32], rows: Int) -> [Float]? {
+        let root = ids.count - rows
+        let block = 256
+        // Bound the temporary logits for long sentences without splitting the shared token tree.
+        if rows > block, ids.count <= 2 * block, let session = Session() {
+            let tail = ids.count - block
+            guard var scores = forward(Array(ids.prefix(block)), parents: Array(parents.prefix(block)),
+                                       rows: block - root, in: session),
+                  let rest = forward(Array(ids.suffix(tail)), parents: Array(parents.suffix(tail)),
+                                     rows: tail, in: session) else { return nil }
+            scores += rest
+            return scores
+        }
+        // A long sentence tree can retain more candidate tokens than reusable context.
+        guard root >= max(32, rows), ids.count <= block else { return forward(ids, parents: parents, rows: rows) }
+        // A single-row miss needs the same causal kernel even after an intervening lookup.
+        let cached = rows > 1 ? cacheState.withLock { $0.prefix.take() } : nil
+        // The join can change the final tokens. Reuse only the common chain before the first requested row.
+        let shared = cached.map { zip($0.ids, ids.prefix(root)).prefix(while: ==).count } ?? 0
+        let prefix: (ids: [Int32], session: Session)
+        let skip: Int
+        if let cached, shared >= 32, cached.session.count + ids.count - shared <= block {
+            prefix = cached
+            skip = shared
+        } else {
+            guard let fresh = Session() else { return forward(ids, parents: parents, rows: rows) }
+            prefix = (Array(ids.prefix(root)), fresh)
+            skip = 0
+        }
+        let offset = Int32(prefix.session.count - skip)
+        let path = skip == 0 ? parents : parents.dropFirst(skip).map { $0 < skip ? $0 : $0 + offset }
+        let tokens = skip == 0 ? ids : Array(ids.dropFirst(skip))
+        guard let result = forward(tokens, parents: path, rows: rows, in: prefix.session) else { return nil }
+        cacheState.withLock { $0.prefix = prefix }
+        return result
+    }
+
+    /// Re-tokenize the join for plain text. With a reading, the prompt ends at the output marker.
+    func scoreRaw(context: String, spelling: String = "", candidates: [String], requireCompleteCandidates: Bool = false) -> [Float]? {
         guard !Task.isCancelled, (1...Self.maxCandidates).contains(candidates.count),
+              spelling.utf8.count <= 192,
               candidates.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 1024 }) else { return nil }
         let base = tokenizer.encodeContext(context)
-        let sequences = tokenizer.encodeCandidates(candidates.map { context + $0 })
+        let sequences = tokenizer.candidateSlices(spelling.isEmpty ? candidates.map { context + $0 } : candidates)
         guard sequences.count == candidates.count else { return nil }
-        var common = base.count
-        for row in sequences {
-            common = min(common, row.count)
-            for i in 0..<common where row[i] != base[i] { common = i; break }
+        var common = 0
+        var ids: [Int32]
+        if spelling.isEmpty {
+            common = base.count
+            for row in sequences {
+                common = min(common, row.count)
+                for i in 0..<common where row[row.startIndex + i] != base[i] { common = i; break }
+            }
+            ids = [2] + base[..<common].suffix(128)
+        } else {
+            // Use the same CTX / READ / OUT prompt as sentence decoding. The typed keys may be incomplete.
+            ids = [2, 4] + base.suffix(128) + [5] + tokenizer.encodeCandidate(spelling) + [6]
         }
-        let start = max(0, common - 128)
-        var ids: [Int32] = [2] + base[start..<common]
+        // Successive initials often ask for different single tokens from the same distribution.
+        if sequences.allSatisfy({ $0.count == common + 1 }) {
+            let values: [Float]
+            if let row = cacheState.withLock({ $0.lastRow }), row.ids == ids {
+                values = row.values
+            } else {
+                guard let row = scoreTree(ids, parents: (-1..<(ids.count - 1)).map(Int32.init), rows: 1) else { return nil }
+                rememberNextToken(row, after: ids)
+                values = row
+            }
+            return sequences.map { values[Int($0.last!)] }
+        }
         var parents = (-1..<(ids.count - 1)).map(Int32.init)
         let root = ids.count - 1
         var nodes = [Int: Int]()
@@ -351,7 +432,7 @@ final class NeuralReranker: @unchecked Sendable {
             }
             targets.append(indices)
         }
-        guard let values = forward(ids, parents: parents, rows: ids.count - root) else { return nil }
+        guard let values = scoreTree(ids, parents: parents, rows: ids.count - root) else { return nil }
         return targets.map { indices in indices.reduce(Float.zero) { $0 + values[$1] } }
     }
 }

@@ -1,12 +1,12 @@
 import AppKit
 import QuartzCore
 
-/// A fixed leading gutter keeps the marker out of the list of numbered slots.
+/// The logo and prediction label share the space before the numbered slots.
 final class CandidateEmblem: NSView {
     private static let sideInset: CGFloat = 8
     private static let matrixWidth: CGFloat = 22
     private static let dividerInset: CGFloat = 1
-    static let width = sideInset * 2 + matrixWidth + dividerInset
+    static var width: CGFloat { CandidateTheme.current == .graphite ? 0 : sideInset * 2 + matrixWidth + dividerInset }
     static let predictionWidth: CGFloat = 84
     private let dots = CAGradientLayer()
     private let inactive = NSBezierPath()
@@ -143,7 +143,7 @@ final class CandidateEmblem: NSView {
             let glow = NSShadow()
             glow.shadowOffset = .zero
             glow.shadowBlurRadius = 5
-            glow.shadowColor = color.withAlphaComponent(isDark ? 0.65 : 0.20)
+            glow.shadowColor = CandidateTheme.current == .graphite ? nil : color.withAlphaComponent(isDark ? 0.65 : 0.20)
             let text = "✦  下词预测" as NSString
             let attributes: [NSAttributedString.Key: Any] = [
                 .foregroundColor: color, .font: NSFont.systemFont(ofSize: 11, weight: .semibold), .shadow: glow
@@ -219,8 +219,9 @@ final class CandidateKeyLight {
         rail.shadowOpacity = dark ? 0.87 : 0
         rail.shadowRadius = theme == .ice || theme == .amber ? 3 : 2
         rail.opacity = contrast ? 1 : 0.88
+        rail.isHidden = theme == .graphite
         rail.superlayer?.mask = theme == .circuit ? bevel : nil
-        rail.mask = theme == .ice || theme == .amber ? nil : stencil
+        rail.mask = nil
         rail.name = "candidate-light-rail"
         rail.colors = [clear, tint, peak.cgColor, tint, clear]
         accents.strokeColor = tint
@@ -231,6 +232,7 @@ final class CandidateKeyLight {
         prism.opacity = dark ? 1 : 0.46
         prism.isHidden = contrast || (theme != .ice && theme != .aurora && theme != .spectrum)
         switch theme {
+        case .graphite: break
         case .ice:
             // A broad, slanted facet inside the glass, leaving just one lit lower edge.
             prism.colors = [clear, light.withAlphaComponent(0.10).cgColor, clear, secondary.withAlphaComponent(0.10).cgColor]
@@ -251,6 +253,7 @@ final class CandidateKeyLight {
                 dots.path = pattern
             }
         case .aurora, .circuit, .spectrum:
+            rail.mask = stencil
             rail.name = "candidate-\(theme.rawValue)"
             rail.colors = [secondary.cgColor, tint, peak.cgColor, secondary.cgColor, tint]
             prism.colors = [light.withAlphaComponent(0.15).cgColor, clear, secondary.withAlphaComponent(0.28).cgColor]
@@ -274,6 +277,7 @@ final class CandidateKeyLight {
             return
         }
         size = dimensions
+        guard !rail.isHidden else { return }
         let w = size.width, h = size.height
         func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: flipped ? h - y : y) }
         func trace(_ layer: CAShapeLayer, _ path: CGPath) {
@@ -296,6 +300,7 @@ final class CandidateKeyLight {
         }
         let path = CGMutablePath()
         switch theme {
+        case .graphite: return
         case .ice, .amber:
             let bottom = point(0, theme == .amber ? -2 : 0).y
             rail.position = CGPoint(x: 0, y: bottom - 0.5)
@@ -369,10 +374,11 @@ final class CandidateKeyLight {
             light.timingFunction = CandidateMotion.easeInOutSine
             layer.add(light, forKey: key)
         }
-        guard let center = rail.locations else { return }
+        guard !rail.isHidden, let center = rail.locations else { return }
         let leading: [NSNumber] = towardRight ? [0, 0.54, 0.78, 0.91, 1] : [0, 0.09, 0.22, 0.46, 1]
         pulse(rail, "locations", [rail.presentation()?.locations ?? center, leading, center], "rail-glow")
         switch theme {
+        case .graphite: break
         case .ice:
             if dark {
                 pulse(rail, "shadowRadius", [3, 5.5, 3], "ice-flare")

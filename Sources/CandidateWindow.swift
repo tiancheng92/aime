@@ -661,6 +661,7 @@ private final class DictationWaveformView: NSView {
                 case .aurora: mix = sin(.pi * position)
                 case .circuit: mix = i % 6 < 2 ? 1 : 0
                 case .spectrum: mix = position
+                case .graphite: mix = 0
                 }
                 bar.backgroundColor = (tint.blended(withFraction: mix, of: end) ?? tint).cgColor
             }
@@ -1393,8 +1394,10 @@ private final class CandidateButton: NSButton {
     // Share the key-face baseline so moving the selection never nudges the text.
     var candidateLabel: (NSAttributedString, CGRect) {
         let height = max(regularTitleHeight, selectedTitleHeight)
+        let centered = (bounds.height - height) / 2
         let offset: CGFloat = usesSharedSelectionPill ? (isFlipped ? -1 : 1) : 0
-        let rect = NSRect(x: 9 + shortcutInset, y: floor((bounds.height - height) / 2) + offset,
+        let y = CandidateTheme.current == .graphite ? centered : floor(centered) + offset
+        let rect = NSRect(x: 9 + shortcutInset, y: y,
                           width: max(0, bounds.width - 18 - shortcutInset), height: height)
         return (displayTitle, rect)
     }
@@ -1405,6 +1408,11 @@ private final class CandidateButton: NSButton {
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let ledge = isHighlighted ? 0.5 : depth
         let side = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+        if CandidateTheme.current == .graphite {
+            (tint ?? NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.19 : isHovered ? 0.13 : 0.08)).setFill()
+            side.fill()
+            return
+        }
         var face = rect
         face.size.height -= ledge
         if !isFlipped { face.origin.y += ledge }
@@ -1549,8 +1557,10 @@ private final class CandidateButton: NSButton {
 }
 
 final class CandidateGrid: NSView {
-    static let topInset: CGFloat = 6
-    static let bottomInset: CGFloat = 8
+    // The flat theme has no lower bevel to compensate for.
+    static var lift: CGFloat { CandidateTheme.current == .graphite ? 0 : 1 }
+    static var topInset: CGFloat { 7 - lift }
+    static var bottomInset: CGFloat { 7 + lift }
     static let horizontalInset: CGFloat = 7
     static let buttonHeight: CGFloat = 30
     static let rowSpacing: CGFloat = 6
@@ -1935,6 +1945,36 @@ final class CandidateWindow: NSPanel {
         if let detail = lastDetailText, lastDetailStyle == .aiSuggestion {
             setPreview(styledDetail(detail, style: .aiSuggestion, singleGlyph: false), style: .aiSuggestion)
         }
+        // A visible page can change themes without another keystroke.
+        let emblemWidth = emblem.prediction ? CandidateEmblem.predictionWidth : CandidateEmblem.width
+        guard isPresenting, !buttons.isEmpty, lastDetailStyle == .plain || lastDetailStyle == .aiSuggestion,
+              emblem.frame.width != emblemWidth || row.edgeInsets.top != CandidateGrid.topInset, let screen else { return }
+        finishGeometry()
+        caretMotion = nil
+        emblem.isHidden = emblemWidth == 0
+        emblem.frame.size.width = emblemWidth
+        let leading = CandidateGrid.horizontalInset + emblemWidth
+        let visible = visibleFrame(of: screen)
+        if isExpandedLayout {
+            grid.leadingInset = leading
+            layoutGrid(in: visible)
+        } else {
+            row.edgeInsets = NSEdgeInsets(top: CandidateGrid.topInset, left: leading,
+                                         bottom: CandidateGrid.bottomInset, right: row.edgeInsets.right)
+        }
+        let anchor = lastCaret ?? NSRect(x: frame.minX, y: frame.maxY + 4, width: 0, height: 0)
+        let target = Self.frame(for: stack.fittingSize, at: anchor, in: visible)
+        setFrame(target, display: false)
+        background.layoutSubtreeIfNeeded()
+        background.depth.layout(target.size, flipped: background.isFlipped)
+        if !isExpandedLayout { emblem.frame.origin.y = firstRowY }
+        if toggleGrid.superview != nil { toggleGrid.setFrameOrigin(NSPoint(x: target.width - 27, y: firstRowY)) }
+        if gridScroller.superview != nil { gridScroller.frame.origin.x = gridScrollerX }
+        updateSelectionPill(animated: false)
+    }
+
+    private var firstRowY: CGFloat {
+        background.isFlipped ? CandidateGrid.topInset : background.bounds.height - CandidateGrid.topInset - CandidateGrid.buttonHeight
     }
 
     // Warm the primary screen's Dock bounds too. Placement still follows the actual caret.
@@ -2774,8 +2814,10 @@ final class CandidateWindow: NSPanel {
             change.animate(gridMask, "bounds.size", from: initial.size, to: gridMask.bounds.size)
         }
         change.move(stack.layer, from: offset, to: end)
-        change.move(emblem.layer, from: CGPoint(x: from.minX, y: from.midY - bounds.midY),
-                    to: CGPoint(x: to.minX, y: to.midY - bounds.midY))
+        if !emblem.isHidden {
+            change.move(emblem.layer, from: CGPoint(x: from.minX, y: from.midY - bounds.midY),
+                        to: CGPoint(x: to.minX, y: to.midY - bounds.midY))
+        }
         if toggleGrid.superview != nil {
             let right = toggleGrid.frame.midX + 16
             change.move(toggleGrid.layer, from: CGPoint(x: from.maxX - right, y: start.y),
@@ -2877,10 +2919,10 @@ final class CandidateWindow: NSPanel {
         let visible = visibleFrame(of: screen)
         let wantedLevel = NSWindow.Level(rawValue: max(NSWindow.Level.popUpMenu.rawValue, clientLevel + 1))
         let expanded = expandedColumns != nil && !words.isEmpty && !detailStyle.isCard && detailStyle != .actionMenu
-        let showsEmblem = !words.isEmpty && (detailStyle == .plain || detailStyle == .aiSuggestion)
-        let showToggle = showsEmblem && onToggleGrid != nil && (expanded || detail == nil)
+        let isCandidateList = !words.isEmpty && (detailStyle == .plain || detailStyle == .aiSuggestion)
+        let showToggle = isCandidateList && onToggleGrid != nil && (expanded || detail == nil)
         self.onToggleGrid = showToggle ? onToggleGrid : nil
-        let emblemWidth: CGFloat = showsEmblem ? (prediction && !expanded ? CandidateEmblem.predictionWidth : CandidateEmblem.width) : 0
+        let emblemWidth: CGFloat = isCandidateList ? (prediction && !expanded ? CandidateEmblem.predictionWidth : CandidateEmblem.width) : 0
         let leadingInset = CandidateGrid.horizontalInset + emblemWidth
         let trailingInset = CandidateGrid.horizontalInset + (showToggle ? 21 : 0)
         let maxColumns = max(1, Int((visible.width - leadingInset - trailingInset - 18) / 54))
@@ -2890,7 +2932,7 @@ final class CandidateWindow: NSPanel {
         }
         // Action cards may have transient state (e.g. copy confirmation).
         // Reuse only ordinary candidates, predictions and live transcripts.
-        let next = correction == nil && (showsEmblem || detailStyle.isDictation)
+        let next = correction == nil && (isCandidateList || detailStyle.isDictation)
             ? Page(words: Array(words), labels: shortcuts, symbols: symbols, annotations: annotations,
                    columns: expanded ? columnCount : nil, prediction: prediction, toggle: showToggle,
                    hover: onHover != nil, visible: visible)
@@ -2989,8 +3031,8 @@ final class CandidateWindow: NSPanel {
 
         let hadLogo = !opening && !emblem.isHidden && !emblem.prediction
         emblem.prediction = prediction && !expanded
-        if !showsEmblem { emblem.stopSignal() }
-        emblem.isHidden = !showsEmblem
+        if emblemWidth == 0 && !emblem.isHidden { emblem.stopSignal() }
+        emblem.isHidden = emblemWidth == 0
         if showToggle {
             if toggleGrid.superview == nil || expanded != wasExpanded {
                 installGridToggle(expanded: expanded)
@@ -3243,7 +3285,7 @@ final class CandidateWindow: NSPanel {
         if !fullWidthConstraints.isEmpty { NSLayoutConstraint.activate(fullWidthConstraints) }
 
         let size: NSSize
-        if showsEmblem, detail == nil, correction == nil {
+        if isCandidateList, detail == nil, correction == nil {
             // Only the top and leading edges are pinned. Let AppKit lay out
             // the actual cells once, including width caps and pixel rounding.
             // Asking for fittingSize would solve a second layout on each key.
@@ -3285,7 +3327,7 @@ final class CandidateWindow: NSPanel {
         let cardWindow: NSRect? = {
             guard sameLine, !pinnedRight, frameTarget == nil, !reduceMotion else { return nil }
             var x = targetFrame.minX
-            if showsEmblem, let previousCaret,
+            if isCandidateList, let previousCaret,
                screen.frame.contains(NSPoint(x: previousCaret.minX, y: previousCaret.midY)),
                abs(previousCaret.minY - anchor.minY) < 1, abs(frame.minX - x) <= 96,
                frame.minX + targetFrame.width <= visible.maxX {
@@ -3438,8 +3480,8 @@ final class CandidateWindow: NSPanel {
         }
         // Accessories stay outside the stack so slot indices, hit testing and
         // the grid's scroll position remain independent of them.
-        if showsEmblem {
-            let y = background.isFlipped ? CandidateGrid.topInset : background.bounds.height - CandidateGrid.topInset - CandidateGrid.buttonHeight
+        if isCandidateList {
+            let y = firstRowY
             let centered = expanded || (wasExpanded && (transitionGrid || shouldAnimateCollapse) && !hasDetail && !prediction)
             emblem.autoresizingMask = centered ? [.minYMargin, .maxYMargin] : [.minYMargin]
             let marker = centered ? background.centeredEmblemFrame
@@ -3466,7 +3508,7 @@ final class CandidateWindow: NSPanel {
             let top = showToggle ? CandidateGrid.topInset + CandidateGrid.rowPitch : 10
             let height = gridScroll.bounds.height - top - 10
             let width = gridScroller.frame.width
-            gridScroller.frame = NSRect(x: gridScroll.frame.width - 16 - width / 2,
+            gridScroller.frame = NSRect(x: gridScrollerX,
                                         y: background.bounds.height - top - height, width: width, height: height)
             gridScroller.syncPosition()
         }
@@ -3493,6 +3535,8 @@ final class CandidateWindow: NSPanel {
             if constraints[1].constant != height { constraints[1].constant = height }
         }
     }
+
+    private var gridScrollerX: CGFloat { gridScroll.frame.width - 16 - gridScroller.frame.width / 2 }
 
     private func layoutGrid(in visible: NSRect) {
         let pitch = CandidateGrid.rowPitch
@@ -3767,6 +3811,8 @@ final class SettingsCandidatePreview: NSView {
 
     @objc private func previewTheme() {
         refreshAppearance()
+        invalidateIntrinsicContentSize()
+        needsLayout = true
         if window?.isVisible == true && !isHiddenOrHasHiddenAncestor {
             emblem.signal(entering: true)
             depth.illuminateSelection(towardRight: true)
@@ -3776,6 +3822,7 @@ final class SettingsCandidatePreview: NSView {
     @objc private func refreshAppearance() {
         depth.updateColors(appearance: effectiveAppearance, flipped: isFlipped)
         depth.motionChanged(reduceMotion: CandidateMotion.reduceMotion)
+        emblem.isHidden = CandidateEmblem.width == 0
         emblem.refreshColors()
         for button in buttons { button.restyle(fonts: fonts) }
     }
@@ -3806,11 +3853,13 @@ final class SettingsCandidatePreview: NSView {
         super.layout()
         guard count > 0, pitch > CandidateGrid.columnSpacing, bounds.height > 0 else { return }
         depth.layout(bounds.size, flipped: isFlipped)
-        emblem.frame = NSRect(x: 0, y: 7, width: CandidateEmblem.width, height: 30)
+        let centerY = bounds.midY + CandidateGrid.lift
+        emblem.frame = NSRect(x: 0, y: centerY - CandidateGrid.buttonHeight / 2,
+                              width: CandidateEmblem.width, height: CandidateGrid.buttonHeight)
         for (i, button) in buttons.prefix(count).enumerated() {
             let size = button.intrinsicContentSize
             let x = bounds.midX + CandidateEmblem.width / 2 + (CGFloat(i) + 0.5 - CGFloat(count) / 2) * pitch
-            button.frame = NSRect(x: round(x - size.width / 2), y: 7, width: size.width, height: size.height)
+            button.frame = NSRect(x: round(x - size.width / 2), y: centerY - size.height / 2, width: size.width, height: size.height)
         }
         select(selected, animated: false)
     }

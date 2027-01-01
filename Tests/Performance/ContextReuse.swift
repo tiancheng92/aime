@@ -44,6 +44,31 @@ enum ContextReuse {
     }
 
     static func verifyScratch(_ model: NeuralReranker) throws {
+        let prefix = String(repeating: "会议记录里还提到项目启动时间，请仔细检查。", count: 5)
+        let choices = ["发布记录", "发货地址", "发生故障"]
+        NeuralReranker.discardCachedScores()
+        guard let fresh = model.scoreRaw(context: prefix + "更新", candidates: choices) else { throw CocoaError(.fileReadCorruptFile) }
+        NeuralReranker.discardCachedScores()
+        NeuralReranker.measure(true)
+        precondition(model.scoreRaw(context: prefix, candidates: ["他", "她", "它"]) != nil)
+        precondition(model.scoreRaw(context: prefix, candidates: ["去", "我", "有"]) != nil)
+        precondition(NeuralReranker.measurements.calls == 1)
+        guard let reused = model.scoreRaw(context: prefix + "更新", candidates: choices) else { throw CocoaError(.fileReadCorruptFile) }
+        // MLX uses different attention kernels for a full prompt and an incremental branch.
+        precondition(NeuralReranker.measurements.reusedInputs == 1 && fresh.count == reused.count)
+        precondition(zip(fresh, reused).allSatisfy { abs($0 - $1) < 0.1 })
+        NeuralReranker.discardCachedScores()
+
+        // The second block starts inside a candidate. It must still see the first block's ancestors.
+        let long = "甲乙丙丁戊己庚辛壬癸".map { String(repeating: String($0), count: 32) }
+        NeuralReranker.measure(true)
+        guard let batch = model.scoreRaw(context: "", candidates: long) else { throw CocoaError(.fileReadCorruptFile) }
+        precondition(NeuralReranker.measurements.calls == 2 && NeuralReranker.measurements.reusedInputs == 1)
+        let separate = long.compactMap { model.scoreRaw(context: "", candidates: [$0])?.first }
+        precondition(batch.count == long.count && separate.count == long.count)
+        precondition(zip(batch, separate).allSatisfy { abs($0 - $1) < 0.1 })
+        NeuralReranker.measure(false)
+
         // Alternate candidate counts and shared prefix lengths.
         // Compare every logit with a fresh allocation, including during a purge.
         let cases: [(String, [String])] = [
@@ -64,7 +89,10 @@ enum ContextReuse {
         }
         NeuralReranker.releaseScratch()
         NeuralReranker.measure(true)
-        for index in [0, 1, 2, 0] { precondition(scores(index) == expected[index]) }
+        for index in [0, 1, 2, 0, 3, 2, 3] { precondition(scores(index) == expected[index]) }
+        // Evict just the last distribution. The long prefix still exists for branched queries.
+        precondition(model.scoreRaw(context: "", candidates: ["他", "她"]) != nil)
+        precondition(scores(3) == expected[3])
         NeuralReranker.releaseScratch()
         precondition(scores(0) == expected[0])
         NeuralReranker.measure(false)

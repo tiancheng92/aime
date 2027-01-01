@@ -61,23 +61,27 @@ final class TerminalCompletionTabs: NSView {
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         let skin = CandidateTheme.current.skin
+        let flat = CandidateTheme.current == .graphite
         let tint = dark ? skin.light : skin.actionTint
+        let colors = (dark ? skin.darkFace : skin.lightFace).map { CandidateSkin.color($0).cgColor }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         track.cornerRadius = min(14, skin.radius + 2)
-        track.colors = (dark ? [0x010102, 0x0a0a0c, 0x202023, 0x28282b]
+        track.colors = flat ? nil : (dark ? [0x010102, 0x0a0a0c, 0x202023, 0x28282b]
                              : [0xbfc3c8, 0xd8dce0, 0xe9ebee, 0xf3f4f6]).map { CandidateSkin.color($0).cgColor }
         track.borderWidth = contrast ? 1 : 0.5
-        track.borderColor = (contrast && dark ? NSColor.white : .black).withAlphaComponent(contrast ? 0.7 : 0.22).cgColor
-        track.shadowOpacity = dark ? 0.18 : 0.95
+        let border = flat ? tint : (contrast && dark ? NSColor.white : .black)
+        track.borderColor = border.withAlphaComponent(contrast ? 0.7 : 0.22).cgColor
+        track.shadowOpacity = flat ? 0 : (dark ? 0.18 : 0.95)
         selection.cornerRadius = min(12.5, skin.radius)
-        selection.colors = [tint.withAlphaComponent(0.42).cgColor, tint.withAlphaComponent(0.76).cgColor]
+        selection.colors = flat ? nil : [tint.withAlphaComponent(0.42).cgColor, tint.withAlphaComponent(0.76).cgColor]
+        selection.backgroundColor = flat ? colors.first : nil
         selection.shadowColor = (dark ? NSColor.black : skin.actionTint).cgColor
-        selection.shadowOpacity = dark ? 0.82 : 0.25
+        selection.shadowOpacity = flat ? 0 : (dark ? 0.82 : 0.25)
         face.cornerRadius = selection.cornerRadius - 0.5
-        face.colors = (dark ? skin.darkFace : skin.lightFace).map { CandidateSkin.color($0).cgColor }
+        face.colors = flat ? nil : colors
         face.borderColor = tint.withAlphaComponent(contrast ? 1 : 0.42).cgColor
-        face.borderWidth = contrast ? 1 : 0.5
+        face.borderWidth = contrast ? 1 : (flat ? 0 : 0.5)
         CATransaction.commit()
         if CandidateMotion.reduceMotion { selection.removeAnimation(forKey: "tab-slide") }
         updateCaptions()

@@ -7,7 +7,7 @@ extension Notification.Name {
 }
 
 enum CandidateTheme: String, CaseIterable {
-    case ice, amber, aurora, circuit, spectrum
+    case ice, amber, aurora, circuit, spectrum, graphite
 
     var title: String {
         switch self {
@@ -16,6 +16,7 @@ enum CandidateTheme: String, CaseIterable {
         case .aurora: return "极光流纱"
         case .circuit: return "量子电路"
         case .spectrum: return "霓虹频谱"
+        case .graphite: return "素纸淡墨"
         }
     }
 

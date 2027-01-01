@@ -1,4 +1,3 @@
-import CVime
 import Foundation
 import Synchronization
 import CAimeCore
@@ -136,26 +135,6 @@ final class VimeDecoder: @unchecked Sendable {
         self.marks = marks
     }
 
-    /// One request, one attention tree. Each step returns only the distributions needed by its caller.
-    private final class Session {
-        let model: NeuralReranker
-        let state: OpaquePointer
-        var count = 0
-        init?(_ model: NeuralReranker) {
-            guard let state = vime_state_create() else { return nil }
-            self.state = state
-            self.model = model
-        }
-        deinit { vime_state_free(state) }
-
-        func run(_ ids: [Int32], parents: [Int32]? = nil, rows: Int = 1) -> [Float]? {
-            let path = parents ?? ((count - 1)..<(count + ids.count - 1)).map(Int32.init)
-            guard let scores = model.forward(ids, parents: path, rows: rows, state: state) else { return nil }
-            count += ids.count
-            return scores
-        }
-    }
-
     private struct Path {
         var ids = [Int32]()
         var score: Float = 0
@@ -203,11 +182,36 @@ final class VimeDecoder: @unchecked Sendable {
             boundaries[offset] = i + 1
         }
         var moves = [[(end: Int, tokens: [Int])]](repeating: [], count: size + 1)
+        var full = [[Int]](repeating: [], count: size + 1)
+        // With no surrounding text, keep standalone readings such as yishen distinct from yisheng.
+        let shortStandalone = context.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && size < 10
+        let allowCompletion = chunks.count == 1 && size >= 5 && !shortStandalone
         for start in bytes.indices.reversed() {
             if explicit && boundaries[start] == nil { continue }
             for end in (start + 1)...min(size, start + longest) where end == size || !moves[end].isEmpty {
                 let code = String(decoding: bytes[start..<end], as: UTF8.self)
-                guard var ids = index.moves[code] else { continue }
+                let exact = index.moves[code]
+                var ids = exact ?? []
+                // A final syllable can be between its initial and its full spelling, e.g. gongne.
+                if allowCompletion, end == size, code.utf8.count >= 2 {
+                    for n in 2...min(5, code.utf8.count) {
+                        let tail = code.suffix(n)
+                        guard let options = index.moves[String(code.dropLast(n - 1))] else { continue }
+                        for id in options {
+                            guard let last = texts[id].last,
+                                  !ids.contains(id), let readings = index.readings[String(last)],
+                                  readings.contains(where: {
+                                      $0.count > n && $0.hasPrefix(tail) &&
+                                      index.moves[String(code.dropLast(n)) + $0]?.contains(id) == true
+                                  }) else { continue }
+                            ids.append(id)
+                        }
+                    }
+                }
+                guard !ids.isEmpty else { continue }
+                if chunks.count == 1, exact != nil, end == size || !full[end].isEmpty, syllables.contains(code[...]) {
+                    full[start].append(end)
+                }
                 if explicit {
                     guard let a = boundaries[start], let b = boundaries[end] else { continue }
                     let units = chunks[a..<b].map(String.init)
@@ -223,12 +227,18 @@ final class VimeDecoder: @unchecked Sendable {
                 if !ids.isEmpty { moves[start].append((end, ids)) }
             }
         }
-        guard !moves[0].isEmpty, let session = Session(model) else { return nil }
+        // Keep every boundary on a complete reading, including ambiguous splits such as xi/an and xian.
+        if !full[0].isEmpty {
+            var reachable = Set([0])
+            for i in bytes.indices where reachable.contains(i) { reachable.formUnion(full[i]) }
+            for i in reachable where i < size { moves[i].removeAll { !reachable.contains($0.end) } }
+        }
+        guard !moves[0].isEmpty, let session = NeuralReranker.Session() else { return nil }
         let reading = model.tokenizer.encodeCandidate(keys)
         let tail = String(context.suffix(128))
         let ctx = model.tokenizer.encodeContext(tail).suffix(min(128, 508 - size - reading.count))
         let prompt: [Int32] = [2, 4] + ctx + [5] + reading + [6]
-        guard let initial = session.run(prompt) else { return nil }
+        guard let initial = model.forward(prompt, in: session) else { return nil }
         var buckets = [[Path]](repeating: [], count: size + 1)
         buckets[0] = [Path(parent: Int32(prompt.count - 1))]
         var finished = [String: Float]()
@@ -246,8 +256,8 @@ final class VimeDecoder: @unchecked Sendable {
                 values = initial
             } else {
                 let first = session.count
-                guard let scores = session.run(paths.compactMap { $0.ids.last }, parents: paths.map(\.parent),
-                                               rows: paths.count) else { return nil }
+                guard let scores = model.forward(paths.compactMap { $0.ids.last }, parents: paths.map(\.parent),
+                                                 rows: paths.count, in: session) else { return nil }
                 values = scores
                 for i in paths.indices { paths[i].parent = Int32(first + i) }
             }
@@ -264,11 +274,14 @@ final class VimeDecoder: @unchecked Sendable {
                 }
             }
         }
+        // Drop the decoder's attention buffers before scoring the final candidates.
+        _ = consume session
         let candidates = finished.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }.prefix(10)
         guard !Task.isCancelled, let first = candidates.first else { return nil }
         guard candidates.count > 1, let prior = model.scoreRaw(context: tail, candidates: candidates.map(\.key))
             else { return Task.isCancelled ? nil : first.key }
-        let combined = zip(candidates, prior).map { (text: $0.key, score: $0.value + 1.6 * $1) }
+        let weight: Float = shortStandalone ? 1 : 1.6
+        let combined = zip(candidates, prior).map { (text: $0.key, score: $0.value + weight * $1) }
         return combined.max(by: { $0.score < $1.score })?.text
     }
 
@@ -310,7 +323,7 @@ final class VimeDecoder: @unchecked Sendable {
     }
 
     /// Compare continuing at the caret with finishing a token that started before it.
-    private func predictionStart(_ ids: [Int32], in session: Session) -> (scores: [Float], partial: [Path])? {
+    private func predictionStart(_ ids: [Int32], in session: NeuralReranker.Session) -> (scores: [Float], partial: [Path])? {
         var overlaps = [(length: Int, tokens: [Int])]()
         var suffix = ""
         for id in ids.dropFirst().reversed() {
@@ -321,8 +334,7 @@ final class VimeDecoder: @unchecked Sendable {
             overlaps.append((suffix.count, byPrefix[suffix] ?? []))
         }
         while overlaps.last?.tokens.isEmpty == true { overlaps.removeLast() }
-        guard let scores = session.run(ids, rows: overlaps.count + 1) else { return nil }
-        if overlaps.isEmpty { return (scores, []) }
+        guard let scores = model.forward(ids, rows: overlaps.count + 1, in: session) else { return nil }
         var partial = [Path](), replaced: Float = 0
         for (i, overlap) in overlaps.enumerated() {
             let offset = (overlaps.count - i - 1) * VimeTokenizer.size
@@ -334,14 +346,16 @@ final class VimeDecoder: @unchecked Sendable {
                                     parent: Int32(position - 1), overlap: overlap.length))
             }
         }
-        return (Array(scores.suffix(VimeTokenizer.size)), partial)
+        let next = overlaps.isEmpty ? scores : Array(scores.suffix(VimeTokenizer.size))
+        model.rememberNextToken(next, after: ids)
+        return (next, partial)
     }
 
     /// Keep short bridges that predict the first token on the right, then score the full join.
     func insertion(after context: String, before following: String, personal: [String]) -> String? {
         let tail = String(following.prefix(8))
         guard !Task.isCancelled, let next = model.tokenizer.encodeContext(tail).first,
-              let session = Session(model) else { return nil }
+              let session = NeuralReranker.Session() else { return nil }
         let ids: [Int32] = [2] + model.tokenizer.encodeContext(context).suffix(128)
         guard let (scores, partial) = predictionStart(ids, in: session) else { return nil }
         var choices = han[6]
@@ -354,8 +368,8 @@ final class VimeDecoder: @unchecked Sendable {
         var candidates = [String: Float]()
         for depth in 1...2 {
             let start = session.count
-            guard !paths.isEmpty, let rows = session.run(paths.compactMap { $0.ids.last },
-                                                        parents: paths.map(\.parent), rows: paths.count) else { break }
+            guard !paths.isEmpty, let rows = model.forward(paths.compactMap { $0.ids.last },
+                                                          parents: paths.map(\.parent), rows: paths.count, in: session) else { break }
             var longer = [Path]()
             for (i, path) in paths.enumerated() {
                 guard !Task.isCancelled else { return nil }
@@ -387,9 +401,9 @@ final class VimeDecoder: @unchecked Sendable {
     /// Generate at most one sentence. Never offer a truncated, repetitive or low-confidence tail.
     func completion(after context: String) -> String? {
         guard !Task.isCancelled, context.suffix(16).filter({ $0.isLetter }).count >= 3,
-              let session = Session(model) else { return nil }
+              let session = NeuralReranker.Session() else { return nil }
         let prefix: [Int32] = [2] + model.tokenizer.encodeContext(String(context.suffix(512))).suffix(384)
-        guard var scores = session.run(prefix) else { return nil }
+        guard var scores = model.forward(prefix, in: session) else { return nil }
         var result = "", total: Float = 0, count = 0
         for _ in 0..<20 {
             guard !Task.isCancelled, let token = scores.indices.max(by: { scores[$0] < scores[$1] }) else { return nil }
@@ -409,7 +423,7 @@ final class VimeDecoder: @unchecked Sendable {
             result += piece
             total += scores[token]
             count += 1
-            guard let next = session.run([Int32(token)]) else { return nil }
+            guard let next = model.forward([Int32(token)], in: session) else { return nil }
             scores = next
         }
         return nil
@@ -420,7 +434,7 @@ final class VimeDecoder: @unchecked Sendable {
     }
 
     func scoredPredictions(context: String, limit: Int, marks language: MarkLanguage? = nil) -> [(text: String, score: Float)] {
-        guard !Task.isCancelled, limit > 0, let session = Session(model) else { return [] }
+        guard !Task.isCancelled, limit > 0, let session = NeuralReranker.Session() else { return [] }
         let ids: [Int32] = [2] + model.tokenizer.encodeContext(String(context.suffix(512))).suffix(115)
         guard let (root, partial) = predictionStart(ids, in: session) else { return [] }
         var candidates = [String: Float]()
@@ -454,8 +468,8 @@ final class VimeDecoder: @unchecked Sendable {
             // Extending a path only adds nonpositive log probabilities. Keep ties for the text sort.
             if candidates.count >= limit, candidates.values.filter({ $0 > best.score }).count >= limit { break }
             let first = session.count
-            guard let values = session.run(next.compactMap { $0.ids.last }, parents: next.map(\.parent),
-                                           rows: next.count) else { return [] }
+            guard let values = model.forward(next.compactMap { $0.ids.last }, parents: next.map(\.parent),
+                                             rows: next.count, in: session) else { return [] }
             scores = values.map(Float16.init)
             for i in next.indices { next[i].parent = Int32(first + i) }
             paths = next

@@ -1491,6 +1491,14 @@ struct PinyinEngineCheck {
 
     private static func checkNeuralReranker(resources: URL, syllables: Set<Substring>) {
         guard let reranker = NeuralReranker.shared(resources: resources) else { fatalError("VimeML 模型加载失败") }
+        // The same text competes under different readings and with no spelling evidence.
+        let pair = ["输入方法", "输入法"]
+        func scores(_ keys: String) -> [Float] {
+            reranker.score(context: "", spelling: keys, syllables: syllables, candidates: pair) ?? []
+        }
+        let plain = scores(""), long = scores("shurufangfa"), short = scores("shurufa")
+        precondition(long.count == 2 && short.count == 2 && long[0] > long[1] && short[1] > short[0])
+        precondition(plain.count == 2 && plain != short && scores("") == plain && scores("shurufangfa") == long)
         // Check the preferred homophone before applying Rime's rank prior.
         for (context, spelling, candidates) in [
             ("今天天气很好，我们去公园", "sanbu", ["散步", "散布", "三部"]),
@@ -1577,6 +1585,11 @@ struct PinyinEngineCheck {
         }
         precondition(engine.candidates(for: personal, limit: 9, context: "明天继续推进").first == "星桥计划",
                      "神经重排不应覆盖个人词优先")
+        // 大 is normally beyond the Chinese slots left after inserting English completions.
+        let short = engine.menu(for: "d", context: "这是一栋").words
+        precondition(short.first == "大" && short.contains { $0.count > 1 && $0.first?.isASCII == true })
+        let expanded = engine.menu(for: "d", context: "这是一栋", expanding: true).words
+        precondition(expanded.prefix(short.count).elementsEqual(short) && engine.select(0) == "")
         // Fuzzy groups (natural rank off) list most candidates from the fuzzy session; exact readings still rerank.
         try store.setFuzzy("s/sh", enabled: true)
         try store.setFuzzy("an/ang", enabled: true)
@@ -2054,7 +2067,9 @@ struct PinyinEngineCheck {
                          "jintianzaijiabangong", "woxiangdinggoudanyijingjieshule",
                          "womenzailiaotian", "shenqingdanyijingtaiwanle", "zhezhouzuijinrenbuduo",
                          "zhegebanbenhaohaishishangyigebanbenhao", "jiujingshidiyigebanbenhao",
-                         "zuotianzhongwutongshizaiqueren", "jintianzaibuxing"]
+                         "zuotianzhongwutongshizaiqueren", "jintianzaibuxing", "jieshouddu",
+                         "qingzaijiadengwo", "qingzaishurukuangzhongshuru", "xianzaishuruyici",
+                         "wotongshizaichuliliangjianshi", "taqingwobamensuoshang", "womenhaiyouyiba"]
         func primary(_ input: String) -> [String?] {
             [engine.candidates(for: input, limit: 18).first, engine.remainder(after: 0)]
         }
@@ -2089,6 +2104,9 @@ struct PinyinEngineCheck {
                          "前后文消歧错误：\(left)[\(input)]\(right) → \(page.words)")
         }
         for (input, result) in [("nihaao", "你好"), ("zhognguo", "中国"), ("shuruffa", "输入法"),
+                                ("zhonggguo", "中国"), ("mingtiaan", "明天"), ("shujukku", "数据库"),
+                                ("jiqixueexi", "机器学习"), ("zhegeefangxiang", "这个方向"),
+                                ("mimgtianzaiquma", "明天再去吗"),
                                 ("hnazi", "汉字"), ("gongnenng", "功能"), ("zhaghao", "账号"), ("jintisn", "今天"),
                                 ("qiehuanshurfua", "切换输入法"),
                                 (mistyped, "明天几点出发"), ("mingtianjidiacnhufa", "明天几点出发"),
@@ -2104,6 +2122,8 @@ struct PinyinEngineCheck {
                                 (joint + "le", "请重启生产环境的服务器了"),
                                 ("dengwodaolezaidiancai", "等我到了再点菜"),
                                 ("woyizhizaihuifu", "我一直在回复"),
+                                ("qingzaishuruyici", "请再输入一次"), ("qingshaohouzaichongshi", "请稍后再重试"),
+                                ("wotongshiyijingdaole", "我同事已经到了"), ("womenyiqiquchifanba", "我们一起去吃饭吧"),
                                 ("taifengjijiangdenglu", "台风即将登陆"),
                                 ("tianqiyubaoshuojintianyouyu", "天气预报说今天有雨"),
                                 ("nidaoditiezhandeshihoujidegeiwofagexiaoxi", "你到地铁站的时候记得给我发个消息"),

@@ -60,6 +60,9 @@ struct CandidateSkin {
         0xff89dd, 0x93146b, ink: (0xffeffe, 0x340e42), action: 0x9b227a, secondary: 0x688bff, print: 0x4146bb, paper: 0xf7e9fb,
         radius: 8.5, dark: [0x573357, 0x3e214c, 0x301b40, 0x211b43, 0x372762],
         light: [0xffedfc, 0xf9d6fa, 0xeec8ff, 0xd5cafa, 0xdbdeff])
+    fileprivate static let graphite = CandidateSkin(
+        0xd9dce0, 0x41464d, ink: (0xffffff, 0x17191c), action: 0x474c52, secondary: 0xabb0b6, print: 0x63686e, paper: 0xfaf9f6,
+        radius: 7, dark: [0x46494e], light: [0xe0e2e5])
 }
 
 extension CandidateTheme {
@@ -70,6 +73,7 @@ extension CandidateTheme {
         case .aurora: return .aurora
         case .circuit: return .circuit
         case .spectrum: return .spectrum
+        case .graphite: return .graphite
         }
     }
 

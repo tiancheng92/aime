@@ -45,7 +45,6 @@ final class AppInputModeSession {
         })
         ShortcutSettings.shared.onBindingsChanged = { [weak session] in
             session?.updateModeHotKey()
-            InputControllerCore.refreshCompletionKeys()
         }
         session.managesGestures = true
         session.observeInputSource()
@@ -61,6 +60,7 @@ final class AppInputModeSession {
     private var ruleObserver: NSObjectProtocol?
     private var focusObserver: NSObjectProtocol?
     private var sourceObserver: NSObjectProtocol?
+    private var candidateObserver: NSObjectProtocol?
     private var sourceSelected = true
     private var modeHotKey: ModeSwitchHotKey?
     private(set) static var gestureRegistrationError: String?
@@ -181,6 +181,8 @@ final class AppInputModeSession {
         let foreground = sourceSelected && !ownWindow ? front?.processIdentifier : nil
         modeHotKey?.update(pid: foreground, binding: ShortcutSettings.shared.modeToggleKey)
         guard managesGestures else { return }
+        // IMK can keep the same client attached across input source and foreground changes.
+        InputControllerCore.refreshCompletionKeys()
         let settings = ShortcutSettings.shared
         if gesturePID != foreground || gestureBindings != settings.gestureSlots {
             globeMonitor.update(enabled: false)
@@ -236,12 +238,18 @@ final class AppInputModeSession {
         sourceObserver = DistributedNotificationCenter.default().addObserver(forName: name, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { changed() }
         }
+        candidateObserver = DistributedNotificationCenter.default().addObserver(
+            forName: .pinyinCandidateSettingsChanged, object: store?.databaseURL.path, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { InputControllerCore.refreshCompletionKeys() }
+        }
         changed()
     }
 
     isolated deinit {
         if let ruleObserver { DistributedNotificationCenter.default().removeObserver(ruleObserver) }
         if let sourceObserver { DistributedNotificationCenter.default().removeObserver(sourceObserver) }
+        if let candidateObserver { DistributedNotificationCenter.default().removeObserver(candidateObserver) }
         if let focusObserver { NSWorkspace.shared.notificationCenter.removeObserver(focusObserver) }
     }
 
@@ -435,57 +443,102 @@ private final class InputControllerCore {
     private var target: CompositionTarget?
     private var targetHost: AppInputHost?
     private var globe = GlobeKeyState()
-    private var completionTap: CFMachPort?
+    private var tabTap: CFMachPort?
+    private var shiftTap: CFMachPort?
+    private var completionPID: pid_t = 0
+    private var lastShiftEvent: CGEventTimestamp = 0
 
-    isolated deinit {
-        if let completionTap { CFMachPortInvalidate(completionTap) }
-    }
+    isolated deinit { stopWatchingCompletionKeys() }
 
     static func refreshCompletionKeys() { active?.watchCompletionKeys() }
 
     // Some editors handle Shift or navigate their focus chain before IMK sees the key.
     private func watchCompletionKeys() {
-        stopWatchingCompletionKeys()
-        guard AXIsProcessTrusted(), composition.usesCompletionKeys || composition.usesShiftGesture,
-              let front = NSWorkspace.shared.frontmostApplication, front.bundleIdentifier == targetHost?.bundleID else { return }
-        var events: NSEvent.EventTypeMask = .keyDown
-        if composition.usesShiftGesture {
-            events.formUnion([.flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown])
+        guard Self.active === self, target != nil, AppInputModeSession.isInputSourceSelected(), AXIsProcessTrusted(),
+              let front = NSWorkspace.shared.frontmostApplication, front.bundleIdentifier == targetHost?.bundleID else {
+            stopWatchingCompletionKeys()
+            return
         }
-        guard let tap = CGEvent.tapCreateForPid(pid: front.processIdentifier, place: .headInsertEventTap,
-                  options: .defaultTap, eventsOfInterest: CGEventMask(events.rawValue),
-                  callback: { _, type, event, context in
-            guard let context else { return Unmanaged.passUnretained(event) }
-            let shifted = event.flags.contains(.maskShift)
-            let handled = MainActor.assumeIsolated {
-                let controller = Unmanaged<InputControllerCore>.fromOpaque(context).takeUnretainedValue()
-                guard InputControllerCore.active === controller, let target = controller.target else { return false }
-                if type != .flagsChanged { controller.composition.cancelShift() }
-                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                    if let tap = controller.completionTap { CGEvent.tapEnable(tap: tap, enable: true) }
-                    return false
-                }
-                guard type == .flagsChanged || (type == .keyDown && InlinePredictionPanel.isTab(event, shifted: shifted)) else { return false }
-                guard !IsSecureEventInputEnabled(), AppInputModeSession.isInputSourceSelected(),
-                      controller.targetHost?.bundleID == NSWorkspace.shared.frontmostApplication?.bundleIdentifier else {
-                    controller.composition.cancelShift()
-                    return false
-                }
-                if type == .flagsChanged {
-                    if let native = NSEvent(cgEvent: event) { controller.composition.observeShift(native, in: target) }
-                    return false
-                }
-                return controller.composition.handleCompletionTab(shifted: shifted, in: target)
-            }
-            return handled ? nil : Unmanaged.passUnretained(event)
-        }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return }
-        completionTap = tap
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+        let shortcuts = ShortcutSettings.shared
+        let wantsTab = composition.usesCompletionKeys && (shortcuts.usesCompletionBacktab ||
+            shortcuts.key(for: .acceptSuggestion)?.chord == ShortcutAction.acceptSuggestion.standard.chord)
+        guard completionPID != front.processIdentifier || (tabTap != nil) != wantsTab ||
+              (shiftTap != nil) != composition.usesShiftGesture else { return }
+        stopWatchingCompletionKeys()
+        guard wantsTab || composition.usesShiftGesture else { return }
+        completionPID = front.processIdentifier
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        // Active PID taps can deliver two copies to hosts with an NSEvent global monitor.
+        if wantsTab {
+            tabTap = CGEvent.tapCreate(tap: .cgAnnotatedSessionEventTap, place: .headInsertEventTap,
+                options: .defaultTap, eventsOfInterest: NSEvent.EventTypeMask.keyDown.rawValue,
+                callback: { _, type, event, context in
+                    guard let context else { return Unmanaged.passUnretained(event) }
+                    let handled = MainActor.assumeIsolated {
+                        let controller = Unmanaged<InputControllerCore>.fromOpaque(context).takeUnretainedValue()
+                        guard controller.watches(type, event), type == .keyDown, !IsSecureEventInputEnabled(),
+                              let target = controller.target else { return false }
+                        let shifted = event.flags.contains(.maskShift)
+                        guard InlinePredictionPanel.isTab(event, shifted: shifted),
+                              controller.hasKeyboardFocus,
+                              controller.composition.handleCompletionTab(shifted: shifted, in: target) else { return false }
+                        // Consumed Tab never reaches the passive monitor.
+                        controller.observeShiftEvent(type, event)
+                        return true
+                    }
+                    return handled ? nil : Unmanaged.passUnretained(event)
+                }, userInfo: context)
+        }
+        if composition.usesShiftGesture {
+            let events: NSEvent.EventTypeMask = [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+            shiftTap = CGEvent.tapCreateForPid(pid: completionPID, place: .headInsertEventTap,
+                options: .listenOnly, eventsOfInterest: events.rawValue, callback: { _, type, event, context in
+                    if let context {
+                        MainActor.assumeIsolated {
+                            let controller = Unmanaged<InputControllerCore>.fromOpaque(context).takeUnretainedValue()
+                            if controller.watches(type, event) { controller.observeShiftEvent(type, event) }
+                        }
+                    }
+                    return Unmanaged.passUnretained(event)
+                }, userInfo: context)
+        }
+        for case let tap? in [tabTap, shiftTap] {
+            CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+        }
+    }
+
+    private func watches(_ type: CGEventType, _ event: CGEvent) -> Bool {
+        guard Self.active === self, completionPID > 0 else { return false }
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            composition.cancelShift()
+            if let tabTap { CGEvent.tapEnable(tap: tabTap, enable: true) }
+            if let shiftTap { CGEvent.tapEnable(tap: shiftTap, enable: true) }
+            return false
+        }
+        return event.getIntegerValueField(.eventTargetUnixProcessID) == Int64(completionPID)
+    }
+
+    private var hasKeyboardFocus: Bool {
+        completionPID == NSWorkspace.shared.frontmostApplication?.processIdentifier && AppInputModeSession.isInputSourceSelected()
+    }
+
+    private func observeShiftEvent(_ type: CGEventType, _ event: CGEvent) {
+        // Ignore delayed copies only in the gesture recognizer. Always pass the original events through.
+        guard shiftTap != nil, event.timestamp == 0 || event.timestamp > lastShiftEvent else { return }
+        if event.timestamp != 0 { lastShiftEvent = event.timestamp }
+        guard type == .flagsChanged, let target, !IsSecureEventInputEnabled(), hasKeyboardFocus,
+              let native = NSEvent(cgEvent: event) else {
+            composition.cancelShift()
+            return
+        }
+        composition.observeShift(native, in: target)
     }
 
     private func stopWatchingCompletionKeys() {
-        if let completionTap { CFMachPortInvalidate(completionTap) }
-        completionTap = nil
+        completionPID = 0
+        lastShiftEvent = 0
+        if let tap = tabTap { CFMachPortInvalidate(tap); tabTap = nil }
+        if let tap = shiftTap { CFMachPortInvalidate(tap); shiftTap = nil }
     }
 
     var usesModifierGesture: Bool { composition.usesGlobeGesture || composition.usesShiftGesture }
@@ -629,7 +682,7 @@ private final class InputControllerCore {
             Self.lastInputAt = ProcessInfo.processInfo.systemUptime
             InputCacheMaintenance.shared.noteActivity()
         }
-        let observedByTap = completionTap != nil
+        let observedByTap = shiftTap != nil
         let reads = attach(host, refresh: false, probeGrid: event.type == .keyDown)
         let client = CompositionTarget.system(host)
         if !observedByTap, event.type == .flagsChanged { composition.observeShift(event, in: client) }

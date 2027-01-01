@@ -126,6 +126,16 @@ final class ThemeSwatch: NSButton {
             NSPoint(x: rect.minX + x * w, y: rect.minY + y * h)
         }
         switch theme {
+        case .graphite:
+            guard !wide else { return }
+            let key = NSRect(x: rect.midX - w * 0.19, y: rect.midY - 8, width: w * 0.38, height: 16)
+            tint.withAlphaComponent(0.18).setFill()
+            NSBezierPath(roundedRect: key, xRadius: 4, yRadius: 4).fill()
+            for x in [0.14, 0.5, 0.86] {
+                let dash = NSRect(x: rect.minX + w * (x - 0.1), y: rect.midY - 1, width: w * 0.2, height: 2)
+                tint.withAlphaComponent(x == 0.5 ? 1 : 0.5).setFill()
+                NSBezierPath(roundedRect: dash, xRadius: 1, yRadius: 1).fill()
+            }
         case .ice:
             for i in -2...2 {
                 let beam = NSBezierPath()

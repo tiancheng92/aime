@@ -121,6 +121,7 @@ final class TerminalCompletionPanel: NSPanel {
         contentView = background
         background.depth.configure(enabled: true, reduceMotion: CandidateMotion.reduceMotion, thickRim: true)
         background.addSubview(emblem)
+        emblem.isHidden = CandidateEmblem.width == 0
         grid.leadingInset = CandidateEmblem.width + CandidateGrid.horizontalInset
         grid.wantsLayer = true
         grid.clipsToBounds = true
@@ -166,6 +167,18 @@ final class TerminalCompletionPanel: NSPanel {
         let reduced = CandidateMotion.reduceMotion
         background.depth.motionChanged(reduceMotion: reduced)
         emblem.refreshColors()
+        let leading = CandidateEmblem.width + CandidateGrid.horizontalInset
+        if grid.leadingInset != leading {
+            emblem.isHidden = CandidateEmblem.width == 0
+            emblem.frame.size.width = CandidateEmblem.width
+            grid.leadingInset = leading
+            grid.needsDisplay = true
+            tabs.frame.origin.x = leading
+            if let first = rows.first?.content {
+                let target = arrangeRows(rows.compactMap { $0.content?.item }, paths: first.paths)
+                background.updateSelectionPill(at: target, expanded: true, animated: false)
+            }
+        }
         if reduced {
             if isDismissing { dismiss(); return }
             background.setShadow(true)
@@ -284,17 +297,17 @@ final class TerminalCompletionPanel: NSPanel {
     }
 
     // Highlight just the name and align the descriptions in a separate column.
-    private func arrangeRows(_ page: [TerminalCompletionRules.Item], layout: Layout, paths: Bool) -> NSRect? {
+    private func arrangeRows(_ page: [TerminalCompletionRules.Item], paths: Bool) -> NSRect? {
         let left = grid.leadingInset
-        let right = layout.frame.width - CandidateGrid.horizontalInset
+        let right = grid.frame.width - CandidateGrid.horizontalInset
         let shortDetails = paths || page.allSatisfy { $0.detail.dropFirst(4).isEmpty }
         let split = shortDetails ? right - 70 : left + floor((right - left) / 2)
         for (i, row) in rows.enumerated() {
-            guard i < layout.count else { row.hide(); continue }
+            guard i < page.count else { row.hide(); continue }
             let item = page[i]
             let current = selected == i
             let content = Row.Content(item: item, selected: current, paths: paths,
-                                      shortDetails: shortDetails, width: layout.frame.width)
+                                      shortDetails: shortDetails, width: right - left)
             let previous = row.content
             guard previous != content else { continue }
             row.content = content
@@ -325,7 +338,7 @@ final class TerminalCompletionPanel: NSPanel {
             let valueFrame = NSRect(x: left + 7, y: mid - ceil(size.height / 2),
                                     width: available - 14, height: ceil(size.height))
             if row.value.frame != valueFrame { row.value.frame = valueFrame }
-            if previous?.shortDetails != shortDetails || previous?.width != layout.frame.width {
+            if previous?.shortDetails != shortDetails || previous?.width != content.width {
                 row.detail.frame = NSRect(x: split + 6, y: mid - 8, width: right - split - 13, height: 16)
             }
             row.keyFrame = NSRect(x: left, y: y, width: width, height: CandidateGrid.buttonHeight)
@@ -372,7 +385,7 @@ final class TerminalCompletionPanel: NSPanel {
         // A menu can contain thousands of packed rows. Decode this page once
         // for sizing, drawing and the action hint.
         let page = items.page(layout.start..<(layout.start + layout.count))
-        let target = arrangeRows(page, layout: layout, paths: paths)
+        let target = arrangeRows(page, paths: paths)
         let hint: String
         if !selectable {
             hint = "仅提示  ·  Tab 使用终端原生补全"

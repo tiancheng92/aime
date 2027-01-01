@@ -209,7 +209,16 @@ struct TerminalCompletionCheck {
             settle(rows: paths.count, hasTabs: true, at: caret)
             precondition(emblem.frame.midY == grid.convert(pill.frame, to: surface).midY, "标签栏不应影响标志对齐")
             precondition(!tabs.isHidden && !tab.isHidden && tab.position.x < tabs.bounds.midX)
-            precondition(tab.shadowOpacity > 0 && !tabs.frame.intersects(grid.frame))
+            precondition(!tabs.frame.intersects(grid.frame))
+            let originalTheme = CandidateTheme.current
+            let withLogo = pill.frame
+            CandidateTheme.current = .graphite
+            precondition(tab.shadowOpacity == 0 && tab.backgroundColor != nil)
+            precondition(emblem.isHidden && tabs.frame.minX == CandidateGrid.horizontalInset &&
+                         pill.frame.minX == tabs.frame.minX && bat.frame.minX == pill.frame.minX + 7)
+            CandidateTheme.current = originalTheme
+            precondition((tab.shadowOpacity == 0) == (originalTheme == .graphite))
+            precondition(!emblem.isHidden && pill.frame == withLogo && tabs.frame.minX == withLogo.minX)
             let path = labels.first { $0.stringValue == paths[0].value }!
             precondition(path.lineBreakMode == .byTruncatingMiddle && grid.bounds.contains(pill.frame))
             precondition(grid.frame.width == panel.frame.width && divider.frame.width == panel.frame.width)

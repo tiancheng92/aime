@@ -10,7 +10,8 @@ private enum CoreTokenizerScoring {
         let text = try String(contentsOf: resources.appendingPathComponent("syllables.txt"), encoding: .utf8)
         let syllables = Set(text.split(whereSeparator: { $0.isWhitespace }))
         precondition(syllables.contains("gong") && syllables.contains("shi"))
-        let candidates = ["公式", "共识", "公示", "工时", "攻势", "公视", "公事", "共事", "工事", "宫室", "公使", "工师"]
+        let candidates = ["公式", "共识", "公示", "工时", "攻势", "公视", "公事", "共事", "工事",
+                          "宫室", "公使", "工师", "共时", "宫市", "弓矢", "公室", "供食", "拱式"]
         precondition(candidates.count == NeuralReranker.maxCandidates)
         let warmup = 64, n = 128
         let passage = String(repeating: "请核对本次发布的版本、上线时间和负责人。", count: 8)
@@ -71,7 +72,7 @@ private enum CoreTokenizerScoring {
         let inOrder = samples
         samples.sort()
         func percentile(_ p: Int) -> UInt64 { samples[(n * p - 1) / 100] }
-        let timing: [String: Any] = ["scene": "tokenizer_score12", "n": n, "cpu_ns": cpu,
+        let timing: [String: Any] = ["scene": "tokenizer_score\(candidates.count)", "n": n, "cpu_ns": cpu,
                                      "p50_ns": percentile(50), "p95_ns": percentile(95),
                                      "p99_ns": percentile(99), "max_ns": samples[n - 1],
                                      "over_50ms": samples.filter { $0 > 50_000_000 }.count,
