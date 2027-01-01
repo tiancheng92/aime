@@ -427,6 +427,52 @@ private struct IMKCallbackBox<Value>: @unchecked Sendable {
     let value: Value
 }
 
+// IMK rebuilds key-downs with new timestamps. Reconcile them before a copy can enter composition.
+struct KeyDownDispatch {
+    private struct Key: Hashable {
+        let code: UInt16
+        let shifted: Bool
+    }
+    private var pending: [Key] = []
+    private var delivered: Set<Key> = []
+    private var repeating: Key?
+    private var processingBatch = false
+
+    mutating func observe(_ event: CGEvent) {
+        guard event.type == .keyDown,
+              event.flags.intersection([.maskControl, .maskCommand, .maskAlternate, .maskSecondaryFn]).isEmpty,
+              let code = UInt16(exactly: event.getIntegerValueField(.keyboardEventKeycode)),
+              ![kVK_Tab, kVK_Return, kVK_Escape, kVK_Delete, kVK_ANSI_KeypadEnter].contains(Int(code))
+        else { self = Self(); return }
+        // A host can consume keys without consulting IMK. Never accumulate an unbounded input history.
+        if pending.count == 64 { self = Self() }
+        let key = Key(code: code, shifted: event.flags.contains(.maskShift))
+        repeating = event.getIntegerValueField(.keyboardEventAutorepeat) != 0 ? key : nil
+        pending.append(key)
+    }
+
+    mutating func isDuplicate(_ event: NSEvent, hasDeliveryFilter: @autoclosure () -> Bool = false) -> Bool {
+        guard event.type == .keyDown,
+              event.modifierFlags.intersection([.command, .control, .option, .function]).isEmpty
+        else { self = Self(); return false }
+        let key = Key(code: event.keyCode, shifted: event.modifierFlags.contains(.shift))
+        // Copies can arrive interleaved with the originals or replay a whole queued sequence.
+        let seen = delivered.contains(key)
+        if let index = pending.firstIndex(of: key),
+           index == 0 || !seen || (!processingBatch && !hasDeliveryFilter()) {
+            if index > 0 { delivered.removeAll(keepingCapacity: true) }
+            pending.removeFirst(index + 1)
+            processingBatch = !pending.isEmpty
+            delivered.insert(key)
+            return false
+        }
+        if seen, !event.isARepeat || repeating == key, let text = event.characters, text.utf8.count == 1,
+           let byte = text.utf8.first, (32...126).contains(byte) { return true }
+        self = Self()
+        return false
+    }
+}
+
 @MainActor
 private final class InputControllerCore {
     private(set) static var lastInputAt: TimeInterval = 0
@@ -444,9 +490,11 @@ private final class InputControllerCore {
     private var targetHost: AppInputHost?
     private var globe = GlobeKeyState()
     private var tabTap: CFMachPort?
-    private var shiftTap: CFMachPort?
+    private var keyObserver: CFMachPort?
+    private var observedEvents: NSEvent.EventTypeMask = []
     private var completionPID: pid_t = 0
     private var lastShiftEvent: CGEventTimestamp = 0
+    private var keyDowns = KeyDownDispatch()
 
     isolated deinit { stopWatchingCompletionKeys() }
 
@@ -462,10 +510,12 @@ private final class InputControllerCore {
         let shortcuts = ShortcutSettings.shared
         let wantsTab = composition.usesCompletionKeys && (shortcuts.usesCompletionBacktab ||
             shortcuts.key(for: .acceptSuggestion)?.chord == ShortcutAction.acceptSuggestion.standard.chord)
+        let events: NSEvent.EventTypeMask = composition.usesShiftGesture
+            ? [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown] : .keyDown
         guard completionPID != front.processIdentifier || (tabTap != nil) != wantsTab ||
-              (shiftTap != nil) != composition.usesShiftGesture else { return }
+              keyObserver == nil || observedEvents != events else { return }
         stopWatchingCompletionKeys()
-        guard wantsTab || composition.usesShiftGesture else { return }
+        observedEvents = events
         completionPID = front.processIdentifier
         let context = Unmanaged.passUnretained(self).toOpaque()
         // Even a passive PID tap or an active annotated tap can duplicate key-downs during dispatch.
@@ -489,20 +539,24 @@ private final class InputControllerCore {
                     return handled ? nil : Unmanaged.passUnretained(event)
                 }, userInfo: context)
         }
-        if composition.usesShiftGesture {
-            let events: NSEvent.EventTypeMask = [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
-            shiftTap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
-                options: .listenOnly, eventsOfInterest: events.rawValue, callback: { _, type, event, context in
-                    if let context {
-                        MainActor.assumeIsolated {
-                            let controller = Unmanaged<InputControllerCore>.fromOpaque(context).takeUnretainedValue()
-                            if controller.watches(type, event) { controller.observeShiftEvent(type, event) }
+        // This read-only stage sees both hardware and directly targeted events before PID dispatch.
+        keyObserver = CGEvent.tapCreate(tap: .cgAnnotatedSessionEventTap, place: .tailAppendEventTap,
+            options: .listenOnly, eventsOfInterest: events.rawValue, callback: { _, type, event, context in
+                if let context {
+                    MainActor.assumeIsolated {
+                        let controller = Unmanaged<InputControllerCore>.fromOpaque(context).takeUnretainedValue()
+                        guard controller.watches(type, event) else { return }
+                        if type == .keyDown, !IsSecureEventInputEnabled() {
+                            controller.keyDowns.observe(event)
+                        } else if type != .flagsChanged {
+                            controller.keyDowns = KeyDownDispatch()
                         }
+                        controller.observeShiftEvent(type, event)
                     }
-                    return Unmanaged.passUnretained(event)
-                }, userInfo: context)
-        }
-        for case let tap? in [tabTap, shiftTap] {
+                }
+                return Unmanaged.passUnretained(event)
+            }, userInfo: context)
+        for case let tap? in [tabTap, keyObserver] {
             CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
         }
     }
@@ -510,9 +564,10 @@ private final class InputControllerCore {
     private func watches(_ type: CGEventType, _ event: CGEvent) -> Bool {
         guard Self.active === self, completionPID > 0 else { return false }
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            keyDowns = KeyDownDispatch()
             composition.cancelShift()
             if let tabTap { CGEvent.tapEnable(tap: tabTap, enable: true) }
-            if let shiftTap { CGEvent.tapEnable(tap: shiftTap, enable: true) }
+            if let keyObserver { CGEvent.tapEnable(tap: keyObserver, enable: true) }
             return false
         }
         return event.getIntegerValueField(.eventTargetUnixProcessID) == Int64(completionPID)
@@ -522,9 +577,21 @@ private final class InputControllerCore {
         completionPID == NSWorkspace.shared.frontmostApplication?.processIdentifier && AppInputModeSession.isInputSourceSelected()
     }
 
+    // Only a gap before a fresh matching press is ambiguous: the editor may have handled the missing key.
+    private static func hasDeliveryFilter(for pid: pid_t) -> Bool {
+        var count: UInt32 = 0
+        guard CGGetEventTapList(0, nil, &count) == .success, count > 0 else { return false }
+        var taps = [CGEventTapInformation](repeating: .init(), count: Int(count))
+        guard CGGetEventTapList(UInt32(taps.count), &taps, &count) == .success else { return false }
+        return taps.prefix(Int(count)).contains {
+            $0.enabled && $0.eventsOfInterest & NSEvent.EventTypeMask.keyDown.rawValue != 0 &&
+                ($0.processBeingTapped == pid || ($0.tapPoint == .cgAnnotatedSessionEventTap && $0.options == .defaultTap))
+        }
+    }
+
     private func observeShiftEvent(_ type: CGEventType, _ event: CGEvent) {
         // Ignore delayed copies only in the gesture recognizer. Always pass the original events through.
-        guard shiftTap != nil, event.timestamp == 0 || event.timestamp > lastShiftEvent else { return }
+        guard keyObserver != nil, event.timestamp == 0 || event.timestamp > lastShiftEvent else { return }
         if event.timestamp != 0 { lastShiftEvent = event.timestamp }
         guard type == .flagsChanged, let target, !IsSecureEventInputEnabled(), hasKeyboardFocus,
               let native = NSEvent(cgEvent: event) else {
@@ -535,10 +602,11 @@ private final class InputControllerCore {
     }
 
     private func stopWatchingCompletionKeys() {
+        keyDowns = KeyDownDispatch()
         completionPID = 0
         lastShiftEvent = 0
         if let tap = tabTap { CFMachPortInvalidate(tap); tabTap = nil }
-        if let tap = shiftTap { CFMachPortInvalidate(tap); shiftTap = nil }
+        if let tap = keyObserver { CFMachPortInvalidate(tap); keyObserver = nil }
     }
 
     var usesModifierGesture: Bool { composition.usesGlobeGesture || composition.usesShiftGesture }
@@ -616,6 +684,7 @@ private final class InputControllerCore {
         let sameClient = target?.isSameClient(as: client) == true
         let currentHost = inputHost(host)
         let changed = !sameClient || targetHost != currentHost
+        if refresh || changed { keyDowns = KeyDownDispatch() }
         if Self.active !== self {
             Self.active?.detach()
             Self.active = self
@@ -679,10 +748,18 @@ private final class InputControllerCore {
         let timing = event.type == .keyDown ? InputPerformance.start() : nil
         defer { InputPerformance.end(timing, .key) }
         if event.type == .keyDown {
+            if IsSecureEventInputEnabled() {
+                keyDowns = KeyDownDispatch()
+            } else if keyDowns.isDuplicate(event, hasDeliveryFilter: Self.hasDeliveryFilter(for: completionPID)),
+                      Self.active === self, let keyObserver,
+                      CGEvent.tapIsEnabled(tap: keyObserver),
+                      target?.isSameClient(as: .system(host)) == true, targetHost == inputHost(host) {
+                return true
+            }
             Self.lastInputAt = ProcessInfo.processInfo.systemUptime
             InputCacheMaintenance.shared.noteActivity()
         }
-        let observedByTap = shiftTap != nil
+        let observedByTap = keyObserver != nil
         let reads = attach(host, refresh: false, probeGrid: event.type == .keyDown)
         let client = CompositionTarget.system(host)
         if !observedByTap, event.type == .flagsChanged { composition.observeShift(event, in: client) }

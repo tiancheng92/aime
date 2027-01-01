@@ -1,10 +1,13 @@
+import AppKit
 import ApplicationServices
+import Carbon
 import Foundation
 
 @main
 @MainActor
 struct AppInputModeCheck {
     static func main() throws {
+        checkKeyDispatch()
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temp) }
         let store = try PinyinLexicon(url: temp.appendingPathComponent("settings.sqlite3"), domainDatabaseURL: nil)
@@ -56,6 +59,68 @@ struct AppInputModeCheck {
         try checkBrowser(store, reader)
         try checkTerminal(store, reader)
         print("默认中英文、应用规则优先级、临时切换、设置通知、浮窗焦点及未知宿主回退通过。")
+    }
+
+    static func checkKeyDispatch() {
+        let n = kVK_ANSI_N, a = kVK_ANSI_A
+        func press(_ code: Int) -> CGEvent {
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: true)!
+            event.flags = []
+            return event
+        }
+        func callback(_ code: Int, _ time: TimeInterval = 1, repeatKey: Bool = false,
+                      flags: NSEvent.ModifierFlags = []) -> NSEvent {
+            let text = [n: "n", a: "a", kVK_Space: " ", kVK_ANSI_1: "1"][code]!
+            return NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: time,
+                                    windowNumber: 0, context: nil, characters: text, charactersIgnoringModifiers: text,
+                                    isARepeat: repeatKey, keyCode: UInt16(code))!
+        }
+        var keys = KeyDownDispatch()
+        precondition(!keys.isDuplicate(callback(n)) && !keys.isDuplicate(callback(n)))
+        keys.observe(press(n))
+        precondition(!keys.isDuplicate(callback(n)) && keys.isDuplicate(callback(n, 1.68)), "补全阻塞后仍只处理一次")
+        keys.observe(press(n))
+        precondition(!keys.isDuplicate(callback(n, 1.6803)), "真实连按必须保留")
+        precondition(!keys.isDuplicate(callback(n, repeatKey: true)) && !keys.isDuplicate(callback(n, flags: .command)))
+        let held = press(n)
+        held.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+        for _ in 0..<5 {
+            keys.observe(held)
+            precondition(!keys.isDuplicate(callback(n, repeatKey: true)), "长按产生的每次系统连发都有效")
+            precondition(keys.isDuplicate(callback(n, repeatKey: true)), "同一次连发的副本不重复处理")
+        }
+
+        let word = [n, a, n, n, a]
+        let order = Array(word.indices)
+        for indices in [order, [0, 0, 1, 2, 1, 2, 3, 3, 4, 4], order + order + order] {
+            for code in word { keys.observe(press(code)) }
+            let output = indices.map { word[$0] }.filter { !keys.isDuplicate(callback($0)) }
+            precondition(output == word, "交错或整批重投不能改变真实输入的顺序和次数")
+        }
+        for choice in [kVK_Space, kVK_ANSI_1] {
+            keys.observe(press(choice))
+            keys.observe(press(n))
+            let input = [choice, choice, n, n].filter { !keys.isDuplicate(callback($0)) }
+            precondition(input == [choice, n], "选词键与后续首字母都只能处理一次")
+        }
+        keys.observe(press(a))
+        precondition(!keys.isDuplicate(callback(a)) && keys.isDuplicate(callback(n)), "前一键的副本可能晚于下一键")
+        keys.observe(press(kVK_Tab))
+        keys.observe(press(n))
+        precondition(!keys.isDuplicate(callback(n)), "编辑器自行处理 Tab 不能影响后续按键")
+        keys.observe(press(a))
+        keys.observe(press(n))
+        precondition(!keys.isDuplicate(callback(n)), "编辑器截走 a 后，下一次真实的 n 不能被吞掉")
+        keys.observe(press(a))
+        keys.observe(press(n))
+        precondition(keys.isDuplicate(callback(n), hasDeliveryFilter: true), "交错副本不能提前消费后面的 n")
+        precondition(!keys.isDuplicate(callback(a)) && !keys.isDuplicate(callback(n)))
+        let command = press(n)
+        command.flags = .maskCommand
+        keys.observe(command)
+        precondition(!keys.isDuplicate(callback(n)), "快捷键后的普通输入不能被吞掉")
+        keys.observe(press(n))
+        precondition(!keys.isDuplicate(callback(a)) && !keys.isDuplicate(callback(n)), "没有匹配的观察记录时放行")
     }
 
     static func checkAccessoryFocusAssistance() {

@@ -41,7 +41,7 @@ private enum HostCheck {
         guard condition() else { throw HostFailure(message) }
     }
 
-    static func inputTapCount() -> Int? {
+    static func inputTapCount(requiringKeyObserver: Bool = false) -> Int? {
         var count: UInt32 = 0
         guard CGGetEventTapList(0, nil, &count) == .success else { return nil }
         var taps = [CGEventTapInformation](repeating: .init(), count: Int(count) + 1)
@@ -53,14 +53,20 @@ private enum HostCheck {
         let shift: NSEvent.EventTypeMask = [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
         let globe = shift.union([.keyUp, .systemDefined])
         for tap in owned {
-            // postToPid bypasses the dispatch path that can duplicate these events.
-            guard tap.processBeingTapped == 0, tap.tapPoint == .cgSessionEventTap else { return nil }
+            guard tap.processBeingTapped == 0 else { return nil }
             if tap.options == .defaultTap {
-                guard tap.eventsOfInterest == NSEvent.EventTypeMask.keyDown.rawValue else { return nil }
+                guard tap.tapPoint == .cgSessionEventTap,
+                      tap.eventsOfInterest == NSEvent.EventTypeMask.keyDown.rawValue else { return nil }
+            } else if tap.tapPoint == .cgAnnotatedSessionEventTap {
+                guard tap.options == .listenOnly, tap.eventsOfInterest == shift.rawValue ||
+                      tap.eventsOfInterest == NSEvent.EventTypeMask.keyDown.rawValue else { return nil }
             } else {
-                guard tap.options == .listenOnly,
-                      tap.eventsOfInterest == shift.rawValue || tap.eventsOfInterest == globe.rawValue else { return nil }
+                guard tap.tapPoint == .cgSessionEventTap, tap.options == .listenOnly,
+                      tap.eventsOfInterest == globe.rawValue else { return nil }
             }
+        }
+        if requiringKeyObserver, !owned.contains(where: { $0.tapPoint == .cgAnnotatedSessionEventTap && $0.enabled }) {
+            return nil
         }
         return owned.count
     }
@@ -80,7 +86,8 @@ private enum HostCheck {
         }
     }
 
-    static func send(_ key: Int, flags: CGEventFlags = [], to view: NSView, window: NSWindow, interval: TimeInterval = 0.04) throws {
+    static func send(_ key: Int, flags: CGEventFlags = [], to view: NSView, window: NSWindow,
+                     interval: TimeInterval = 0.04, replay: Bool = false) throws {
         guard window.isKeyWindow, NSApp.isActive, let responder = window.firstResponder as? NSView,
               responder === view || responder.isDescendant(of: view),
               sourceID(try currentSource()) == inputSourceID else {
@@ -92,7 +99,21 @@ private enum HostCheck {
                 throw HostFailure("无法构造测试按键。")
             }
             event.flags = flags
+            let replayDown = pressed && replay && inputTapCount(requiringKeyObserver: true) != nil
+            let tag = Int64(getpid())
+            if replayDown { event.setIntegerValueField(.eventSourceUserData, value: tag) }
             event.postToPid(getpid())
+            if replayDown {
+                // Replay only our own event inside this host, after one delivery through Quartz.
+                guard let down = NSApp.nextEvent(matching: .keyDown, until: Date().addingTimeInterval(1),
+                                                 inMode: .default, dequeue: true),
+                      down.keyCode == key, down.cgEvent?.getIntegerValueField(.eventSourceUserData) == tag,
+                      let raw = down.cgEvent?.copy(), let copy = NSEvent(cgEvent: raw) else {
+                    throw HostFailure("未收到测试窗口的指定按键。")
+                }
+                NSApp.sendEvent(down)
+                NSApp.sendEvent(copy)
+            }
             pump(interval)
         }
     }
@@ -198,7 +219,7 @@ private enum HostCheck {
         _ = try webValue("field.focus(); document.activeElement.id", in: web)
         try toggleMode(in: web, window: window)
         try send(kVK_ANSI_A, flags: .maskShift, to: web, window: window)
-        try send(kVK_ANSI_P, to: web, window: window)
+        try send(kVK_ANSI_P, to: web, window: window, replay: true)
         let english = try webValue("field.value + '/' + starts + '/' + ends", in: web)
         guard english == "前你好Ap后/2/2" else { throw HostFailure("网页 切换键英文直输失败，实际为 \(english)。") }
         try toggleMode(in: web, window: window)
@@ -290,12 +311,14 @@ private enum HostCheck {
         for key in layout { try send(key, to: first, window: window) }
         try wait("原生编辑器未收到 nihao 组合文本。") { first.hasMarkedText() && first.string == "nihao" }
         try waitForCandidateWindow()
-        try send(kVK_Space, to: first, window: window)
+        try send(kVK_Space, to: first, window: window, replay: true)
         try wait("空格没有将“你好”提交一次。") { first.string == "你好" && !first.hasMarkedText() }
 
         print("原生文本框通过：组合与一次提交。")
+        try send(layout[0], to: first, window: window, interval: 0.005, replay: true)
+        try wait("同一次按下应只组字一次。") { first.hasMarkedText() && first.string == "你好n" }
         try send(layout[0], to: first, window: window)
-        try wait("取消测试未产生组合文本。") { first.hasMarkedText() }
+        try wait("连续两次按下应保留两个字母。") { first.string == "你好nn" }
         try send(kVK_Escape, to: first, window: window)
         try wait("取消后原文未恢复。") { first.string == "你好" && !first.hasMarkedText() }
 
